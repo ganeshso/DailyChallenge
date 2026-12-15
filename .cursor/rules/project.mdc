@@ -1,0 +1,35 @@
+---
+description: Daily Challenge project development guidelines
+alwaysApply: true
+---
+
+# Project Guidelines
+
+## Architecture
+- Use modular monolith architecture.
+- Frontend: Next.js with TypeScript.
+- Backend: Python with FastAPI.
+- Database: Supabase PostgreSQL.
+- ORM: SQLAlchemy 2.x.
+- Migrations: Alembic.
+
+## Coding Standards
+- Follow clean code principles.
+- Keep business logic separate from API routes.
+- Use dependency injection where appropriate.
+- Use Pydantic v2 for API validation.
+- Write unit tests for business logic.
+- Follow secure coding practices.
+
+## Important Rules
+- Keep messaging providers independent.
+- Telegram is the first messaging provider.
+- Never expose correct answers through student APIs.
+- Never commit secrets or credentials.
+- Avoid unnecessary dependencies and paid services.
+
+## Documentation
+- Update relevant documentation whenever functionality changes.
+- Update CHANGELOG.md.
+- Update database and API documentation when applicable.
+- Record significant architectural decisions in ADR documents.
