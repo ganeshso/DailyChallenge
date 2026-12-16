@@ -64,3 +64,7 @@ See [`docs/`](docs/) for requirements, architecture, database design, API design
 ## Work tracking
 
 Implementation work is tracked in Jira under project key `DC`.
+
+## Git workflow
+
+The project follows a simplified GitFlow strategy with protected `main` and `develop` branches and pull-request-based integration. See [`docs/11-Git-Workflow.md`](docs/11-Git-Workflow.md) for branch naming, merge, release, and hotfix conventions.
