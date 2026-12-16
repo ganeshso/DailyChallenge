@@ -30,6 +30,15 @@ alwaysApply: true
 
 ## Documentation
 - Update relevant documentation whenever functionality changes.
-- Update CHANGELOG.md.
+- Update docs/changelog/CHANGELOG.md.
 - Update database and API documentation when applicable.
 - Record significant architectural decisions in ADR documents.
+
+## Git Workflow
+- Follow `docs/11-Git-Workflow.md` and the simplified GitFlow strategy documented there.
+- Keep `main` production-ready and `develop` as the integration branch.
+- Create `feature/<jira-key>-<description>` and `bugfix/<jira-key>-<description>` from `develop`; create `release/<version>` from `develop` and `hotfix/<version>` from `main`.
+- Protect `main` and `develop`: integrate changes only through reviewed pull requests; do not push directly, force-push, or delete these branches.
+- Use Squash and Merge for feature and bugfix pull requests into `develop`.
+- Merge release and hotfix branches into both `main` and `develop` using merge commits, following the documented order and review process.
+- Use Semantic Versioning for releases and `v`-prefixed Git tags.
