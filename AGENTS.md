@@ -1,4 +1,12 @@
 # Project Guidelines
+## Reusable Development Skill
+
+- Use the `daily-challenge-development` skill for planning, implementing, testing, documenting, and reviewing Jira work and standalone project maintenance or developer-experience tasks.
+- Skill location: `.agents/skills/daily-challenge-development/SKILL.md`.
+- Read the skill when a task matches its description or when explicitly requested.
+- Follow the skill's common development workflow in addition to the project-specific instructions in this file.
+- Treat this `AGENTS.md`, more specific directory-level instructions, approved ADRs, and explicit user instructions as authoritative when resolving conflicts.
+- Keep the skill updated when common development practices or project-wide workflows change.
 
 ## Architecture
 - Use modular monolith architecture.

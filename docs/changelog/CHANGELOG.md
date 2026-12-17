@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Added a reusable Daily Challenge development skill for Jira work and standalone project maintenance, with non-Jira commit guidance.
 - Added the DC-26 process health endpoint at `/api/v1/health`, explicit FastAPI debug configuration, and isolated pytest coverage for health and OpenAPI behavior.
 - Scaffolded the DC-25 FastAPI backend with uv-managed dependencies, Pydantic settings, an application factory, and a central `/api/v1` router; documented backend setup and package boundaries.
 - Replaced the frontend starter README, clarified student-facing landing and planned teacher-facing POC functionality, and exposed the sample challenge question and answer choices to screen readers.
