@@ -15,6 +15,13 @@ This repository uses a simplified GitFlow strategy. `main` contains production-r
 
 Use lowercase branch names, the Jira issue key, and a short kebab-case description for feature and bugfix branches. For example: `feature/DC-42-daily-streaks`. Use the release version in release and hotfix branch names, such as `release/1.2.0` or `hotfix/1.2.1`.
 
+## Story branches and pull requests
+
+- Create exactly one feature branch per Jira Story from `develop`, using the parent Story key in the branch name. Do not create a separate feature branch for each subtask.
+- Implement all subtasks belonging to that Story on its feature branch.
+- Open one pull request per Story into `develop`. The PR should contain the completed Story and its subtasks, and link the parent Story and related subtasks.
+- For example, `feature/DC-16-nextjs-frontend` carries both DC-23 and DC-24; they are delivered together in one PR for DC-16.
+
 ## Feature development and regular bug fixes
 
 1. Update local `develop` and create a feature or bugfix branch from it.

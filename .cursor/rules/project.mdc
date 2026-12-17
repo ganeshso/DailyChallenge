@@ -38,6 +38,8 @@ alwaysApply: true
 - Follow `docs/11-Git-Workflow.md` and the simplified GitFlow strategy documented there.
 - Keep `main` production-ready and `develop` as the integration branch.
 - Create `feature/<jira-key>-<description>` and `bugfix/<jira-key>-<description>` from `develop`; create `release/<version>` from `develop` and `hotfix/<version>` from `main`.
+- Create one feature branch per Jira Story using the parent Story key. Keep all of the Story's subtasks on that branch and open one PR for the Story containing the Story and its subtasks.
+- Example: `feature/DC-16-nextjs-frontend` carries DC-23 and DC-24 and is delivered in one PR for DC-16.
 - Protect `main` and `develop`: integrate changes only through reviewed pull requests; do not push directly, force-push, or delete these branches.
 - Use Squash and Merge for feature and bugfix pull requests into `develop`.
 - Merge release and hotfix branches into both `main` and `develop` using merge commits, following the documented order and review process.

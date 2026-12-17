@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Replaced the frontend starter README, clarified student-facing landing and planned teacher-facing POC functionality, and exposed the sample challenge question and answer choices to screen readers.
+- Configured the DC-24 frontend foundation with Tailwind v4 theme tokens, a responsive student landing page, shadcn/ui generator settings, and Prettier formatting scripts.
+- Documented one feature branch and one pull request per Jira Story, including shared subtask work, across the Git workflow, agent, and Cursor guidance.
+- Scaffolded the DC-23 frontend with TypeScript, App Router, Tailwind CSS, and a minimal landing page.
+- Added frontend prerequisites, structure, and commands to docs/12-Frontend-Setup.md.
 - Added root-level agent guidance for project architecture, coding, security, Git workflow, and documentation practices.
 - Documented the simplified GitFlow branching, pull request, release, and hotfix workflow.
 - Bootstrapped the initial repository structure and project documentation.
