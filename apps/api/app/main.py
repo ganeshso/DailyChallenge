@@ -15,6 +15,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         title=app_settings.app_name,
         version=app_settings.app_version,
         description="Daily Challenge backend API.",
+        debug=app_settings.debug,
     )
     application.include_router(api_v1_router, prefix=API_V1_PREFIX)
     return application
