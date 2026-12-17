@@ -26,8 +26,12 @@ if [[ "$event_name" == "workflow_dispatch" ]]; then
 elif [[ "$event_name" == "pull_request" ]]; then
   if [[ -z "$pr_base" || -z "$pr_head" ]] || all_zero_sha "$pr_base" || all_zero_sha "$pr_head"; then
     mark_all
-  elif ! git diff --name-only -z "$pr_base" "$pr_head" > "$changed_files_file"; then
-    mark_all
+  else
+    if ! merge_base="$(git merge-base "$pr_base" "$pr_head")" || [[ -z "$merge_base" ]]; then
+      mark_all
+    elif ! git diff --name-only -z "$merge_base" "$pr_head" > "$changed_files_file"; then
+      mark_all
+    fi
   fi
 elif [[ "$event_name" == "push" ]]; then
   if [[ -z "$push_before" || -z "$push_after" ]] || all_zero_sha "$push_before" || all_zero_sha "$push_after"; then

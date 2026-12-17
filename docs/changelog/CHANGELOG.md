@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- Added frontend and backend GitHub Actions CI workflows with job-level path filtering, read-only permissions, and weekly Dependabot updates; documented branch protection and repository security settings. Deployment/CD remains out of scope.
+- Added frontend and backend GitHub Actions CI workflows with pull request path filtering from the merge base, read-only permissions, and weekly Dependabot updates; documented branch protection and repository security settings. Deployment/CD remains out of scope.
 - Added a reusable Daily Challenge development skill for Jira work and standalone project maintenance, with non-Jira commit guidance.
 - Added the DC-26 process health endpoint at `/api/v1/health`, explicit FastAPI debug configuration, and isolated pytest coverage for health and OpenAPI behavior.
 - Scaffolded the DC-25 FastAPI backend with uv-managed dependencies, Pydantic settings, an application factory, and a central `/api/v1` router; documented backend setup and package boundaries.

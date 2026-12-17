@@ -25,9 +25,11 @@ Draft pull requests use the normal `pull_request` event and receive the same app
 
 Each workflow has an always-running change-detection job. The project job has a job-level `if` condition, so the workflow and its stable check names remain present on every eligible pull request rather than disappearing due to workflow-level path filters.
 
-`.github/scripts/detect-project-changes.sh` is a repository-local Bash script; no third-party path-filter action is used. It compares the pull request base and head commits for pull requests, and the `before` and `after` commits for pushes. The detector checkout uses full history so those commits are available. Changes under `apps/web/` run frontend checks; changes under `apps/api/` run backend checks. Workflow/shared CI files and root agent or tool configuration changes run both. Unrelated documentation-only changes skip both project jobs.
+`.github/scripts/detect-project-changes.sh` is a repository-local Bash script; no third-party path-filter action is used. For pull requests it calculates the merge base of the target branch SHA and PR head SHA, then compares the merge base to the PR head. For pushes it compares the event's `before` and `after` SHAs. The detector checkout uses full history so those commits are available. Changes under `apps/web/` run frontend checks; changes under `apps/api/` run backend checks. Workflow/shared CI files and root agent or tool configuration changes run both. Unrelated documentation-only changes skip both project jobs.
 
-For manual runs, missing comparison data, new branch pushes with an all-zero `before` SHA, branch deletion/zero `after` SHA, or a failed Git diff, the detector conservatively selects both projects. This avoids silently skipping validation when the changed-file list cannot be trusted. An unaffected project job is skipped and reports as skipped; GitHub treats skipped jobs as successful for branch protection.
+Both detection jobs run `.github/scripts/test-detect-project-changes.sh` to smoke-test PR merge-base comparisons, push and manual-run behavior, and conservative error handling.
+
+For manual runs, missing comparison data, new branch pushes with an all-zero `before` SHA, branch deletion/zero `after` SHA, or a failed merge-base calculation or Git diff, the detector conservatively selects both projects. This avoids silently skipping validation when the changed-file list cannot be trusted. An unaffected project job is skipped and reports as skipped; GitHub treats skipped jobs as successful for branch protection.
 
 ## Checks performed
 
@@ -81,12 +83,12 @@ Create rulesets or branch protection rules for `main`, `develop`, and `release/*
 - Require at least one independent approval when multiple developers are available; preserve the agreed solo-developer exception, where the author reviews the changes and all available checks pass.
 - Require approval of the latest revision and resolution of review conversations when those options are available.
 
-The workflow and job names produce these check names:
+The relevant check jobs are named:
 
-- `Frontend CI / Frontend checks`
-- `Backend CI / Backend checks`
+- `Frontend checks`
+- `Backend checks`
 
-Select these exact names from the checks reported on a representative pull request. Since path filtering is at job level, the unrelated project's check may appear as skipped and is treated as successful by GitHub. Confirm this behavior when setting up the ruleset; always require the check relevant to the changed project. Push and manual runs also execute both checks when filtering is unavailable.
+GitHub may display or qualify check names differently in the branch protection interface. Administrators must select the actual check names shown by GitHub on a representative pull request, rather than assuming the workflow/job naming format. Since path filtering is at job level, the unrelated project's check may appear as skipped and is treated as successful by GitHub. Confirm this behavior when setting up the ruleset; always require the check relevant to the changed project. Push and manual runs also execute both checks when filtering is unavailable.
 
 ### Secret scanning and push protection
 
