@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Scaffolded the DC-25 FastAPI backend with uv-managed dependencies, Pydantic settings, an application factory, and a central `/api/v1` router; documented backend setup and package boundaries.
 - Replaced the frontend starter README, clarified student-facing landing and planned teacher-facing POC functionality, and exposed the sample challenge question and answer choices to screen readers.
 - Configured the DC-24 frontend foundation with Tailwind v4 theme tokens, a responsive student landing page, shadcn/ui generator settings, and Prettier formatting scripts.
 - Documented one feature branch and one pull request per Jira Story, including shared subtask work, across the Git workflow, agent, and Cursor guidance.
