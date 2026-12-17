@@ -5,7 +5,7 @@ A gamified learning platform that delivers daily learning challenges to students
 ## Project status
 
 - Repository bootstrap: in progress
-- Initial implementation: not started
+- Initial implementation: in progress (DC-23 frontend scaffold)
 - Current delivery tracker: Jira project `DC`
 
 ## Technology stack
@@ -34,12 +34,20 @@ scripts/               # Developer and maintenance scripts
 
 ## Initial setup
 
-The repository is being bootstrapped locally first. Detailed setup instructions will be added as the frontend and API scaffolds are created.
+The frontend lives in `apps/web`. Start it locally from the repository root:
+
+```bash
+cd apps/web
+npm install
+npm run dev
+```
+
+Open `http://localhost:3000`. Run `npm run lint`, `npm run typecheck`, and `npm run build` from `apps/web`. See [Frontend Setup](docs/12-Frontend-Setup.md) for details. The API scaffold and its setup instructions will be added as that work begins.
 
 ### Prerequisites
 
 - Git
-- Node.js and npm
+- Node.js 20.9+ and npm ([Next.js system requirements](https://nextjs.org/docs/app/getting-started/installation#system-requirements))
 - Python 3.11+
 - uv
 - A Supabase project (credentials must remain local and must never be committed)

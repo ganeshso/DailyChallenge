@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Scaffolded the DC-23 frontend with TypeScript, App Router, Tailwind CSS, and a minimal landing page.
+- Added frontend prerequisites, structure, and commands to docs/12-Frontend-Setup.md.
 - Added root-level agent guidance for project architecture, coding, security, Git workflow, and documentation practices.
 - Documented the simplified GitFlow branching, pull request, release, and hotfix workflow.
 - Bootstrapped the initial repository structure and project documentation.
