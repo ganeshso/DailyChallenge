@@ -5,7 +5,7 @@ A gamified learning platform that delivers daily learning challenges to students
 ## Project status
 
 - Repository bootstrap: in progress
-- Initial implementation: in progress (DC-23 frontend scaffold and DC-24 frontend foundation)
+- Initial implementation: in progress (DC-23/DC-24 frontend and DC-25 backend scaffold)
 - Current delivery tracker: Jira project `DC`
 
 ## Technology stack
@@ -25,14 +25,14 @@ A gamified learning platform that delivers daily learning challenges to students
 ```text
 apps/
   web/                 # Next.js application
-  api/                 # FastAPI application
+  api/                 # uv-managed FastAPI application
 docs/
   decisions/           # Architecture decision records
   changelog/           # Project change history
 scripts/               # Developer and maintenance scripts
 ```
 
-## Initial setup
+## Frontend setup
 
 The frontend lives in `apps/web`. Start it locally from the repository root:
 
@@ -42,7 +42,20 @@ npm install
 npm run dev
 ```
 
-Open `http://localhost:3000`. From `apps/web`, run `npm run lint`, `npm run format:check`, `npm run typecheck`, and `npm run build` to verify changes. See [Frontend Setup](docs/12-Frontend-Setup.md) for formatting, styling, and command details. The API scaffold and its setup instructions will be added as that work begins.
+Open `http://localhost:3000`. From `apps/web`, run `npm run lint`, `npm run format:check`, `npm run typecheck`, and `npm run build` to verify changes. See [Frontend Setup](docs/12-Frontend-Setup.md) for formatting, styling, and command details.
+
+## Backend setup
+
+The FastAPI application lives in `apps/api`. Start it from the repository root:
+
+```bash
+cd apps/api
+uv sync
+cp .env.example .env  # PowerShell: Copy-Item .env.example .env
+uv run uvicorn app.main:app --reload
+```
+
+Open `http://127.0.0.1:8000/docs` for interactive API documentation. See [Backend Setup](docs/13-Backend-Setup.md) for settings, package layout, and code-quality commands.
 
 ### Prerequisites
 
