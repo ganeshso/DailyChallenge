@@ -17,13 +17,26 @@ apps/web/
       globals.css         # Tailwind CSS entry point
       layout.tsx          # Root layout and page metadata
       page.tsx            # Placeholder landing page
+    components/
+      layout/             # Shared application shell components
+      ui/                 # Generated shared UI components
+    lib/                  # Shared frontend utilities
   eslint.config.mjs       # Next.js ESLint configuration
   next.config.ts          # Next.js and Turbopack configuration
+  components.json         # shadcn/ui generator paths and theme settings
   package.json            # npm scripts and dependencies
   tsconfig.json           # TypeScript settings and @/* alias
 ```
 
-The App Router lives under `src/app`. Imports using `@/*` resolve from `src/`. Tailwind CSS v4 is integrated with the Next.js Turbopack CSS loader. UI component libraries are not configured as part of this scaffold.
+The App Router lives under `src/app`; shared layout components belong in `src/components/layout`, and generated reusable UI components belong in `src/components/ui`. Imports using `@/*` resolve from `src/`. Pages and layouts remain React Server Components unless interactivity requires a client component.
+
+## Styling and components
+
+Tailwind CSS v4 is imported once in `src/app/globals.css` and compiled through the `@tailwindcss/turbopack` loader configured in `next.config.ts`. Keep shared design values as CSS custom properties in `:root` and expose Tailwind utilities through `@theme inline`. The current semantic tokens are background, foreground, primary, secondary, muted, border, card, and accent. Use these tokens rather than repeating raw palette values across the app.
+
+`components.json` prepares the `src/components/ui`, `src/lib`, and `src/hooks` aliases and CSS variable theme for future shadcn/ui components. The CLI and component packages are not installed, and no unused UI components are included. Add a component only when a feature needs it.
+
+The root layout in `src/app/layout.tsx` sets the page language and shared metadata title and description. Keep route specific metadata with the relevant route. The landing page uses semantic landmarks, a single primary heading, responsive Tailwind utilities, and a visible focus style. Prefer local/system typography unless a product need justifies a font dependency.
 
 ## Install and run
 
@@ -45,9 +58,13 @@ Run these from `apps/web`:
 |---|---|
 | `npm run dev` | Start the local development server. |
 | `npm run lint` | Run ESLint. |
+| `npm run format` | Format frontend files with Prettier. |
+| `npm run format:check` | Check formatting without changing files. |
 | `npm run typecheck` | Check TypeScript without emitting files. |
 | `npm run build` | Create the production build. |
 | `npm run start` | Serve the production build after running `npm run build`. |
+
+ESLint checks code quality; Prettier owns formatting. Run both `npm run lint` and `npm run format:check` before opening the Story pull request.
 
 ## Dependencies and environment
 

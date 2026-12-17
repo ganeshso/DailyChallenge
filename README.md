@@ -5,7 +5,7 @@ A gamified learning platform that delivers daily learning challenges to students
 ## Project status
 
 - Repository bootstrap: in progress
-- Initial implementation: in progress (DC-23 frontend scaffold)
+- Initial implementation: in progress (DC-23 frontend scaffold and DC-24 frontend foundation)
 - Current delivery tracker: Jira project `DC`
 
 ## Technology stack
@@ -42,7 +42,7 @@ npm install
 npm run dev
 ```
 
-Open `http://localhost:3000`. Run `npm run lint`, `npm run typecheck`, and `npm run build` from `apps/web`. See [Frontend Setup](docs/12-Frontend-Setup.md) for details. The API scaffold and its setup instructions will be added as that work begins.
+Open `http://localhost:3000`. From `apps/web`, run `npm run lint`, `npm run format:check`, `npm run typecheck`, and `npm run build` to verify changes. See [Frontend Setup](docs/12-Frontend-Setup.md) for formatting, styling, and command details. The API scaffold and its setup instructions will be added as that work begins.
 
 ### Prerequisites
 

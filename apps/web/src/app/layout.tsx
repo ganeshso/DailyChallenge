@@ -3,9 +3,11 @@ import type { Metadata } from "next";
 import "./globals.css";
 
 export const metadata: Metadata = {
-  title: "Daily Challenge | Small steps in maths",
-  description:
-    "Teacher-guided daily maths challenges for students in Classes 3–5.",
+  title: {
+    default: "Daily Challenge",
+    template: "%s | Daily Challenge",
+  },
+  description: "Daily maths challenges for students in Classes 3–5.",
 };
 
 export default function RootLayout({
@@ -15,7 +17,7 @@ export default function RootLayout({
 }>) {
   return (
     <html lang="en">
-      <body>{children}</body>
+      <body className="min-h-screen antialiased">{children}</body>
     </html>
   );
 }
