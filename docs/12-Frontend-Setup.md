@@ -1,6 +1,6 @@
 # Frontend Setup
 
-The Daily Challenge web app is a minimal Next.js application for the teacher-facing proof of concept. It currently contains a placeholder landing page and no business functionality or backend integration.
+The Daily Challenge web app is a minimal Next.js application. Its landing page is a student-facing preview for daily maths challenges for Classes 3–5. The initial proof of concept also includes teacher-facing functionality planned for later implementation. The current page is a placeholder and does not yet provide application features or backend integration.
 
 ## Prerequisites
 
@@ -11,6 +11,7 @@ The Daily Challenge web app is a minimal Next.js application for the teacher-fac
 
 ```text
 apps/web/
+  README.md               # Frontend-specific setup and commands
   public/                 # Static assets
   src/
     app/

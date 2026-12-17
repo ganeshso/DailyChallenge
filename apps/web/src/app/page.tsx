@@ -33,33 +33,43 @@ export default function Home() {
           </p>
         </div>
 
-        <div
-          aria-label="A preview of a daily maths challenge"
+        <section
+          aria-labelledby="challenge-preview-title"
           className="relative mx-auto grid aspect-square w-full max-w-sm place-items-center rounded-[2rem] bg-secondary p-6 sm:p-10"
-          role="img"
         >
-          <div className="absolute top-8 right-8 size-8 rotate-12 rounded-lg bg-accent sm:top-10 sm:right-10" />
-          <div className="absolute bottom-10 left-8 size-5 rounded-full bg-primary/30 sm:bottom-12 sm:left-10" />
+          <div
+            aria-hidden="true"
+            className="absolute top-8 right-8 size-8 rotate-12 rounded-lg bg-accent sm:top-10 sm:right-10"
+          />
+          <div
+            aria-hidden="true"
+            className="absolute bottom-10 left-8 size-5 rounded-full bg-primary/30 sm:bottom-12 sm:left-10"
+          />
           <div className="w-full rounded-3xl border bg-card p-7 shadow-sm sm:p-9">
-            <p className="text-sm font-semibold tracking-wide text-primary uppercase">
-              Today&apos;s little challenge
+            <h2
+              className="text-sm font-semibold tracking-wide text-primary uppercase"
+              id="challenge-preview-title"
+            >
+              Example daily challenge
+            </h2>
+            <p className="mt-6 text-center text-2xl font-bold tracking-tight text-foreground sm:text-3xl">
+              What is 12 plus 8?
             </p>
-            <p className="mt-6 text-center text-4xl font-bold tracking-tight text-foreground sm:text-5xl">
-              12 + 8 = ?
-            </p>
-            <div aria-hidden="true" className="mt-8 flex justify-center gap-3">
-              <span className="grid size-12 place-items-center rounded-xl bg-muted text-sm font-semibold text-foreground/70">
-                18
-              </span>
-              <span className="grid size-12 place-items-center rounded-xl bg-muted text-sm font-semibold text-foreground/70">
-                20
-              </span>
-              <span className="grid size-12 place-items-center rounded-xl bg-muted text-sm font-semibold text-foreground/70">
-                22
-              </span>
-            </div>
+            <ul
+              aria-label="Answer choices"
+              className="mt-8 flex list-none justify-center gap-3 p-0"
+            >
+              {[18, 20, 22].map((answer) => (
+                <li
+                  className="grid size-12 place-items-center rounded-xl bg-muted text-sm font-semibold text-foreground/70"
+                  key={answer}
+                >
+                  {answer}
+                </li>
+              ))}
+            </ul>
           </div>
-        </div>
+        </section>
       </section>
 
       <footer className="border-t pt-5 text-sm text-foreground/60">

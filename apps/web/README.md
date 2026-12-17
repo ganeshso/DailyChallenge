@@ -1,37 +1,29 @@
-The Daily Challenge web frontend is a Next.js App Router application for the teacher-facing POC.
+# Daily Challenge Web Frontend
 
-## Getting Started
+This Next.js app provides a student-facing landing page for daily maths challenges for Classes 3–5. The initial proof of concept also includes teacher-facing functionality planned for later implementation; this page is a placeholder and does not yet provide application features or backend integration.
 
-First, run the development server:
+## Run locally
+
+Prerequisites: Node.js 20.9 or newer and npm.
+
+From the repository root:
 
 ```bash
+cd apps/web
 npm install
 npm run dev
 ```
 
-Open [http://localhost:3000](http://localhost:3000) with your browser to see the Daily Challenge landing page.
+Open [http://localhost:3000](http://localhost:3000).
 
-## Project scripts
+## Commands
 
-- `npm run lint` checks the application with ESLint.
-- `npm run typecheck` runs the TypeScript compiler without emitting files.
-- `npm run build` creates the production build.
+Run these from `apps/web`:
 
-You can start editing the page by modifying `src/app/page.tsx`. The page auto-updates as you edit the file.
+- `npm run lint` — check code with ESLint.
+- `npm run format` — format files with Prettier.
+- `npm run format:check` — verify formatting without changing files.
+- `npm run typecheck` — check TypeScript.
+- `npm run build` — create the production build.
 
-Styling uses Tailwind CSS. Keep provider credentials and private environment variables out of browser code.
-
-## Learn More
-
-To learn more about Next.js, take a look at the following resources:
-
-- [Next.js Documentation](https://nextjs.org/docs) - learn about Next.js features and API.
-- [Learn Next.js](https://nextjs.org/learn) - an interactive Next.js tutorial.
-
-You can check out [the Next.js GitHub repository](https://github.com/vercel/next.js) - your feedback and contributions are welcome!
-
-## Deploy on Vercel
-
-The easiest way to deploy your Next.js app is to use the [Vercel Platform](https://vercel.com/new?utm_medium=default-template&filter=next.js&utm_source=create-next-app&utm_campaign=create-next-app-readme) from the creators of Next.js.
-
-Check out our [Next.js deployment documentation](https://nextjs.org/docs/app/building-your-application/deploying) for more details.
+See the [Frontend Setup guide](../../docs/12-Frontend-Setup.md) for project structure, styling conventions, and setup details.
