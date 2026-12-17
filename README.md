@@ -89,3 +89,7 @@ Implementation work is tracked in Jira under project key `DC`.
 ## Git workflow
 
 The project follows a simplified GitFlow strategy with protected `main` and `develop` branches and pull-request-based integration. See [`docs/11-Git-Workflow.md`](docs/11-Git-Workflow.md) for branch naming, merge, release, and hotfix conventions.
+
+## Continuous integration
+
+GitHub Actions validates frontend and backend changes on pull requests and shared branches. See [`docs/14-CI-CD-Setup.md`](docs/14-CI-CD-Setup.md) for workflow triggers, checks, security settings, and local validation commands. Deployment/CD is not configured.
