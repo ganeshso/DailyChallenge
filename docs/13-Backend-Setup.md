@@ -1,19 +1,25 @@
 # Backend Setup
 
-The Daily Challenge API is a Python 3.11+ FastAPI application managed with uv. The current scaffold provides Pydantic v2 settings, OpenAPI metadata, and an empty central `/api/v1` router. No health endpoint, database connection, authentication, or feature behavior is included in this subtask.
+The Daily Challenge API is a Python 3.11+ FastAPI application managed with uv. The current implementation provides Pydantic v2 settings, an application factory, a central `/api/v1` router, and a process-level health endpoint. Database connectivity, authentication, and business feature functionality will be introduced in their respective implementation stories.
 
 ## Structure
 
 ```text
 apps/api/
   app/
-    api/v1/router.py   # Central version 1 API router
-    core/config.py     # Environment-based settings
-    modules/           # Feature packages are added with their stories
-    main.py            # Application factory and ASGI entry point
-  .env.example         # Non-secret local defaults
-  pyproject.toml       # Dependencies and Ruff configuration
-  uv.lock              # Resolved dependencies
+    api/
+      v1/
+        health.py
+        router.py
+    core/
+      config.py
+    modules/
+    main.py
+  tests/
+    test_health.py
+  .env.example
+  pyproject.toml
+  uv.lock
 ```
 
 Keep HTTP route registration in the central versioned router. Feature routes, schemas, services, repositories, and models belong within their feature module boundaries. Keep business logic out of route handlers. Add module packages as the corresponding feature work starts; avoid placeholder files for future modules.
