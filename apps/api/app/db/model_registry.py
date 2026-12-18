@@ -1,0 +1,10 @@
+"""Central Alembic metadata registry and feature model import point.
+
+Import each feature-owned model module here as models are introduced. Model
+modules should import ``Base`` from ``app.db.base`` and must not import this
+registry, keeping registration one-way and avoiding circular imports.
+"""
+
+from app.db.base import Base
+
+metadata = Base.metadata

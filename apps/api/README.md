@@ -42,3 +42,24 @@ uv run ruff format --check .
 The application debug setting defaults to `false`. It is only enabled when explicitly configured, not automatically for production. Tests use pytest and Starlette's `TestClient` with its current `httpx2` backend.
 
 API modules and shared settings live under `app/`. Versioned HTTP routes are collected in `app/api/v1/router.py` and included centrally at `/api/v1`. Add feature logic to its module rather than putting business logic in route handlers. See [Backend Setup](../../docs/13-Backend-Setup.md) and [System Architecture](../../docs/03-System-Architecture.md).
+
+## SQLAlchemy models and migrations
+
+`app.db.Base` is the shared SQLAlchemy declarative base. Feature-owned model modules should subclass it and be imported from `app/db/model_registry.py`; model modules should import `Base` directly rather than the registry. Alembic reads this registry's metadata. The initial baseline revision is intentionally empty because no domain models are in scope yet.
+
+Run migration commands from `apps/api`. On a new development database, apply the checked-in empty baseline first. After adding model classes, generate and review a revision before applying it:
+
+```bash
+# Initialize a new development database with the empty baseline.
+uv run alembic upgrade head
+
+# After adding model classes, generate and inspect a migration.
+uv run alembic revision --autogenerate -m "describe schema change"
+
+# Apply the new migration.
+uv run alembic upgrade head
+uv run alembic current
+uv run alembic downgrade -1
+```
+
+Review every generated revision before applying it. `DAILY_CHALLENGE_DATABASE_URL` comes from the same `.env`/settings as the API; no database URL is stored in `alembic.ini`. `uv run alembic upgrade head --sql` renders offline SQL without connecting. See [Backend Setup](../../docs/13-Backend-Setup.md) for more details.

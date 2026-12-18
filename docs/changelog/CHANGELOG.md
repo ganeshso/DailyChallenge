@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Added the SQLAlchemy declarative Base and Alembic setup with application settings, explicit model registry, and an empty baseline migration; documented schema migration commands.
 - Added sanitized database connectivity failure logging and a 10-second PostgreSQL connection timeout.
 - Added secure, environment-based Supabase PostgreSQL connectivity using SQLAlchemy 2.x and psycopg 3, lazy engine/session setup, sanitized database health checks, isolated tests, and local connection guidance.
 - Added frontend and backend GitHub Actions CI workflows with pull request path filtering from the merge base, read-only permissions, and weekly Dependabot updates; documented branch protection and repository security settings. Deployment/CD remains out of scope.
