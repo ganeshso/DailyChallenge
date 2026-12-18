@@ -5,7 +5,7 @@ from collections.abc import Generator
 from functools import lru_cache
 
 from sqlalchemy import Engine, create_engine, text
-from sqlalchemy.engine import make_url
+from sqlalchemy.engine import URL, make_url
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session, sessionmaker
 
@@ -22,22 +22,38 @@ class DatabaseConfigurationError(ValueError):
 @lru_cache(maxsize=4)
 def _create_engine(database_url: str) -> Engine:
     """Create and cache an engine without opening a database connection."""
+    sqlalchemy_url = _make_postgresql_url(database_url)
+    return create_engine(
+        sqlalchemy_url,
+        pool_pre_ping=True,
+        hide_parameters=True,
+        connect_args={"connect_timeout": DATABASE_CONNECT_TIMEOUT_SECONDS},
+    )
+
+
+def _make_postgresql_url(database_url: str) -> URL:
+    """Parse and normalize a PostgreSQL URL without exposing parse errors."""
     try:
         url = make_url(database_url)
         if url.get_backend_name() != "postgresql":
             raise ValueError
-        sqlalchemy_url = url.set(drivername="postgresql+psycopg")
-        return create_engine(
-            sqlalchemy_url,
-            pool_pre_ping=True,
-            hide_parameters=True,
-            connect_args={"connect_timeout": DATABASE_CONNECT_TIMEOUT_SECONDS},
-        )
+        return url.set(drivername="postgresql+psycopg")
     except Exception:
         # SQLAlchemy and URL parsing exceptions can contain the supplied URL.
         raise DatabaseConfigurationError(
             "DAILY_CHALLENGE_DATABASE_URL must be a valid PostgreSQL connection URL."
         ) from None
+
+
+def get_database_url(settings: Settings | None = None) -> URL:
+    """Return the validated PostgreSQL URL from application settings."""
+    configured_settings = settings or get_settings()
+    database_url = configured_settings.database_url
+    if database_url is None:
+        raise DatabaseConfigurationError(
+            "Set DAILY_CHALLENGE_DATABASE_URL to a PostgreSQL connection URL."
+        )
+    return _make_postgresql_url(database_url.get_secret_value())
 
 
 def get_database_engine(settings: Settings | None = None) -> Engine:

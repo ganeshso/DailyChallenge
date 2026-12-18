@@ -34,3 +34,7 @@
 - Make webhook updates and outbound notifications idempotent.
 
 This document is an initial design baseline. Update it when the implemented schema is agreed.
+
+## SQLAlchemy metadata and migration baseline
+
+The shared SQLAlchemy 2.x declarative base is `app.db.Base`. Feature-owned model modules are registered for Alembic by importing them from `app/db/model_registry.py`; model modules import the base directly to avoid a reverse dependency. The initial Alembic revision is intentionally empty because no domain models have been approved for implementation. Applying it records the revision in Alembic's `alembic_version` table and does not create or alter domain tables. See [Backend Setup](13-Backend-Setup.md) for migration commands.

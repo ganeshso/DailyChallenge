@@ -10,10 +10,17 @@ apps/api/
     api/v1/health.py
     core/config.py
     core/database.py
+    db/base.py
+    db/model_registry.py
     main.py
+  alembic/
+    env.py
+    versions/0001_empty_baseline.py
+  alembic.ini
   tests/
     test_database.py
     test_health.py
+    test_models_and_migrations.py
   .env.example
   pyproject.toml
   uv.lock
@@ -69,6 +76,36 @@ This is a process-level check; it intentionally does not depend on PostgreSQL. T
 - Check VPN and firewall rules for outbound access to the selected database host and port.
 - The health response intentionally hides the underlying driver error. Check local server diagnostics without printing the URL or credentials.
 - Treat the URI as a password. Keep `.env` out of Git and rotate the database password if it is disclosed.
+
+## SQLAlchemy models and Alembic migrations
+
+`app.db.Base` is the shared SQLAlchemy 2.x `DeclarativeBase`. Feature modules own their model classes and import `Base` from `app.db.base`. Import each model module in `app/db/model_registry.py`; Alembic imports this registry to populate `Base.metadata`. The registry must not be imported by feature model modules, which keeps imports one-way and avoids circular dependencies.
+
+The initial revision `0001_empty_baseline` deliberately creates no domain tables. No domain models exist in this story's scope. Alembic records the applied revision in its own `alembic_version` table.
+
+Run commands from `apps/api`, with `DAILY_CHALLENGE_DATABASE_URL` configured in `.env` or the process environment. On a new development database, apply the checked-in empty baseline first. After adding model classes, generate and inspect a revision before applying it:
+
+```bash
+# Initialize a new development database with the empty baseline.
+uv run alembic upgrade head
+
+# After adding model classes, create a revision from registered metadata.
+uv run alembic revision --autogenerate -m "describe schema change"
+
+# Apply all pending revisions, including the new one.
+uv run alembic upgrade head
+
+# Inspect the revision currently applied to this database.
+uv run alembic current
+
+# Downgrade by one revision (review the migration's downgrade first).
+uv run alembic downgrade -1
+
+# Render the upgrade SQL without connecting to a database.
+uv run alembic upgrade head --sql
+```
+
+Online migration commands use the existing `get_database_engine` and settings from DC-18. `alembic.ini` contains no database URL. URL parsing stays in SQLAlchemy's `URL` object rather than ConfigParser interpolation, so percent-encoded credentials are handled without writing them to the configuration or logs. Autogeneration requires a reachable development database to compare its schema; review generated operations before applying them. Do not use downgrade commands against a shared database without reviewing their effects.
 
 ## Code quality
 

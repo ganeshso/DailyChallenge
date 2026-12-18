@@ -1,0 +1,5 @@
+Alembic migration scripts for the Daily Challenge API.
+
+Migration generation and execution commands are documented in
+../../docs/13-Backend-Setup.md. Feature model modules must be imported from
+app/db/model_registry.py to register their tables for autogeneration.
