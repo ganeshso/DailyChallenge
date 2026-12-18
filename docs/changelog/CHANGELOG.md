@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Added authenticated `GET /api/v1/auth/me`, returning only the verified JWT subject as `user_id`, with token-free endpoint tests and local verification guidance.
 - Added environment-driven Supabase ES256 JWT verification through JWKS, separated framework-independent verification from the auth module's FastAPI dependency, sanitized 401/503 responses, and isolated key-rotation and credential-safety tests.
 - Added the SQLAlchemy declarative Base and Alembic setup with application settings, explicit model registry, and an empty baseline migration; documented schema migration commands.
 - Added sanitized database connectivity failure logging and a 10-second PostgreSQL connection timeout.

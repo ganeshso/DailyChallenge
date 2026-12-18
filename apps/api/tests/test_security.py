@@ -14,6 +14,7 @@ from fastapi.testclient import TestClient
 from jwt import PyJWKClient
 from jwt.exceptions import PyJWKClientConnectionError
 
+from app.api.v1.router import router as api_v1_router
 from app.core import security
 from app.core.config import Settings
 from app.modules.auth import dependencies
@@ -116,6 +117,13 @@ def make_protected_client() -> TestClient:
     ):
         return {"user_id": user.user_id}
 
+    return TestClient(test_app)
+
+
+def make_api_client() -> TestClient:
+    """Build a test client with the production versioned API router."""
+    test_app = FastAPI()
+    test_app.include_router(api_v1_router, prefix="/api/v1")
     return TestClient(test_app)
 
 
@@ -447,3 +455,67 @@ def test_missing_configuration_and_jwks_failure_return_safe_503(
         "detail": "Authentication service is unavailable."
     }
     assert "sensitive jwks failure" not in unavailable_response.text
+
+
+def test_auth_me_returns_only_verified_user_identity(
+    monkeypatch: pytest.MonkeyPatch,
+    settings: Settings,
+    signing_key: SigningKeyFixture,
+) -> None:
+    """The endpoint returns verified sub and ignores client-supplied identity data."""
+    install_test_jwks(monkeypatch, signing_key)
+    monkeypatch.setattr(dependencies, "get_settings", lambda: settings)
+    token = make_token(signing_key, settings)
+
+    response = make_api_client().get(
+        "/api/v1/auth/me?user_id=attacker&role=admin",
+        headers={"Authorization": f"Bearer {token}"},
+    )
+
+    assert response.status_code == 200
+    assert response.json() == {"user_id": "verified-user-123"}
+
+
+def test_auth_me_requires_bearer_token() -> None:
+    """The endpoint rejects a request without an Authorization header."""
+    response = make_api_client().get("/api/v1/auth/me")
+
+    assert response.status_code == 401
+    assert response.headers["www-authenticate"] == "Bearer"
+
+
+def test_auth_me_rejects_invalid_token(
+    monkeypatch: pytest.MonkeyPatch,
+    settings: Settings,
+) -> None:
+    """The endpoint maps malformed access tokens to a generic 401 response."""
+    monkeypatch.setattr(dependencies, "get_settings", lambda: settings)
+
+    response = make_api_client().get(
+        "/api/v1/auth/me",
+        headers={"Authorization": "Bearer invalid-token-value"},
+    )
+
+    assert response.status_code == 401
+    assert response.headers["www-authenticate"] == "Bearer"
+    assert response.json() == {"detail": "Invalid authentication credentials."}
+
+
+def test_auth_me_rejects_expired_token(
+    monkeypatch: pytest.MonkeyPatch,
+    settings: Settings,
+    signing_key: SigningKeyFixture,
+) -> None:
+    """An expired but correctly signed token cannot access the endpoint."""
+    install_test_jwks(monkeypatch, signing_key)
+    monkeypatch.setattr(dependencies, "get_settings", lambda: settings)
+    token = make_token(signing_key, settings, claims={"exp": int(time.time()) - 60})
+
+    response = make_api_client().get(
+        "/api/v1/auth/me",
+        headers={"Authorization": f"Bearer {token}"},
+    )
+
+    assert response.status_code == 401
+    assert response.headers["www-authenticate"] == "Bearer"
+    assert response.json() == {"detail": "Invalid authentication credentials."}

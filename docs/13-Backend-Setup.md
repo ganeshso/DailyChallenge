@@ -85,7 +85,21 @@ Set `DAILY_CHALLENGE_SUPABASE_URL` in `apps/api/.env` to the Supabase project or
 
 Use `app.modules.auth.dependencies.get_current_user` as a FastAPI dependency on protected endpoints. It delegates ES256 signature and claim verification to framework-independent code in `app.core.security`, using the JWKS client. The dependency returns only the authenticated user ID from verified `sub`; it does not assign application roles. Missing/invalid tokens receive HTTP 401 with `WWW-Authenticate: Bearer`. Missing configuration or an unavailable signing-key endpoint receives a sanitized HTTP 503. Verification and JWKS errors are not logged with token content or returned to clients.
 
-Verification tests generate local P-256 keys and supply an in-memory JWKS response, so the backend test suite does not call Supabase. To manually exercise the JWKS integration, configure the two variables in local `.env` and use a Supabase-issued access token against a future protected route. This Story does not add an auth profile endpoint.
+Verification tests generate local P-256 keys and supply an in-memory JWKS response, so the backend test suite does not call Supabase. To verify the live token flow locally, configure `DAILY_CHALLENGE_SUPABASE_URL` and (if not using the default) `DAILY_CHALLENGE_SUPABASE_JWT_AUDIENCE` in `apps/api/.env`, start the API, and obtain an access token by signing in through a Supabase Auth client configured for the existing project. Send the token to the endpoint:
+
+```bash
+curl http://127.0.0.1:8000/api/v1/auth/me \
+  -H "Authorization: Bearer $SUPABASE_ACCESS_TOKEN"
+```
+
+PowerShell equivalent:
+
+```powershell
+$headers = @{ Authorization = "Bearer $env:SUPABASE_ACCESS_TOKEN" }
+Invoke-RestMethod http://127.0.0.1:8000/api/v1/auth/me -Headers $headers
+```
+
+The response contains only the verified `user_id`. A missing, invalid, or expired token returns HTTP 401; missing/invalid auth configuration or unavailable JWKS returns a sanitized HTTP 503. Keep access tokens out of source control, logs, and shared shell history. This endpoint does not perform application role authorization.
 
 ## SQLAlchemy models and Alembic migrations
 
