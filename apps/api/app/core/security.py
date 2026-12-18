@@ -1,12 +1,9 @@
-"""Supabase JWT verification and reusable FastAPI identity dependency."""
+"""Supabase JWT verification primitives, independent of API framework concerns."""
 
-from dataclasses import dataclass
 from functools import lru_cache
 from typing import Any
 
 import jwt
-from fastapi import Depends, HTTPException, status
-from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from jwt import PyJWKClient
 from jwt.exceptions import (
     PyJWKClientConnectionError,
@@ -34,13 +31,6 @@ class InvalidAccessTokenError(Exception):
 
 class AuthenticationServiceUnavailableError(Exception):
     """Raised when Supabase JWKS cannot be retrieved or parsed."""
-
-
-@dataclass(frozen=True, slots=True)
-class AuthenticatedUser:
-    """Minimal identity derived only from a successfully verified token subject."""
-
-    user_id: str
 
 
 @lru_cache(maxsize=16)
@@ -118,40 +108,3 @@ def verify_supabase_access_token(
     if not isinstance(subject, str) or not subject.strip():
         raise InvalidAccessTokenError("Invalid access token.")
     return claims
-
-
-_bearer_scheme = HTTPBearer(auto_error=False)
-
-
-def get_current_user(
-    credentials: HTTPAuthorizationCredentials | None = Depends(_bearer_scheme),
-) -> AuthenticatedUser:
-    """Authenticate a Bearer token and expose its verified subject as identity."""
-    if credentials is None or credentials.scheme.lower() != "bearer":
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Not authenticated.",
-            headers=_BEARER_CHALLENGE,
-        )
-
-    try:
-        settings = get_settings()
-        claims = verify_supabase_access_token(credentials.credentials, settings)
-    except (AuthenticationConfigurationError, ValidationError):
-        raise HTTPException(
-            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail="Authentication is not configured.",
-        ) from None
-    except AuthenticationServiceUnavailableError:
-        raise HTTPException(
-            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail="Authentication service is unavailable.",
-        ) from None
-    except InvalidAccessTokenError:
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Invalid authentication credentials.",
-            headers=_BEARER_CHALLENGE,
-        ) from None
-
-    return AuthenticatedUser(user_id=claims["sub"])

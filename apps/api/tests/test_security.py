@@ -16,6 +16,7 @@ from jwt.exceptions import PyJWKClientConnectionError
 
 from app.core import security
 from app.core.config import Settings
+from app.modules.auth import dependencies
 
 
 @dataclass(frozen=True)
@@ -111,7 +112,7 @@ def make_protected_client() -> TestClient:
 
     @test_app.get("/protected")
     def protected(
-        user: security.AuthenticatedUser = Depends(security.get_current_user),
+        user: dependencies.AuthenticatedUser = Depends(dependencies.get_current_user),
     ):
         return {"user_id": user.user_id}
 
@@ -357,7 +358,7 @@ def test_dependency_accepts_verified_identity_and_ignores_supplied_role(
 ) -> None:
     """The dependency identity comes from sub, not request-supplied values."""
     install_test_jwks(monkeypatch, signing_key)
-    monkeypatch.setattr(security, "get_settings", lambda: settings)
+    monkeypatch.setattr(dependencies, "get_settings", lambda: settings)
     token = make_token(signing_key, settings)
     client = make_protected_client()
 
@@ -390,7 +391,7 @@ def test_dependency_maps_invalid_token_without_echoing_token_or_claims(
 ) -> None:
     """HTTP errors and logs never expose a token or its unverified claim values."""
     install_test_jwks(monkeypatch, signing_key)
-    monkeypatch.setattr(security, "get_settings", lambda: settings)
+    monkeypatch.setattr(dependencies, "get_settings", lambda: settings)
     token = make_token(
         signing_key,
         settings,
@@ -422,7 +423,7 @@ def test_missing_configuration_and_jwks_failure_return_safe_503(
     """Auth misconfiguration and JWKS outages produce generic 503 responses."""
     token = make_token(signing_key, settings)
     client = make_protected_client()
-    monkeypatch.setattr(security, "get_settings", lambda: Settings(_env_file=None))
+    monkeypatch.setattr(dependencies, "get_settings", lambda: Settings(_env_file=None))
     configuration_response = client.get(
         "/protected", headers={"Authorization": f"Bearer {token}"}
     )
@@ -436,7 +437,7 @@ def test_missing_configuration_and_jwks_failure_return_safe_503(
         raise PyJWKClientConnectionError("sensitive jwks failure")
 
     jwks_client.fetch_data = fail_fetch  # type: ignore[method-assign]
-    monkeypatch.setattr(security, "get_settings", lambda: settings)
+    monkeypatch.setattr(dependencies, "get_settings", lambda: settings)
     unavailable_response = client.get(
         "/protected", headers={"Authorization": f"Bearer {token}"}
     )
