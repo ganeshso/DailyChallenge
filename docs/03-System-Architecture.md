@@ -18,7 +18,7 @@ Use a modular monolith with a separately deployed web frontend and API. Do not s
 
 Feature modules should own their routes, schemas, services, repositories, and models. Initial modules include users, students, classes, groups, topics, questions, challenges, responses, scoring, badges, and reports.
 
-The initial FastAPI scaffold lives under `apps/api/app`: `main.py` creates the application and registers `api/v1/router.py`, while `core/config.py` loads environment-based settings. Feature packages are added under `modules/` as their stories begin; do not create empty implementation packages for future modules. See [Backend Setup](13-Backend-Setup.md) for the package layout and local commands.
+The initial FastAPI scaffold lives under `apps/api/app`: `main.py` creates the application and registers `api/v1/router.py`, `core/config.py` loads environment-based settings, and `core/database.py` provides a lazy SQLAlchemy 2.x engine, session factory, request-scoped cleanup, and safe connectivity check for Supabase PostgreSQL. The process health route remains independent from the database; a separate database health route runs `SELECT 1`. Feature packages are added under `modules/` as their stories begin; do not create empty implementation packages for future modules. See [Backend Setup](13-Backend-Setup.md) for the package layout and local commands.
 
 ## Messaging boundary
 

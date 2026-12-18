@@ -1,21 +1,18 @@
 # Backend Setup
 
-The Daily Challenge API is a Python 3.11+ FastAPI application managed with uv. The current implementation provides Pydantic v2 settings, an application factory, a central `/api/v1` router, and a process-level health endpoint. Database connectivity, authentication, and business feature functionality will be introduced in their respective implementation stories.
+The Daily Challenge API is a Python 3.11+ FastAPI application managed with uv. It provides Pydantic v2 settings, an application factory, a central `/api/v1` router, process health, and lazy SQLAlchemy 2.x connectivity to Supabase PostgreSQL using psycopg 3. Authentication and business feature functionality are separate implementation stories.
 
 ## Structure
 
 ```text
 apps/api/
   app/
-    api/
-      v1/
-        health.py
-        router.py
-    core/
-      config.py
-    modules/
+    api/v1/health.py
+    core/config.py
+    core/database.py
     main.py
   tests/
+    test_database.py
     test_health.py
   .env.example
   pyproject.toml
@@ -28,42 +25,60 @@ Keep HTTP route registration in the central versioned router. Feature routes, sc
 
 - Python 3.11 or newer
 - uv
+- Access to the existing Supabase project
 
 From the repository root:
 
 ```bash
 cd apps/api
-uv sync
+uv sync --locked --python 3.11
 cp .env.example .env  # PowerShell: Copy-Item .env.example .env
 uv run uvicorn app.main:app --reload
 ```
 
 The API runs at `http://127.0.0.1:8000`. FastAPI serves interactive documentation at `/docs` and its OpenAPI schema at `/openapi.json`.
 
-## Settings
+## Settings and Supabase connection
 
-`app.core.config.Settings` reads environment variables with the `DAILY_CHALLENGE_` prefix and also loads `.env` for local development. Defaults are safe for local development. `.env.example` contains only non-secret values. Do not add credentials to source control.
+`app.core.config.Settings` reads environment variables with the `DAILY_CHALLENGE_` prefix and also loads `.env` from the API working directory. The required database setting is:
 
-The application factory in `app.main` supplies the configured application name, version, and debug value to FastAPI and registers the central router under `/api/v1`. Debug defaults to `false`; production does not enable it automatically. Future endpoints should be added through the central router or a feature router included by it.
+| Variable | Purpose |
+| --- | --- |
+| `DAILY_CHALLENGE_DATABASE_URL` | PostgreSQL URI for the existing Supabase project |
 
-## Health endpoint
+In the Supabase dashboard, open **Project Settings → Database → Connection string**, choose URI format, and copy the URI to `apps/api/.env`. Use the exact host, port, username, and database Supabase provides. If the password contains URI-reserved characters, percent-encode them. The checked-in `.env.example` uses placeholders only; never commit `.env`, credentials, or a real project URI.
 
-`GET /api/v1/health` returns HTTP 200 with the small response schema:
+The API uses SQLAlchemy 2.x and psycopg 3. `core/database.py` creates a cached engine only when a session or the database health route is requested. Creating the engine does not open a connection, and importing the application does not contact PostgreSQL. `pool_pre_ping` checks pooled connections before reuse, SQL parameters are hidden, and each request session is closed during dependency cleanup.
+
+## Health and local connectivity verification
+
+`GET /api/v1/health` returns HTTP 200 with:
 
 ```json
 {"status": "ok"}
 ```
 
-This process-level check does not connect to the database or check authentication, messaging, or other external services. It appears in Swagger UI and the generated OpenAPI schema.
+This is a process-level check; it intentionally does not depend on PostgreSQL. To verify Supabase connectivity, start the API and request `http://127.0.0.1:8000/api/v1/health/database`. The route executes `SELECT 1` and returns `200 {"status":"ok"}` when it succeeds. Missing or invalid configuration and connection failures return `503 {"status":"unavailable"}`. The response never contains a connection URL, credential, host, or driver error.
+
+### Troubleshooting
+
+- Confirm `.env` is in `apps/api` and the setting is exactly `DAILY_CHALLENGE_DATABASE_URL`.
+- Copy the full URI from the existing project's Database settings. Verify the host, port, username, database, and URI encoding.
+- Include `sslmode=require` as shown in `.env.example` to require TLS.
+- If the direct database host is unreachable because the network lacks IPv6 support, use the session pooler URI shown by Supabase. Match its supplied host, port, and username.
+- Check VPN and firewall rules for outbound access to the selected database host and port.
+- The health response intentionally hides the underlying driver error. Check local server diagnostics without printing the URL or credentials.
+- Treat the URI as a password. Keep `.env` out of Git and rotate the database password if it is disclosed.
 
 ## Code quality
 
 Run these commands from `apps/api`:
 
 ```bash
-uv run pytest
+uv sync --locked --python 3.11
 uv run ruff check .
 uv run ruff format --check .
+uv run pytest
 ```
 
-The `dev` dependency group provides pytest, `httpx2` for Starlette's current FastAPI `TestClient`, and Ruff linting and formatting. Tests run without a database, secrets, or external services. Dependencies are declared in `pyproject.toml` and resolved in `uv.lock`; use `uv sync` after changing the dependency manifest.
+Tests use fakes and do not require a live database, Supabase credentials, or external services. Dependencies are declared in `pyproject.toml` and resolved in `uv.lock`.
