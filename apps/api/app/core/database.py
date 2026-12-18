@@ -1,5 +1,6 @@
 """SQLAlchemy engine, session lifecycle, and connectivity helpers."""
 
+import logging
 from collections.abc import Generator
 from functools import lru_cache
 
@@ -9,6 +10,9 @@ from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session, sessionmaker
 
 from app.core.config import Settings, get_settings
+
+logger = logging.getLogger(__name__)
+DATABASE_CONNECT_TIMEOUT_SECONDS = 10
 
 
 class DatabaseConfigurationError(ValueError):
@@ -27,6 +31,7 @@ def _create_engine(database_url: str) -> Engine:
             sqlalchemy_url,
             pool_pre_ping=True,
             hide_parameters=True,
+            connect_args={"connect_timeout": DATABASE_CONNECT_TIMEOUT_SECONDS},
         )
     except Exception:
         # SQLAlchemy and URL parsing exceptions can contain the supplied URL.
@@ -75,5 +80,6 @@ def check_database_connectivity(engine: Engine) -> bool:
     try:
         with engine.connect() as connection:
             return connection.execute(text("SELECT 1")).scalar_one() == 1
-    except SQLAlchemyError:
+    except SQLAlchemyError as exc:
+        logger.warning("Database connectivity check failed (%s).", type(exc).__name__)
         return False

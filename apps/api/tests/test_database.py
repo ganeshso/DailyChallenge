@@ -81,7 +81,11 @@ def test_engine_is_created_lazily_and_uses_psycopg(
     assert engine is expected_engine
     assert len(calls) == 1
     assert calls[0][0].drivername == "postgresql+psycopg"
-    assert calls[0][1] == {"pool_pre_ping": True, "hide_parameters": True}
+    assert calls[0][1] == {
+        "pool_pre_ping": True,
+        "hide_parameters": True,
+        "connect_args": {"connect_timeout": 10},
+    }
     database._create_engine.cache_clear()
 
 
@@ -163,9 +167,16 @@ class FailingEngine:
         yield
 
 
-def test_connectivity_failure_is_safe_and_does_not_raise() -> None:
-    """Driver failures become a boolean and do not escape to callers."""
+def test_connectivity_failure_is_logged_without_sensitive_details(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Failures log the exception type but not its message or traceback."""
     assert database.check_database_connectivity(FailingEngine()) is False
+
+    assert "OperationalError" in caplog.text
+    assert "password=secret" not in caplog.text
+    assert "private.example" not in caplog.text
+    assert all(record.exc_info is None for record in caplog.records)
 
 
 def test_database_health_returns_sanitized_success(

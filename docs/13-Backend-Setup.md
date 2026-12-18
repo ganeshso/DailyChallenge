@@ -48,7 +48,7 @@ The API runs at `http://127.0.0.1:8000`. FastAPI serves interactive documentatio
 
 In the Supabase dashboard, open **Project Settings → Database → Connection string**, choose URI format, and copy the URI to `apps/api/.env`. Use the exact host, port, username, and database Supabase provides. If the password contains URI-reserved characters, percent-encode them. The checked-in `.env.example` uses placeholders only; never commit `.env`, credentials, or a real project URI.
 
-The API uses SQLAlchemy 2.x and psycopg 3. `core/database.py` creates a cached engine only when a session or the database health route is requested. Creating the engine does not open a connection, and importing the application does not contact PostgreSQL. `pool_pre_ping` checks pooled connections before reuse, SQL parameters are hidden, and each request session is closed during dependency cleanup.
+The API uses SQLAlchemy 2.x and psycopg 3. `core/database.py` creates a cached engine only when a session or the database health route is requested. Creating the engine does not open a connection, and importing the application does not contact PostgreSQL. Connection attempts use a 10-second timeout, `pool_pre_ping` checks pooled connections before reuse, SQL parameters are hidden, and each request session is closed during dependency cleanup. Failed connectivity checks log a sanitized message and exception type only; exception messages and tracebacks are omitted because they may contain connection details.
 
 ## Health and local connectivity verification
 
