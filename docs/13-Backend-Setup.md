@@ -52,6 +52,8 @@ The API runs at `http://127.0.0.1:8000`. FastAPI serves interactive documentatio
 | Variable | Purpose |
 | --- | --- |
 | `DAILY_CHALLENGE_DATABASE_URL` | PostgreSQL URI for the existing Supabase project |
+| `DAILY_CHALLENGE_SUPABASE_URL` | Supabase project origin used to derive JWT issuer and JWKS endpoint |
+| `DAILY_CHALLENGE_SUPABASE_JWT_AUDIENCE` | Expected JWT audience; defaults to `authenticated` |
 
 In the Supabase dashboard, open **Project Settings → Database → Connection string**, choose URI format, and copy the URI to `apps/api/.env`. Use the exact host, port, username, and database Supabase provides. If the password contains URI-reserved characters, percent-encode them. The checked-in `.env.example` uses placeholders only; never commit `.env`, credentials, or a real project URI.
 
@@ -76,6 +78,14 @@ This is a process-level check; it intentionally does not depend on PostgreSQL. T
 - Check VPN and firewall rules for outbound access to the selected database host and port.
 - The health response intentionally hides the underlying driver error. Check local server diagnostics without printing the URL or credentials.
 - Treat the URI as a password. Keep `.env` out of Git and rotate the database password if it is disclosed.
+
+## Supabase Auth JWT verification
+
+Set `DAILY_CHALLENGE_SUPABASE_URL` in `apps/api/.env` to the Supabase project origin, such as `https://your-project.supabase.co`. Settings derive the expected issuer (`<project-origin>/auth/v1`) and signing-key endpoint (`<project-origin>/auth/v1/.well-known/jwks.json`). Set `DAILY_CHALLENGE_SUPABASE_JWT_AUDIENCE` to the project's access-token audience when it differs from the standard `authenticated` value. Only public signing keys are fetched; do not add signing secrets, private keys, or service-role credentials to API settings.
+
+Use `app.core.security.get_current_user` as a FastAPI dependency on protected endpoints. It requires a valid Bearer token and verifies its ES256 signature, expiration, issuer, audience, and subject using the JWKS client. The dependency returns only the authenticated user ID from verified `sub`; it does not assign application roles. Missing/invalid tokens receive HTTP 401 with `WWW-Authenticate: Bearer`. Missing configuration or an unavailable signing-key endpoint receives a sanitized HTTP 503. Verification and JWKS errors are not logged with token content or returned to clients.
+
+Verification tests generate local P-256 keys and supply an in-memory JWKS response, so the backend test suite does not call Supabase. To manually exercise the JWKS integration, configure the two variables in local `.env` and use a Supabase-issued access token against a future protected route. This Story does not add an auth profile endpoint.
 
 ## SQLAlchemy models and Alembic migrations
 
