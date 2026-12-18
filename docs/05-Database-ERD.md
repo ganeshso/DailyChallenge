@@ -109,3 +109,11 @@ erDiagram
 - `GROUP_MEMBERSHIPS` is an entity because each row represents a distinct membership period. A partial unique index on active memberships prevents duplicate current group/student links while preserving prior periods.
 - The unique key labels on subject/topic names represent functional unique indexes on normalized lowercase values; for topics, the subject ID is part of the index. The `QUESTION_OPTIONS.display_order` unique key is composite with `question_id`.
 - The diagram shows the question-option relationship, but draft questions may temporarily have no options. Option writes and status changes lock their question row; a deferred database constraint trigger requires at least two options and exactly one correct option before an in-review/published question transaction commits. `is_correct` is never included in student response schemas.
+
+## Visual ERD
+
+![Daily Challenge Core Domain ERD](images/daily_challenge_core_domain_erd.png)
+
+[View scalable SVG version](images/daily_challenge_core_domain_erd.svg)
+
+The Mermaid diagram below provides an editable representation of the same model.
