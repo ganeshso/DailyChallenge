@@ -1,5 +1,119 @@
-# Database ERD
+# Core Domain Database ERD
 
-The ERD will be added when the initial SQLAlchemy models and relationships are agreed.
+This diagram is the DC-34 design for the nine application-owned core entities. `auth_users` represents the externally managed Supabase `auth.users` table and is shown only to make the profile identity FK explicit. Column types and constraints are detailed in [Database Design](04-Database-Design.md).
 
-Initial entity inventory is maintained in [Database Design](04-Database-Design.md).
+```mermaid
+erDiagram
+    AUTH_USERS ||--|| USER_PROFILES : "identity profile"
+    USER_PROFILES ||--o| STUDENTS : "optional student login"
+    ACADEMIC_CLASSES ||--o{ STUDENTS : "grade for"
+    USER_PROFILES ||--o{ LEARNING_GROUPS : "owns"
+    ACADEMIC_CLASSES o|--o{ LEARNING_GROUPS : "optional grade"
+    LEARNING_GROUPS ||--o{ GROUP_MEMBERSHIPS : "has periods"
+    STUDENTS ||--o{ GROUP_MEMBERSHIPS : "participates through"
+    SUBJECTS ||--o{ TOPICS : "contains"
+    TOPICS ||--o{ QUESTIONS : "categorizes"
+    USER_PROFILES o|--o{ QUESTIONS : "authors"
+    QUESTIONS ||--o{ QUESTION_OPTIONS : "has choices"
+
+    AUTH_USERS {
+        uuid id PK "Supabase-managed auth.users id"
+    }
+    USER_PROFILES {
+        uuid id PK, FK "Equals auth_users.id"
+        varchar display_name
+        text account_status
+        timestamptz created_at
+        timestamptz updated_at
+    }
+    STUDENTS {
+        uuid id PK
+        uuid user_profile_id FK, UK "Nullable; one student per login"
+        varchar display_name
+        uuid academic_class_id FK
+        text status
+        timestamptz created_at
+        timestamptz updated_at
+    }
+    ACADEMIC_CLASSES {
+        uuid id PK
+        smallint grade_level UK
+        text description
+        text status
+        timestamptz created_at
+        timestamptz updated_at
+    }
+    LEARNING_GROUPS {
+        uuid id PK
+        varchar name
+        uuid owner_user_profile_id FK
+        uuid academic_class_id FK "Nullable"
+        text status
+        timestamptz created_at
+        timestamptz updated_at
+    }
+    GROUP_MEMBERSHIPS {
+        uuid id PK
+        uuid learning_group_id FK, UK "Partial composite UK with student_id when active"
+        uuid student_id FK, UK "Partial composite UK with learning_group_id when active"
+        text status
+        timestamptz joined_at
+        timestamptz deactivated_at
+        timestamptz created_at
+        timestamptz updated_at
+    }
+    SUBJECTS {
+        uuid id PK
+        varchar name UK "Unique by lower(name)"
+        text description
+        text status
+        timestamptz created_at
+        timestamptz updated_at
+    }
+    TOPICS {
+        uuid id PK
+        uuid subject_id FK, UK "Composite UQ with lower(name)"
+        varchar name UK "Composite UQ by subject_id and lower(name)"
+        text description
+        integer display_order
+        text status
+        timestamptz created_at
+        timestamptz updated_at
+    }
+    QUESTIONS {
+        uuid id PK
+        uuid topic_id FK
+        text question_text
+        text difficulty
+        text explanation
+        text status
+        uuid created_by_user_profile_id FK "Nullable for seeded content"
+        timestamptz created_at
+        timestamptz updated_at
+    }
+    QUESTION_OPTIONS {
+        uuid id PK
+        uuid question_id FK, UK "Composite UQ with display_order"
+        text option_text
+        smallint display_order UK "Composite UQ with question_id"
+        boolean is_correct "Confidential answer key; at most one per question"
+        timestamptz created_at
+        timestamptz updated_at
+    }
+```
+
+## Diagram notes
+
+- There are nine application-owned entities. `AUTH_USERS` is external to the application schema and is managed by Supabase Auth.
+- Optionality is represented on the FK side: a student may have no linked login, a learning group may have no grade, and a question may have no human author when seeded by the system.
+- `GROUP_MEMBERSHIPS` is an entity because each row represents a distinct membership period. A partial unique index on active memberships prevents duplicate current group/student links while preserving prior periods.
+- The unique key labels on subject/topic names represent functional unique indexes on normalized lowercase values; for topics, the subject ID is part of the index. The `QUESTION_OPTIONS.display_order` unique key is composite with `question_id`.
+- The diagram shows the question-option relationship, but draft questions may temporarily have no options. Option writes and status changes lock their question row; a deferred database constraint trigger requires at least two options and exactly one correct option before an in-review/published question transaction commits. `is_correct` is never included in student response schemas.
+
+## Visual ERD
+
+![Daily Challenge Core Domain ERD](images/daily_challenge_core_domain_erd.png)
+
+[View scalable SVG version](images/daily_challenge_core_domain_erd.svg)
+
+The Mermaid diagram below provides an editable representation of the same model.
