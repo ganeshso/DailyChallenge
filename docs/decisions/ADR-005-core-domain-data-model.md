@@ -35,7 +35,7 @@ Class, subject, and topic are catalog records with explicit active/inactive stat
 
 ### Questions and answer-key integrity
 
-Questions move through draft, in-review, published, and archived lifecycle states. Published questions are immutable; corrections create a replacement and archive the prior question. Options belong to a question and contain an internal `is_correct` flag. A partial unique index guarantees at most one correct option. Because a normal PostgreSQL `CHECK` cannot guarantee a cross-row option count, option/status writes lock the owning question and a deferred constraint trigger ensures that in-review/published questions have at least two options and exactly one correct option at transaction commit. Student API response schemas must explicitly omit `is_correct` and explanations; only separately authorized teacher/admin flows may return correctness data.
+Questions move through draft, in-review, published, and archived lifecycle states. Published questions are immutable; corrections create a replacement and archive the prior question. Enforce this at both layers: backend services reject edits and permit only `published → archived`; a database `BEFORE UPDATE OR DELETE` trigger blocks content/author changes and deletion of published or archived questions, and makes archived rows terminal. The trigger allows only the archive transition (and the associated database-managed `updated_at` change). A companion `BEFORE INSERT OR UPDATE OR DELETE` trigger on `question_options` locks its parent question and rejects option mutations after publication or archival. Options belong to a question and contain an internal `is_correct` flag. A partial unique index guarantees at most one correct option. Because a normal PostgreSQL `CHECK` cannot guarantee a cross-row option count, option/status writes lock the owning question and a deferred constraint trigger ensures that in-review/published questions have at least two options and exactly one correct option at transaction commit. Student API response schemas must explicitly omit `is_correct` and explanations; only separately authorized teacher/admin flows may return correctness data.
 
 ### Audit timestamps and identifiers
 
@@ -61,6 +61,7 @@ The design establishes UUID references and retained membership/question lifecycl
 - Auth account deletion may require reassignment of groups and authored questions first. Account deactivation is preferred for normal lifecycle changes.
 - A nullable student profile FK supports students without accounts but permits only one student identity per profile; guardian/multiple-login relationships remain an open extension.
 - The design accepts a trigger for the published-question invariant; its implementation and transactional tests belong with the question-bank migration.
+- Published/archived question and option immutability will be guarded by both application validation and database triggers; the corresponding trigger behavior and error handling must be implemented and tested with DC-39.
 - A grade range of 1–12 is a current catalog constraint; expansion requires a reviewed migration.
 
 ## Security and privacy implications

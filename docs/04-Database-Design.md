@@ -64,7 +64,14 @@ Minimally identified educational participant. Students can exist without a login
 | `created_at` | `timestamptz` | No | `now()` | Creation audit timestamp |
 | `updated_at` | `timestamptz` | No | `now()` | Set by shared update trigger |
 
-The unique nullable `user_profile_id` allows a student without an individual account while preventing one profile from being linked to multiple student identities. The class FK is indexed with `status` for roster queries. Deactivate rather than delete a student with membership or future response history.
+The unique nullable `user_profile_id` allows a student without an individual account while preventing one profile from being linked to multiple student identities. Create the class roster index:
+
+```sql
+CREATE INDEX ix_students_academic_class_status
+ON students (academic_class_id, status);
+```
+
+This supports roster filtering by academic class and active/inactive status. Deactivate rather than delete a student with membership or future response history.
 
 ### `academic_classes`
 
@@ -164,9 +171,11 @@ Teacher-reviewed question-bank entry. Question text and explanation are trusted 
 
 Index `(topic_id, status, difficulty)` supports published-question selection and filtered bank management. The application enforces the review lifecycle `draft → in_review → published → archived`; in-review questions may return to draft. Published content is immutable; corrections create a replacement question and archive the old entry so future challenge history can continue to refer to the original. Human author deletion is restricted while authored questions exist.
 
+Enforce immutability at both layers. Backend question-bank services reject content edits after publication and return a clear validation error; only the `published → archived` status transition is allowed. A database `BEFORE UPDATE OR DELETE` trigger on `questions` rejects deletion of published/archived rows, rejects all content or authorship changes while in either state, and rejects status transitions except `published → archived` (an archived row is terminal). For an archived row, no business fields may change. The trigger may permit the database-maintained `updated_at` value to change during the allowed archive transition.
+
 ### `question_options`
 
-Multiple-choice answer options. `is_correct` is confidential answer-key data. It must only be selected by explicitly authorized teacher/admin response schemas and must never be serialized into student-facing schemas.
+Multiple-choice answer options. `is_correct` is confidential answer-key data. It must only be selected by explicitly authorized teacher/admin response schemas and must never be serialized into student-facing schemas. Options of a published or archived question are immutable as well.
 
 | Column | PostgreSQL type | Nullable | Default | Constraint / reference |
 | --- | --- | --- | --- | --- |
@@ -178,7 +187,7 @@ Multiple-choice answer options. `is_correct` is confidential answer-key data. It
 | `created_at` | `timestamptz` | No | `now()` | Creation audit timestamp |
 | `updated_at` | `timestamptz` | No | `now()` | Set by shared update trigger |
 
-Unique `(question_id, display_order)` provides stable ordering and its index supports option listing. `question_id` is immutable after option creation; replace an option by deleting and inserting within the authorized question-edit transaction. A partial unique index on `(question_id) WHERE is_correct` guarantees **at most one** correct choice. A deferred constraint trigger validates at transaction commit that every question in `in_review` or `published` state has at least two options and exactly one `is_correct=true` option. Option writes and question status changes must lock the owning question row before mutation, then the deferred trigger validates the final committed option set; this serializes concurrent edits around the cross-row invariant. Trigger checks run when a question status changes and when options are inserted, updated, or deleted, so options can be assembled in one transaction. PostgreSQL `CHECK` constraints cannot safely enforce counts in other rows; use the deferred trigger for this cross-row invariant, not a cross-table `CHECK` or application-only validation. See [PostgreSQL constraint guidance](https://www.postgresql.org/docs/current/ddl-constraints.html).
+Unique `(question_id, display_order)` provides stable ordering and its index supports option listing. `question_id` is immutable after option creation; replace an option by deleting and inserting within the authorized question-edit transaction. A database `BEFORE INSERT OR UPDATE OR DELETE` trigger on `question_options` locks the owning question and rejects any option mutation when the parent is published or archived. Backend services apply the same rule and return a clear validation error. A partial unique index on `(question_id) WHERE is_correct` guarantees **at most one** correct choice. A deferred constraint trigger validates at transaction commit that every question in `in_review` or `published` state has at least two options and exactly one `is_correct=true` option. Option writes and question status changes must lock the owning question row before mutation, then the deferred trigger validates the final committed option set; this serializes concurrent edits around the cross-row invariant. Trigger checks run when a question status changes and when options are inserted, updated, or deleted, so options can be assembled in one transaction. PostgreSQL `CHECK` constraints cannot safely enforce counts in other rows; use the deferred trigger for this cross-row invariant, not a cross-table `CHECK` or application-only validation. See [PostgreSQL constraint guidance](https://www.postgresql.org/docs/current/ddl-constraints.html).
 
 ## Lifecycle, relationships, and referential behavior
 
@@ -210,7 +219,7 @@ All listed FKs also use `ON UPDATE RESTRICT`; application UUID keys are immutabl
 
 ## SQLAlchemy 2.x and Alembic implementation guidance
 
-Future feature-owned models should import the shared `Base` from `app.db.base`; Alembic imports feature modules through `app.db.model_registry` so metadata is populated without reverse imports. Recommended SQLAlchemy mapping uses `Uuid(as_uuid=True)`, `DateTime(timezone=True)`, `server_default=text("gen_random_uuid()")` for generated IDs, and `server_default=func.now()` for timestamps. Represent case-insensitive and partial unique indexes with SQLAlchemy `Index(..., unique=True, postgresql_where=...)`/functional expressions. Implement `updated_at` and the published-question option invariant in reviewed Alembic migrations. Do not modify the empty baseline in place or apply this design directly to a database.
+Future feature-owned models should import the shared `Base` from `app.db.base`; Alembic imports feature modules through `app.db.model_registry` so metadata is populated without reverse imports. Recommended SQLAlchemy mapping uses `Uuid(as_uuid=True)`, `DateTime(timezone=True)`, `server_default=text("gen_random_uuid()")` for generated IDs, and `server_default=func.now()` for timestamps. Represent case-insensitive and partial unique indexes with SQLAlchemy `Index(..., unique=True, postgresql_where=...)`/functional expressions. Implement `updated_at`, published-question and question-option immutability guards, and the published-question option invariant in reviewed Alembic migrations. Do not modify the empty baseline in place or apply this design directly to a database.
 
 ## Future-domain boundaries
 
