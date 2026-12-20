@@ -7,7 +7,11 @@ $required = @(
     'DAILY_CHALLENGE_TEST_DATABASE_URL',
     'DAILY_CHALLENGE_TEST_POSTGRES_SYSTEM_IDENTIFIER'
 )
-$allowed = @($required)
+$optionalOptIns = @(
+    'DAILY_CHALLENGE_RUN_INTEGRATION_TESTS',
+    'DAILY_CHALLENGE_ALLOW_DESTRUCTIVE_TESTS'
+)
+$allowed = @($required + $optionalOptIns)
 if (-not (Test-Path -LiteralPath $integrationFile -PathType Leaf)) {
     throw 'Missing approved apps/api/.env.integration file.'
 }
@@ -24,6 +28,11 @@ foreach ($line in Get-Content -LiteralPath $integrationFile) {
 foreach ($key in $required) {
     if (-not $values.ContainsKey($key) -or [string]::IsNullOrWhiteSpace($values[$key])) {
         throw "Missing required integration configuration key: $key"
+    }
+}
+foreach ($key in $optionalOptIns) {
+    if ($values.ContainsKey($key) -and $values[$key] -ne '0') {
+        throw "Integration environment file cannot enable opt-in key: $key"
     }
 }
 
