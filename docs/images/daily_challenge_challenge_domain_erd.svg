@@ -1,0 +1,119 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1440" height="850" viewBox="0 0 1440 850" role="img" aria-labelledby="title description">
+  <title id="title">DC-52 accepted challenge domain design ERD</title>
+  <desc id="description">Implemented reference tables are shown in gray. Accepted but unimplemented DC-52 challenge, participant snapshot, and message outbox designs are shown in blue. Relationships show a group and question referenced by a challenge, student eligibility snapshots, verified staff authorship, and provider-independent outbox events.</desc>
+  <defs>
+    <marker id="arrow" markerWidth="10" markerHeight="8" refX="9" refY="4" orient="auto">
+      <path d="M0,0 L10,4 L0,8 z" fill="#536273"/>
+    </marker>
+    <style>
+      .title { font: 700 28px Arial, sans-serif; fill: #172b4d; }
+      .subtitle { font: 15px Arial, sans-serif; fill: #44546f; }
+      .box-title { font: 700 17px Arial, sans-serif; fill: #172b4d; }
+      .field { font: 13px Arial, sans-serif; fill: #253858; }
+      .note { font: 12px Arial, sans-serif; fill: #44546f; }
+      .implemented { fill: #f4f5f7; stroke: #7a869a; stroke-width: 2; }
+      .proposed { fill: #e9f2ff; stroke: #0052cc; stroke-width: 2.5; }
+      .rel { fill: none; stroke: #536273; stroke-width: 1.8; marker-end: url(#arrow); }
+      .rel-label { font: 12px Arial, sans-serif; fill: #344563; }
+    </style>
+  </defs>
+  <rect width="1440" height="850" fill="#ffffff"/>
+  <text x="48" y="48" class="title">Challenge domain ERD — DC-52 accepted design</text>
+  <text x="48" y="76" class="subtitle">Gray = implemented reference tables · Blue = accepted design only (no database tables or migration yet)</text>
+
+  <!-- Relationships are routed behind the table boxes. -->
+  <path class="rel" d="M365 235 C420 235 445 315 500 315"/>
+  <text x="382" y="260" class="rel-label">group_id · RESTRICT</text>
+  <path class="rel" d="M365 515 C420 515 445 405 500 405"/>
+  <text x="382" y="480" class="rel-label">question_id · RESTRICT</text>
+  <path class="rel" d="M925 350 C980 350 990 250 1045 250"/>
+  <text x="940" y="315" class="rel-label">publication snapshot</text>
+  <path class="rel" d="M365 680 C700 800 820 605 1045 460"/>
+  <text x="575" y="730" class="rel-label">student_id · RESTRICT</text>
+  <path class="rel" d="M925 455 C980 455 990 615 1045 615"/>
+  <text x="940" y="535" class="rel-label">challenge_id · RESTRICT</text>
+  <path class="rel" d="M700 635 C700 605 700 585 700 555"/>
+  <text x="715" y="600" class="rel-label">creator profile</text>
+
+  <g transform="translate(45 125)">
+    <rect class="implemented" width="320" height="220" rx="10"/>
+    <text x="18" y="30" class="box-title">learning_groups · implemented</text>
+    <text x="18" y="62" class="field">id uuid PK</text>
+    <text x="18" y="84" class="field">owner_user_profile_id uuid FK</text>
+    <text x="18" y="106" class="field">academic_class_id uuid FK NULL</text>
+    <text x="18" y="128" class="field">status text · active / inactive</text>
+    <text x="18" y="150" class="field">created_at, updated_at timestamptz</text>
+    <text x="18" y="188" class="note">NULL class means mixed-grade group.</text>
+  </g>
+
+  <g transform="translate(45 395)">
+    <rect class="implemented" width="320" height="220" rx="10"/>
+    <text x="18" y="30" class="box-title">questions · implemented</text>
+    <text x="18" y="62" class="field">id uuid PK</text>
+    <text x="18" y="84" class="field">topic_id, academic_class_id uuid FK</text>
+    <text x="18" y="106" class="field">question_text, difficulty, explanation</text>
+    <text x="18" y="128" class="field">status text · draft / in_review /</text>
+    <text x="18" y="150" class="field">published / archived</text>
+    <text x="18" y="188" class="note">Published content and options are immutable.</text>
+  </g>
+
+  <g transform="translate(500 225)">
+    <rect class="proposed" width="425" height="330" rx="10"/>
+    <text x="18" y="30" class="box-title">challenges · accepted design</text>
+    <text x="18" y="62" class="field">id uuid PK</text>
+    <text x="18" y="84" class="field">learning_group_id, question_id uuid FK</text>
+    <text x="18" y="106" class="field">created_by_user_profile_id uuid FK</text>
+    <text x="18" y="128" class="field">challenge_date date + time_zone text</text>
+    <text x="18" y="150" class="field">UNIQUE (learning_group_id, challenge_date)</text>
+    <text x="18" y="172" class="field">status · draft / published / closed / cancelled</text>
+    <text x="18" y="194" class="field">closes_at, published_at, closed_at timestamptz</text>
+    <text x="18" y="216" class="field">created_at, updated_at timestamptz</text>
+    <text x="18" y="254" class="note">One currently published immutable question reference.</text>
+    <text x="18" y="275" class="note">Asia/Kolkata default; explicit IANA zone per challenge.</text>
+    <text x="18" y="296" class="note">Local date; compatible class and grade-subset eligibility.</text>
+    <text x="18" y="317" class="note">Eligible grade/count preview; recalculated at publication.</text>
+  </g>
+
+  <g transform="translate(1045 125)">
+    <rect class="proposed" width="350" height="260" rx="10"/>
+    <text x="18" y="30" class="box-title">challenge_participants · accepted design</text>
+    <text x="18" y="62" class="field">challenge_id uuid PK, FK</text>
+    <text x="18" y="84" class="field">student_id uuid PK, FK</text>
+    <text x="18" y="106" class="field">display_name_snapshot varchar(120)</text>
+    <text x="18" y="128" class="field">grade_level_snapshot smallint</text>
+    <text x="18" y="150" class="field">snapshot_at timestamptz</text>
+    <text x="18" y="190" class="note">Inserted once, atomically on publication.</text>
+    <text x="18" y="212" class="note">Immutable eligibility and historical display.</text>
+    <text x="18" y="234" class="note">Future responses must match this composite key.</text>
+  </g>
+
+  <g transform="translate(1045 500)">
+    <rect class="proposed" width="350" height="260" rx="10"/>
+    <text x="18" y="30" class="box-title">message_outbox · accepted design</text>
+    <text x="18" y="62" class="field">id uuid PK · challenge_id uuid FK</text>
+    <text x="18" y="84" class="field">event_type text · idempotency_key UNIQUE</text>
+    <text x="18" y="106" class="field">payload jsonb · provider-neutral</text>
+    <text x="18" y="128" class="field">delivery_status · pending / processing /</text>
+    <text x="18" y="150" class="field">sent / failed · attempt_count integer</text>
+    <text x="18" y="172" class="field">available_at, claimed_at, sent_at timestamptz</text>
+    <text x="18" y="194" class="field">created_at, updated_at timestamptz</text>
+    <text x="18" y="226" class="note">Delivery state is separate from challenge status.</text>
+    <text x="18" y="246" class="note">No provider identifiers or answer-key data.</text>
+  </g>
+
+  <g transform="translate(45 660)">
+    <rect class="implemented" width="320" height="150" rx="10"/>
+    <text x="18" y="30" class="box-title">students · implemented</text>
+    <text x="18" y="62" class="field">id uuid PK · academic_class_id uuid FK</text>
+    <text x="18" y="84" class="field">display_name varchar(120) · status</text>
+    <text x="18" y="116" class="note">Snapshot stores only display name and grade.</text>
+  </g>
+
+  <g transform="translate(500 635)">
+    <rect class="implemented" width="425" height="145" rx="10"/>
+    <text x="18" y="30" class="box-title">user_profiles · implemented</text>
+    <text x="18" y="62" class="field">id uuid PK · display_name · account_status</text>
+    <text x="18" y="84" class="field">Admin / Teacher assignments are stored separately.</text>
+    <text x="18" y="116" class="note">API derives challenge creator from verified profile.</text>
+  </g>
+</svg>

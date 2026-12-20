@@ -1,0 +1,67 @@
+# ADR-009: Challenge Lifecycle, Eligibility Snapshot, and Transactional Outbox
+
+- Status: Accepted (DC-52 design; not implemented in the database or application).
+- Date: 2026-12-21
+- Depends on: [ADR-002](ADR-002-messaging-abstraction.md), [ADR-005](ADR-005-core-domain-data-model.md), DC-50 question persistence.
+
+## Context
+
+The product requires one manually published question per group per local day, a publication-time eligible-student count, answer polling, threshold/final explanation events, and provider-independent message preparation. Existing groups can be grade-specific or mixed-grade. Every approved question has one required `academic_class_id`. External message delivery must not share state with challenge lifecycle, and answer correctness must remain private.
+
+## Decision
+
+Approve the DC-52 design of three API-owned PostgreSQL tables: `challenges`, `challenge_participants`, and `message_outbox`. Their proposed columns, named constraints/indexes, lifecycle validation, and ERD are documented in [Database Design](../04-Database-Design.md) and [Database ERD](../05-Database-ERD.md). This ADR accepts the design only: no SQLAlchemy models, migrations, tables, APIs, workers, or delivery behavior have been implemented.
+
+### Challenge identity, dates, and lifecycle
+
+- One challenge references one group, one published immutable question, one verified creator, one local `challenge_date`, and an explicit IANA `time_zone`.
+- `uq_challenges_group_date` enforces one challenge per group per local calendar date, irrespective of grade.
+- `Asia/Kolkata` is the application default timezone for the POC. The application writes an explicit IANA timezone on each challenge. The database has no timezone default; offsets are not hard-coded.
+- `challenge_date` is interpreted in that stored timezone and is not recomputed from UTC. `published_at` and `closed_at` are timezone-aware instants. `published_at` is the actual manual publish instant. `closes_at` is the configured deadline and must be after publication. `closed_at` records the actual close instant and cannot precede publication.
+- Lifecycle is `draft → published → closed`, with `draft → cancelled`. Closed and cancelled are terminal. There is no scheduled lifecycle state.
+- Authorized staff may close a published challenge before `closes_at`. Close is idempotent: repeated close requests leave status, `closed_at`, deadline, and participant snapshot unchanged and do not enqueue a second close event.
+- Published challenge content and references are immutable except for the close transition and database-maintained `updated_at`.
+
+### Question and group compatibility
+
+- Only a question whose current status is `published` may be selected for a new challenge. Revalidate that status transactionally at challenge publication.
+- A grade-specific group's `academic_class_id` must equal the question's `academic_class_id`.
+- A mixed-grade group has `academic_class_id IS NULL`. Its challenge still contains one grade-specific question, and only active students whose current academic class matches that question are eligible.
+- Before publication, show the eligible grade and current eligible student count. Recalculate the set under the publication transaction and reject publication if no eligible students remain.
+- Eligibility snapshots control who may submit a future response. They do not guarantee that a future group messaging provider can restrict poll visibility to those students.
+- If a question is archived after challenge publication, the restrictive FK and immutable question history preserve the challenge's reference. Archival does not invalidate the historical challenge.
+
+### Participant snapshot
+
+- Publication inserts one immutable participant row per eligible student in the same transaction that publishes the challenge.
+- Composite PK `(challenge_id, student_id)` is the eligibility boundary for future response FKs.
+- Store only student ID, display-name snapshot, numeric grade snapshot, and snapshot time. Count snapshot rows rather than persisting a redundant eligible count.
+- Restrictive FKs retain snapshots. Roster membership, display-name, or class changes do not rewrite past eligibility.
+
+### Timezone and DST behavior
+
+- Application default is `Asia/Kolkata`; every challenge persists an explicit IANA timezone value.
+- Store publication and actual closure as timezone-aware database instants. Do not set a database timezone default or hard-code an IST offset.
+- Services validate IANA identifiers and convert local user input to an instant. Reject nonexistent/ambiguous DST local times unless input supplies an explicit UTC offset.
+- Keep the selected local `challenge_date` stable even if application defaults change later.
+
+### Transactional outbox and idempotency
+
+- Challenge publication, complete participant snapshot insertion, and the unique `challenge_published` outbox event commit atomically. Challenge closure and its unique `challenge_closed` event commit atomically. Threshold event creation belongs to the later response transaction.
+- Outbox state is independent: `pending`, `processing`, `sent`, or `failed`. Delivery failure never reopens, cancels, or otherwise changes challenge state.
+- Deterministic unique idempotency keys and unique `(challenge_id, event_type)` rows deduplicate one-shot publish, threshold, and close events. Manual close is itself idempotent.
+- A future worker claims due rows in a short transaction using `FOR UPDATE SKIP LOCKED`, commits before provider I/O, and records success/retry in a separate transaction. Delivery is at-least-once; external exactly-once delivery is not promised.
+- Payloads are provider-neutral and contain no Telegram IDs, credentials, answer correctness, or unnecessary student data. Adapters resolve logical recipients and provider identifiers.
+
+### Authorization and security
+
+- Require verified Supabase identity, active application profile, and database-stored Admin/Teacher role. Admins may manage all groups; Teachers may manage only groups they own. Derive creator ID from the verified profile.
+- Enable RLS on all proposed tables, with no browser policies and direct `PUBLIC`, `anon`, and `authenticated` privileges revoked. Trusted API services enforce role/resource authorization.
+- Students cannot mutate challenges, snapshots, or outbox rows. Student response projections must omit `question_options.is_correct`; no raw outbox payload is exposed to students.
+
+## Consequences
+
+- Challenge publish is an atomic database operation; external message delivery occurs after commit and is retried independently.
+- The eligible snapshot remains authoritative for response eligibility, while provider poll visibility may be broader for group delivery.
+- The schema and behavior remain proposed until later persistence/API stories implement them through reviewed changes. This accepted ADR creates no tables, models, services, scheduler, Telegram integration, scoring, or frontend behavior.
+- Response, scoring-ledger, provider identity mapping, Telegram updates, and delivery-child designs remain future work.
