@@ -45,6 +45,7 @@ def lock_classes(session: Session, class_ids: set[UUID]) -> dict[UUID, AcademicC
         .where(AcademicClass.id.in_(class_ids))
         .order_by(AcademicClass.id)
         .with_for_update()
+        .execution_options(populate_existing=True)
     )
     return {item.id: item for item in session.scalars(statement).all()}
 
@@ -71,5 +72,6 @@ def lock_active_groups_for_student(
         )
         .order_by(LearningGroup.id)
         .with_for_update(of=LearningGroup)
+        .execution_options(populate_existing=True)
     )
     return list(session.scalars(statement).all())

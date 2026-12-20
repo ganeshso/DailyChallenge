@@ -234,7 +234,7 @@ def remove_member(
                 status_code=404, detail="Active group membership not found."
             )
         membership.status = "inactive"
-        membership.deactivated_at = func.now()
+        membership.deactivated_at = func.clock_timestamp()
         session.commit()
         session.refresh(membership)
         return membership_response(membership, student)

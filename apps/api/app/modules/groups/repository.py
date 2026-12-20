@@ -26,7 +26,9 @@ def get_group(
     """Fetch one group and optionally lock it for a lifecycle transaction."""
     statement = select(LearningGroup).where(LearningGroup.id == group_id)
     if for_update:
-        statement = statement.with_for_update()
+        statement = statement.with_for_update().execution_options(
+            populate_existing=True
+        )
     return session.scalar(statement)
 
 
@@ -36,7 +38,9 @@ def get_class(
     """Fetch or lock a class whose status controls group eligibility."""
     statement = select(AcademicClass).where(AcademicClass.id == class_id)
     if for_update:
-        statement = statement.with_for_update()
+        statement = statement.with_for_update().execution_options(
+            populate_existing=True
+        )
     return session.scalar(statement)
 
 
@@ -46,7 +50,9 @@ def get_student(
     """Fetch or lock a student before membership changes."""
     statement = select(Student).where(Student.id == student_id)
     if for_update:
-        statement = statement.with_for_update()
+        statement = statement.with_for_update().execution_options(
+            populate_existing=True
+        )
     return session.scalar(statement)
 
 
@@ -76,7 +82,9 @@ def active_membership(
         GroupMembership.status == "active",
     )
     if for_update:
-        statement = statement.with_for_update()
+        statement = statement.with_for_update().execution_options(
+            populate_existing=True
+        )
     return session.scalar(statement)
 
 

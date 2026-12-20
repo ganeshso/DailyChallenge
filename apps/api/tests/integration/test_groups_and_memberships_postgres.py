@@ -12,6 +12,7 @@ from sqlalchemy.orm import Session
 from alembic import command
 from app.modules.classes.schemas import AcademicClassUpdate
 from app.modules.classes.services import update_class
+from app.modules.groups import repository as group_repository
 from app.modules.groups.schemas import LearningGroupCreate, LearningGroupUpdate
 from app.modules.groups.services import (
     add_member,
@@ -493,6 +494,120 @@ def test_dc47_services_preserve_history_and_block_invalidating_updates(
                 connection.execute(
                     text("DELETE FROM academic_classes WHERE id=:id"),
                     {"id": class_id},
+                )
+                connection.execute(
+                    text("DELETE FROM user_profiles WHERE id=:id"),
+                    {"id": profile_identity},
+                )
+                connection.execute(
+                    text("DELETE FROM auth.users WHERE id=:id"),
+                    {"id": profile_identity},
+                )
+
+        run_cleanup_preserving_failure(cleanup)
+
+
+def test_locked_group_query_refreshes_previously_loaded_attributes(
+    integration_session: Session,
+    migrated_integration_engine: Engine,
+    integration_lock,
+    profile_identity: UUID,
+) -> None:
+    """A locking read replaces stale identity-map state after waiting."""
+    current = ActiveUserProfile(
+        profile=UserProfile(id=profile_identity, display_name="DC-47 Owner"),
+        roles=frozenset({ApplicationRole.TEACHER}),
+    )
+    group = create_group(
+        integration_session, current, LearningGroupCreate(name="Lock refresh group")
+    )
+    try:
+        loaded = group_repository.get_group(integration_session, group.id)
+        assert loaded is not None and loaded.status == "active"
+        with migrated_integration_engine.begin() as connection:
+            connection.execute(
+                text("UPDATE learning_groups SET status='inactive' WHERE id=:id"),
+                {"id": group.id},
+            )
+
+        locked = group_repository.get_group(
+            integration_session, group.id, for_update=True
+        )
+
+        assert locked is loaded
+        assert locked is not None and locked.status == "inactive"
+    finally:
+        integration_session.rollback()
+
+        def cleanup() -> None:
+            verify_integration_lock(integration_lock)
+            with migrated_integration_engine.begin() as connection:
+                connection.execute(
+                    text("DELETE FROM learning_groups WHERE id=:id"), {"id": group.id}
+                )
+                connection.execute(
+                    text("DELETE FROM user_profiles WHERE id=:id"),
+                    {"id": profile_identity},
+                )
+                connection.execute(
+                    text("DELETE FROM auth.users WHERE id=:id"),
+                    {"id": profile_identity},
+                )
+
+        run_cleanup_preserving_failure(cleanup)
+
+
+def test_membership_removal_timestamp_is_after_transaction_start(
+    integration_session: Session,
+    migrated_integration_engine: Engine,
+    integration_lock,
+    profile_identity: UUID,
+) -> None:
+    """Removal time is evaluated after membership locks, not with transaction now()."""
+    class_id = integration_session.execute(
+        text("SELECT id FROM academic_classes WHERE grade_level=3")
+    ).scalar_one()
+    student_id = integration_session.execute(
+        text("""
+            INSERT INTO students (display_name, academic_class_id)
+            VALUES ('DC-47 Removal Clock', :class_id) RETURNING id
+        """),
+        {"class_id": class_id},
+    ).scalar_one()
+    current = ActiveUserProfile(
+        profile=UserProfile(id=profile_identity, display_name="DC-47 Owner"),
+        roles=frozenset({ApplicationRole.TEACHER}),
+    )
+    group = create_group(
+        integration_session, current, LearningGroupCreate(name="Removal clock group")
+    )
+    try:
+        membership = add_member(integration_session, current, group.id, student_id)
+        transaction_started_at = integration_session.execute(
+            text("SELECT transaction_timestamp()")
+        ).scalar_one()
+        time.sleep(0.05)
+
+        removed = remove_member(integration_session, current, group.id, student_id)
+
+        assert removed.membership_id == membership.membership_id
+        assert removed.deactivated_at is not None
+        assert removed.deactivated_at > transaction_started_at
+    finally:
+        integration_session.rollback()
+
+        def cleanup() -> None:
+            verify_integration_lock(integration_lock)
+            with migrated_integration_engine.begin() as connection:
+                connection.execute(
+                    text("DELETE FROM group_memberships WHERE learning_group_id=:id"),
+                    {"id": group.id},
+                )
+                connection.execute(
+                    text("DELETE FROM learning_groups WHERE id=:id"), {"id": group.id}
+                )
+                connection.execute(
+                    text("DELETE FROM students WHERE id=:id"), {"id": student_id}
                 )
                 connection.execute(
                     text("DELETE FROM user_profiles WHERE id=:id"),
