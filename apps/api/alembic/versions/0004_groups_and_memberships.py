@@ -161,9 +161,10 @@ def upgrade() -> None:
                NEW.created_at IS DISTINCT FROM OLD.created_at THEN
                 RAISE EXCEPTION 'Identity and creation time are immutable';
             END IF;
-            IF TG_TABLE_NAME = 'group_memberships' AND
-               NEW.joined_at IS DISTINCT FROM OLD.joined_at THEN
-                RAISE EXCEPTION 'Membership join time is immutable';
+            IF TG_TABLE_NAME = 'group_memberships' THEN
+                IF NEW.joined_at IS DISTINCT FROM OLD.joined_at THEN
+                    RAISE EXCEPTION 'Membership join time is immutable';
+                END IF;
             END IF;
             NEW.updated_at := now();
             RETURN NEW;
