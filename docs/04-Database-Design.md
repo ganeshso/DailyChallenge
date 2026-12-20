@@ -2,7 +2,7 @@
 
 ## Scope and status
 
-This document defines the approved design for the nine core learning-domain entities. DC-34 covered design only. DC-42 implements profiles and separate role assignments. Future database changes must be delivered through reviewed Alembic migrations based on the shared SQLAlchemy 2.x `app.db.Base` and explicit `app.db.model_registry` convention. The current empty baseline remains unchanged.
+This document defines the approved design for the nine core learning-domain entities. DC-34 covered design only. DC-42 implements profiles and separate role assignments; DC-44 implements academic classes and students in revision `0003_students_and_classes`. Remaining entities are design only. Future database changes must be delivered through reviewed Alembic migrations based on the shared SQLAlchemy 2.x `app.db.Base` and explicit `app.db.model_registry` convention. The original empty baseline remains unchanged.
 
 The entity relationship diagram is in [Database ERD](05-Database-ERD.md). Table names below use `snake_case` and are intended for the `public` schema, except for the Supabase-managed `auth.users` reference.
 
@@ -59,6 +59,8 @@ Revision `0002_user_profiles` implements profiles and the [ADR-006](decisions/AD
 
 ### `students`
 
+Revision `0003_students_and_classes` implements this table and seeds grade levels 3, 4, and 5 in `academic_classes`.
+
 Minimally identified educational participant. Students can exist without a login. Do not add date of birth, personal email, phone number, address, gender, or student number without an explicit product/privacy requirement.
 
 | Column | PostgreSQL type | Nullable | Default | Constraint / reference |
@@ -80,7 +82,11 @@ ON students (academic_class_id, status);
 
 This supports roster filtering by academic class and active/inactive status. Deactivate rather than delete a student with membership or future response history.
 
+DC-45 exposes the shared roster to Admin and Teacher roles. New students and class reassignments require an active class; only Admin may link or unlink a user profile. Class deactivation is refused while active students reference it.
+
 ### `academic_classes`
+
+Revision `0003_students_and_classes` implements this canonical grade catalog. It seeds grades 3, 4, and 5; other grade levels from 1 through 12 can be added through a trusted server-side workflow.
 
 Canonical grade-level catalog, not a school-year cohort or a classroom section. Display labels such as “Class 3” are derived from `grade_level`.
 
