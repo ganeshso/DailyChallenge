@@ -7,6 +7,7 @@ from uuid import uuid4
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
+from sqlalchemy.dialects import postgresql
 from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.orm import Session
 
@@ -83,9 +84,9 @@ def test_staff_can_retrieve_classes_and_students(
     student = student_row()
     client, session = make_client(role)
     monkeypatch.setattr(class_repository, "list_classes", lambda _: [item])
-    monkeypatch.setattr(class_repository, "get_class", lambda *_: item)
+    monkeypatch.setattr(class_repository, "get_class", lambda *_, **__: item)
     monkeypatch.setattr(student_repository, "list_students", lambda *_, **__: [student])
-    monkeypatch.setattr(student_repository, "get_student", lambda *_: student)
+    monkeypatch.setattr(student_repository, "get_student", lambda *_, **__: student)
 
     classes = client.get("/api/v1/classes")
     one_class = client.get(f"/api/v1/classes/{item.id}")
@@ -181,13 +182,15 @@ def test_class_deactivation_is_blocked_while_active_students_exist(
 ) -> None:
     item = class_row()
     client, session = make_client(ApplicationRole.ADMIN)
-    monkeypatch.setattr(class_repository, "get_class", lambda *_: item)
+    get_class = Mock(return_value=item)
+    monkeypatch.setattr(class_repository, "get_class", get_class)
     monkeypatch.setattr(class_repository, "count_active_students", lambda *_: 1)
 
     response = client.patch(f"/api/v1/classes/{item.id}", json={"status": "inactive"})
 
     assert response.status_code == 409
     session.commit.assert_not_called()
+    get_class.assert_called_once_with(session, item.id, for_update=True)
 
 
 def test_admin_can_update_class_and_deactivate_empty_class(
@@ -195,7 +198,7 @@ def test_admin_can_update_class_and_deactivate_empty_class(
 ) -> None:
     item = class_row()
     client, session = make_client(ApplicationRole.ADMIN)
-    monkeypatch.setattr(class_repository, "get_class", lambda *_: item)
+    monkeypatch.setattr(class_repository, "get_class", lambda *_, **__: item)
     monkeypatch.setattr(class_repository, "count_active_students", lambda *_: 0)
 
     response = client.patch(
@@ -215,7 +218,7 @@ def test_admin_class_patch_duplicate_grade_returns_conflict(
 ) -> None:
     item = class_row()
     client, session = make_client(ApplicationRole.ADMIN)
-    monkeypatch.setattr(class_repository, "get_class", lambda *_: item)
+    monkeypatch.setattr(class_repository, "get_class", lambda *_, **__: item)
     session.commit.side_effect = integrity_error()
 
     response = client.patch(f"/api/v1/classes/{item.id}", json={"grade_level": 5})
@@ -229,7 +232,7 @@ def test_class_missing_and_database_failure_are_sanitized(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     client, _ = make_client(ApplicationRole.ADMIN)
-    monkeypatch.setattr(class_repository, "get_class", lambda *_: None)
+    monkeypatch.setattr(class_repository, "get_class", lambda *_, **__: None)
     assert client.get(f"/api/v1/classes/{uuid4()}").status_code == 404
 
     def fail(_session):
@@ -267,7 +270,12 @@ def test_student_create_trims_name_and_requires_active_class(
 ) -> None:
     class_item = class_row()
     client, session = make_client(ApplicationRole.TEACHER)
-    monkeypatch.setattr(student_repository, "get_class", lambda *_: class_item)
+    locked_classes = Mock(
+        side_effect=lambda _session, ids: (
+            {class_item.id: class_item} if class_item.id in ids else {}
+        )
+    )
+    monkeypatch.setattr(student_repository, "lock_classes", locked_classes)
 
     def populate(item: Student) -> None:
         item.id = uuid4()
@@ -286,6 +294,7 @@ def test_student_create_trims_name_and_requires_active_class(
     assert response.status_code == 201
     assert response.json()["display_name"] == "New Student"
     assert response.json()["user_profile_id"] is None
+    assert class_item.id in locked_classes.call_args.args[1]
 
     class_item.status = "inactive"
     invalid_class = client.post(
@@ -294,7 +303,7 @@ def test_student_create_trims_name_and_requires_active_class(
     )
     assert invalid_class.status_code == 422
 
-    monkeypatch.setattr(student_repository, "get_class", lambda *_: None)
+    monkeypatch.setattr(student_repository, "lock_classes", lambda *_: {})
     missing_class = client.post(
         "/api/v1/students",
         json={"display_name": "Missing class", "academic_class_id": str(uuid4())},
@@ -308,7 +317,13 @@ def test_admin_can_create_student_with_existing_profile(
     class_item = class_row()
     profile_id = uuid4()
     client, session = make_client(ApplicationRole.ADMIN)
-    monkeypatch.setattr(student_repository, "get_class", lambda *_: class_item)
+    monkeypatch.setattr(
+        student_repository,
+        "lock_classes",
+        lambda _session, ids: (
+            {class_item.id: class_item} if class_item.id in ids else {}
+        ),
+    )
     monkeypatch.setattr(
         student_repository,
         "get_profile",
@@ -341,7 +356,13 @@ def test_admin_cannot_link_missing_profile(
 ) -> None:
     class_item = class_row()
     client, session = make_client(ApplicationRole.ADMIN)
-    monkeypatch.setattr(student_repository, "get_class", lambda *_: class_item)
+    monkeypatch.setattr(
+        student_repository,
+        "lock_classes",
+        lambda _session, ids: (
+            {class_item.id: class_item} if class_item.id in ids else {}
+        ),
+    )
     monkeypatch.setattr(student_repository, "get_profile", lambda *_: None)
 
     response = client.post(
@@ -374,7 +395,13 @@ def test_duplicate_student_profile_link_returns_conflict(
     class_item = class_row()
     profile_id = uuid4()
     client, session = make_client(ApplicationRole.ADMIN)
-    monkeypatch.setattr(student_repository, "get_class", lambda *_: class_item)
+    monkeypatch.setattr(
+        student_repository,
+        "lock_classes",
+        lambda _session, ids: (
+            {class_item.id: class_item} if class_item.id in ids else {}
+        ),
+    )
     monkeypatch.setattr(
         student_repository,
         "get_profile",
@@ -400,7 +427,7 @@ def test_student_patch_supports_deactivation_and_admin_unlink(
 ) -> None:
     student = student_row(user_profile_id=uuid4())
     client, session = make_client(ApplicationRole.ADMIN)
-    monkeypatch.setattr(student_repository, "get_student", lambda *_: student)
+    monkeypatch.setattr(student_repository, "get_student", lambda *_, **__: student)
     response = client.patch(
         f"/api/v1/students/{student.id}",
         json={"status": "inactive", "user_profile_id": None},
@@ -417,8 +444,13 @@ def test_student_reassignment_requires_an_active_class(
     student = student_row()
     target_class = class_row(status_value="inactive")
     client, session = make_client(ApplicationRole.TEACHER)
-    monkeypatch.setattr(student_repository, "get_student", lambda *_: student)
-    monkeypatch.setattr(student_repository, "get_class", lambda *_: target_class)
+    monkeypatch.setattr(student_repository, "get_student", lambda *_, **__: student)
+    locked_classes = Mock(
+        side_effect=lambda _session, ids: (
+            {target_class.id: target_class} if target_class.id in ids else {}
+        )
+    )
+    monkeypatch.setattr(student_repository, "lock_classes", locked_classes)
 
     response = client.patch(
         f"/api/v1/students/{student.id}",
@@ -427,13 +459,87 @@ def test_student_reassignment_requires_an_active_class(
 
     assert response.status_code == 422
     session.commit.assert_not_called()
+    assert student.academic_class_id in locked_classes.call_args.args[1]
+    assert target_class.id in locked_classes.call_args.args[1]
+
+
+@pytest.mark.parametrize("class_status", [None, "inactive"])
+def test_student_reactivation_requires_existing_active_class(
+    monkeypatch: pytest.MonkeyPatch,
+    class_status: str | None,
+) -> None:
+    student = student_row(status_value="inactive")
+    class_item = (
+        class_row(status_value=class_status) if class_status is not None else None
+    )
+    client, session = make_client(ApplicationRole.TEACHER)
+    monkeypatch.setattr(student_repository, "get_student", lambda *_, **__: student)
+    locked_classes = Mock(
+        return_value={class_item.id: class_item} if class_item is not None else {}
+    )
+    monkeypatch.setattr(student_repository, "lock_classes", locked_classes)
+
+    response = client.patch(f"/api/v1/students/{student.id}", json={"status": "active"})
+
+    assert response.status_code == 422
+    assert locked_classes.call_args.args[1] == {student.academic_class_id}
+    session.commit.assert_not_called()
+
+
+def test_student_reactivation_succeeds_with_active_class(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    student = student_row(status_value="inactive")
+    class_item = AcademicClass(
+        id=student.academic_class_id, grade_level=5, description=None
+    )
+    class_item.status = "active"
+    client, session = make_client(ApplicationRole.TEACHER)
+    monkeypatch.setattr(student_repository, "get_student", lambda *_, **__: student)
+    monkeypatch.setattr(
+        student_repository,
+        "lock_classes",
+        lambda _session, ids: (
+            {class_item.id: class_item} if class_item.id in ids else {}
+        ),
+    )
+
+    response = client.patch(f"/api/v1/students/{student.id}", json={"status": "active"})
+
+    assert response.status_code == 200
+    assert response.json()["status"] == "active"
+    session.commit.assert_called_once()
+
+
+def test_relevant_repository_reads_use_postgresql_row_locks() -> None:
+    class_session = Mock(spec=Session)
+    class_repository.get_class(class_session, uuid4(), for_update=True)
+    class_sql = str(
+        class_session.scalar.call_args.args[0].compile(dialect=postgresql.dialect())
+    )
+    assert "FOR UPDATE" in class_sql
+
+    student_session = Mock(spec=Session)
+    student_session.scalars.return_value.all.return_value = []
+    student_repository.lock_classes(student_session, {uuid4(), uuid4()})
+    student_sql = str(
+        student_session.scalars.call_args.args[0].compile(dialect=postgresql.dialect())
+    )
+    assert "ORDER BY academic_classes.id" in student_sql
+    assert "FOR UPDATE" in student_sql
+
+    student_repository.get_student(student_session, uuid4(), for_update=True)
+    student_row_sql = str(
+        student_session.scalar.call_args.args[0].compile(dialect=postgresql.dialect())
+    )
+    assert "FOR UPDATE" in student_row_sql
 
 
 def test_student_not_found_and_database_failure_are_sanitized(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     client, _ = make_client(ApplicationRole.TEACHER)
-    monkeypatch.setattr(student_repository, "get_student", lambda *_: None)
+    monkeypatch.setattr(student_repository, "get_student", lambda *_, **__: None)
     assert client.get(f"/api/v1/students/{uuid4()}").status_code == 404
 
     def fail(_session, **_filters):
@@ -460,7 +566,13 @@ def test_mutation_database_failures_are_sanitized(
 
     student_client, student_session = make_client(ApplicationRole.ADMIN)
     class_item = class_row()
-    monkeypatch.setattr(student_repository, "get_class", lambda *_: class_item)
+    monkeypatch.setattr(
+        student_repository,
+        "lock_classes",
+        lambda _session, ids: (
+            {class_item.id: class_item} if class_item.id in ids else {}
+        ),
+    )
     student_session.commit.side_effect = OperationalError(
         "INSERT", {}, RuntimeError("private student write")
     )

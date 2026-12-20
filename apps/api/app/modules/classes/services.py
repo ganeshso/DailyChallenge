@@ -18,9 +18,11 @@ def list_classes(session: Session) -> list[AcademicClass]:
         raise _unavailable() from None
 
 
-def get_class(session: Session, class_id: UUID) -> AcademicClass:
+def get_class(
+    session: Session, class_id: UUID, *, for_update: bool = False
+) -> AcademicClass:
     try:
-        item = repository.get_class(session, class_id)
+        item = repository.get_class(session, class_id, for_update=for_update)
     except SQLAlchemyError:
         raise _unavailable() from None
     if item is None:
@@ -49,7 +51,7 @@ def create_class(session: Session, data: AcademicClassCreate) -> AcademicClass:
 def update_class(
     session: Session, class_id: UUID, data: AcademicClassUpdate
 ) -> AcademicClass:
-    item = get_class(session, class_id)
+    item = get_class(session, class_id, for_update=True)
     changes = data.model_dump(exclude_unset=True)
     if changes.get("status") == "inactive":
         try:

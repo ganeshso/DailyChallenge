@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- DC-45 adds Admin/Teacher class and student roster APIs with strict request/response schemas, class lifecycle protection, active-class validation, Admin-only login-profile linking, and database-free authorization/error tests.
+- DC-45 adds Admin/Teacher class and student roster APIs with strict request/response schemas, transaction-locked class/student lifecycle checks, active-class reactivation validation, Admin-only login-profile linking, and database-free authorization/error tests.
 - DC-44 adds registered Student and AcademicClass models, a reversible `0003_students_and_classes` migration, grades 3–5 seed data, audit triggers, RLS/browser-role restrictions, and metadata/offline migration coverage. HTTP endpoints remain deferred to DC-45.
 - DC-43 adds active-profile resolution, stored Admin/Teacher role dependencies, and authenticated profile GET/PATCH endpoints with allowlisted display-name updates and automated authorization tests.
 - Hardened DC-42 PostgreSQL integration checks with per-physical-connection identity verification, independent Docker cluster pinning guidance, destructive migration preflight/recovery, SQLSTATE-specific permission assertions and targeted cleanup reporting.

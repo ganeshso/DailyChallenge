@@ -25,9 +25,11 @@ def list_students(
         raise _unavailable() from None
 
 
-def get_student(session: Session, student_id: UUID) -> Student:
+def get_student(
+    session: Session, student_id: UUID, *, for_update: bool = False
+) -> Student:
     try:
-        student = repository.get_student(session, student_id)
+        student = repository.get_student(session, student_id, for_update=for_update)
     except SQLAlchemyError:
         raise _unavailable() from None
     if student is None:
@@ -71,10 +73,25 @@ def create_student(session: Session, data: StudentCreate) -> Student:
 
 
 def update_student(session: Session, student_id: UUID, data: StudentUpdate) -> Student:
-    student = get_student(session, student_id)
+    student = get_student(session, student_id, for_update=True)
     changes = data.model_dump(exclude_unset=True)
+    reactivating = changes.get("status") == "active" and student.status != "active"
+    class_ids_to_lock: set[UUID] = set()
     if "academic_class_id" in changes:
-        _require_active_class(session, changes["academic_class_id"])
+        class_ids_to_lock.add(changes["academic_class_id"])
+        if student.status == "active":
+            class_ids_to_lock.add(student.academic_class_id)
+    if reactivating:
+        class_ids_to_lock.add(student.academic_class_id)
+    try:
+        locked_classes = repository.lock_classes(session, class_ids_to_lock)
+    except SQLAlchemyError:
+        raise _unavailable() from None
+    resulting_class_id = changes.get("academic_class_id", student.academic_class_id)
+    if "academic_class_id" in changes or reactivating:
+        resulting_class = locked_classes.get(resulting_class_id)
+        if resulting_class is None or resulting_class.status != "active":
+            raise _invalid_association("An existing active academic class is required.")
     profile_id = changes.get("user_profile_id")
     if profile_id is not None:
         _require_profile(session, profile_id)
@@ -111,7 +128,7 @@ def update_student(session: Session, student_id: UUID, data: StudentUpdate) -> S
 
 def _require_active_class(session: Session, class_id: UUID) -> None:
     try:
-        item = repository.get_class(session, class_id)
+        item = repository.lock_classes(session, {class_id}).get(class_id)
     except SQLAlchemyError:
         raise _unavailable() from None
     if item is None or item.status != "active":

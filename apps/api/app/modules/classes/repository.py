@@ -16,9 +16,14 @@ def list_classes(session: Session) -> list[AcademicClass]:
     )
 
 
-def get_class(session: Session, class_id: UUID) -> AcademicClass | None:
-    """Find a class by its application UUID."""
-    return session.get(AcademicClass, class_id)
+def get_class(
+    session: Session, class_id: UUID, *, for_update: bool = False
+) -> AcademicClass | None:
+    """Find a class, optionally locking its row until the session transaction ends."""
+    statement = select(AcademicClass).where(AcademicClass.id == class_id)
+    if for_update:
+        statement = statement.with_for_update()
+    return session.scalar(statement)
 
 
 def count_active_students(session: Session, class_id: UUID) -> int:

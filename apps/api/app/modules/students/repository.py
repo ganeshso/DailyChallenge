@@ -25,14 +25,27 @@ def list_students(
     return list(session.scalars(statement).all())
 
 
-def get_student(session: Session, student_id: UUID) -> Student | None:
-    """Find one student by UUID."""
-    return session.get(Student, student_id)
+def get_student(
+    session: Session, student_id: UUID, *, for_update: bool = False
+) -> Student | None:
+    """Find one student, optionally locking it for a lifecycle update."""
+    statement = select(Student).where(Student.id == student_id)
+    if for_update:
+        statement = statement.with_for_update()
+    return session.scalar(statement)
 
 
-def get_class(session: Session, class_id: UUID) -> AcademicClass | None:
-    """Find the class used for a student assignment."""
-    return session.get(AcademicClass, class_id)
+def lock_classes(session: Session, class_ids: set[UUID]) -> dict[UUID, AcademicClass]:
+    """Lock referenced classes in stable UUID order for lifecycle writes."""
+    if not class_ids:
+        return {}
+    statement = (
+        select(AcademicClass)
+        .where(AcademicClass.id.in_(class_ids))
+        .order_by(AcademicClass.id)
+        .with_for_update()
+    )
+    return {item.id: item for item in session.scalars(statement).all()}
 
 
 def get_profile(session: Session, profile_id: UUID) -> UserProfile | None:
