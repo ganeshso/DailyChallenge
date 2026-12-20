@@ -170,6 +170,8 @@ Ordered topic catalog within one subject.
 
 Unique expression index `(subject_id, lower(name))` prevents duplicate topic names within one subject. Index `(subject_id, status, display_order)` supports ordered active-topic lists. Deactivate topics with question history rather than deleting them. Initial Mathematics topics include Division, Fractions, Measurement, Time, and Money.
 
+DC-49 subject writes are Admin-only; Admins and Teachers may manage topics. Active topics require an active subject. New class associations require active grades and are replaced atomically; an existing association remains recorded when a grade is later deactivated. For class-specific question creation, select only active topics associated with an active applicable grade (enforced by DC-39).
+
 ### `topic_academic_classes` (DC-48)
 
 Associates catalog topics with canonical grade levels. It uses a composite primary key and restrictive foreign keys so the same association cannot be duplicated and referenced topics or grades cannot be deleted. `ix_topic_academic_classes_academic_class_id` supports grade-to-topic lookup. The migration associates each seeded Mathematics topic with existing active grades 3, 4, and 5; it resolves grades by `grade_level` and does not create or alter class records.

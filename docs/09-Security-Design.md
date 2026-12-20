@@ -41,7 +41,7 @@ Only active students can join active groups. Active class-specific groups requir
 
 ## Subject and topic catalogs
 
-Revision `0005_subjects_and_topics` enables RLS and revokes `PUBLIC`, `anon`, and `authenticated` table privileges on subjects, topics, and topic-grade associations. The migration seeds Mathematics topics and applicability using the trusted migration role. Catalog APIs and their Admin/Teacher authorization are deferred to DC-49; browser clients have no direct database access.
+Revision `0005_subjects_and_topics` enables RLS and revokes `PUBLIC`, `anon`, and `authenticated` table privileges on subjects, topics, and topic-grade associations. Catalog APIs require an active application profile and stored Admin/Teacher assignment. Both roles may read subjects and topics and manage topic-class associations; only Admin may create, edit, or deactivate subjects. Teacher and Admin topic writes derive identity from the verified profile dependency and cannot accept client role, identity, or audit fields. The API validates active subject/class eligibility inside row-locked transactions; new links require active classes, while links remain recorded if their class later becomes inactive. Browser clients have no direct table access. DC-39 must enforce active topic and applicable active class eligibility for new question content.
 
 PyJWT's JWKS client caches keys for five minutes and refreshes the key set when a token references a newly rotated `kid`. JWKS requests use a five-second timeout. See [Backend Setup](13-Backend-Setup.md) for local configuration and isolated testing guidance.
 

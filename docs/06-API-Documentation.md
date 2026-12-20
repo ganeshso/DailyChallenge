@@ -9,6 +9,7 @@ Endpoint groups:
 - Classes: `/classes`
 - Students: `/students`
 - Groups: `/groups`
+- Subjects and topics: `/subjects`, `/topics`
 - Questions: `/questions`
 - Challenges: `/challenges`
 - Reports: `/reports`
@@ -147,3 +148,31 @@ Updates only the authenticated caller's display name:
 ```
 
 Names are trimmed and must contain 1–120 characters after trimming. Additional properties such as `user_id`, `account_status`, or `roles` are rejected with `422 Unprocessable Entity`. The response has the same allowlisted profile shape as `GET /api/v1/users/me`.
+
+## Subjects and topics
+
+All subject and topic endpoints require a verified Supabase access token, an active application profile, and a stored Admin or Teacher role. Reads are available to both roles. Admins may create, update, and deactivate subjects. Admins and Teachers may create and update topics and manage their academic-class associations. JWT role claims and client-supplied identity, role, ownership, or audit fields are not trusted; request schemas reject unexpected fields.
+
+### `GET /api/v1/subjects` and `GET /api/v1/subjects/{subject_id}`
+
+List subjects in case-insensitive name order or retrieve one subject. Responses contain `id`, `name`, `description`, `status`, `created_at`, and `updated_at`.
+
+### `POST /api/v1/subjects` and `PATCH /api/v1/subjects/{subject_id}`
+
+Admin creates or updates a subject. Names are trimmed, nonblank, and limited to 100 characters. Names are unique case-insensitively. Status is `active` or `inactive`; deactivation returns `409` while active topics exist. Subjects are never hard-deleted.
+
+```json
+{"name":"Mathematics","description":null,"status":"active"}
+```
+
+### `GET /api/v1/topics` and `GET /api/v1/topics/{topic_id}`
+
+List or retrieve topics. The list accepts optional `subject_id`, `academic_class_id`, and `status=active|inactive` filters. Results use deterministic subject, display-order, name, and ID ordering. A class filter returns topics associated with that existing active class. Responses contain `id`, `subject_id`, `name`, `description`, `display_order`, `status`, `academic_class_ids`, `created_at`, and `updated_at`.
+
+### `POST /api/v1/topics` and `PATCH /api/v1/topics/{topic_id}`
+
+Admin and Teacher may create or update topics. Names are trimmed, nonblank, at most 100 characters, and unique case-insensitively within a subject. `display_order` is a non-negative integer. Active topics require an active subject. New class associations must reference existing active classes; an existing association to a class that later becomes inactive is retained. `academic_class_ids` is optional on create and defaults to an empty list. On PATCH, omission leaves associations unchanged; supplying a list replaces them atomically, including `[]` to remove all. Duplicate IDs are rejected. Inactive subjects cannot receive active topics, and inactive topics cannot be reactivated under an inactive subject. Topics and their historical associations are not hard-deleted.
+
+Topic selection for new class-specific question content must use active topics with an applicable active class. A topic with no class associations is not eligible for class-specific content; DC-39 owns question-bank enforcement.
+
+Missing resources return `404`, duplicate subject/topic names and lifecycle conflicts return `409`, invalid names or associations return `422`, and sanitized database failures return `503`. Authentication failures return `401`; missing or inactive profiles and insufficient roles return `403` as defined by the shared authorization dependencies.
