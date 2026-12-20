@@ -23,6 +23,7 @@ apps/api/
     env.py
     versions/0001_empty_baseline.py
     versions/0002_user_profiles.py
+    versions/0003_students_and_classes.py
   alembic.ini
   tests/
     test_database.py
@@ -53,7 +54,7 @@ uv run uvicorn app.main:app --reload
 
 The API runs at `http://127.0.0.1:8000`. FastAPI serves interactive documentation at `/docs` and its OpenAPI schema at `/openapi.json`.
 
-The profile endpoints are `GET /api/v1/users/me` and `PATCH /api/v1/users/me`. Profile identity comes only from the verified JWT subject. Active status and stored `user_profile_roles` rows control access; JWT claims and request fields do not grant application roles. PATCH accepts only a normalized display name. See [API Documentation](06-API-Documentation.md#user-profiles) and [Security Design](09-Security-Design.md).
+The profile endpoints are `GET /api/v1/users/me` and `PATCH /api/v1/users/me`. Profile identity comes only from the verified JWT subject. Active status and stored `user_profile_roles` rows control access; JWT claims and request fields do not grant application roles. PATCH accepts only a normalized display name. See [API Documentation](06-API-Documentation.md#user-profiles) and [Security Design](09-Security-Design.md). DC-44 adds database-only `AcademicClass` and `Student` models in their feature modules; their HTTP endpoints are deferred to DC-45.
 
 ## Settings and Supabase connection
 
