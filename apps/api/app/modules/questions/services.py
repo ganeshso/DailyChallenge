@@ -104,12 +104,14 @@ def update_question(
         snapshot = repository.get_question(session, question_id)
         if snapshot is None:
             raise HTTPException(404, "Question not found.")
+        snapshot_topic_id = UUID(str(snapshot.topic_id))
+        snapshot_academic_class_id = UUID(str(snapshot.academic_class_id))
         changes = data.model_dump(exclude_unset=True)
-        resulting_topic = changes.get("topic_id", snapshot.topic_id)
-        resulting_class = changes.get("academic_class_id", snapshot.academic_class_id)
+        resulting_topic = changes.get("topic_id", snapshot_topic_id)
+        resulting_class = changes.get("academic_class_id", snapshot_academic_class_id)
         classification_changed = (
-            resulting_topic != snapshot.topic_id
-            or resulting_class != snapshot.academic_class_id
+            resulting_topic != snapshot_topic_id
+            or resulting_class != snapshot_academic_class_id
         )
         if classification_changed:
             repository.lock_catalog_eligibility(
@@ -121,8 +123,8 @@ def update_question(
             raise HTTPException(404, "Question not found.")
         _require_editable(current, question)
         if (question.topic_id, question.academic_class_id) != (
-            snapshot.topic_id,
-            snapshot.academic_class_id,
+            snapshot_topic_id,
+            snapshot_academic_class_id,
         ):
             raise HTTPException(
                 409, "Question changed during the update. Please retry."
@@ -168,17 +170,19 @@ def update_question_status(
         snapshot = repository.get_question(session, question_id)
         if snapshot is None:
             raise HTTPException(404, "Question not found.")
+        snapshot_topic_id = UUID(str(snapshot.topic_id))
+        snapshot_academic_class_id = UUID(str(snapshot.academic_class_id))
         target_status = data.status
         if target_status in {"in_review", "published"}:
             repository.lock_catalog_eligibility(
-                session, snapshot.topic_id, snapshot.academic_class_id
+                session, snapshot_topic_id, snapshot_academic_class_id
             )
         question = repository.get_question(session, question_id, for_update=True)
         if question is None:
             raise HTTPException(404, "Question not found.")
         if (question.topic_id, question.academic_class_id) != (
-            snapshot.topic_id,
-            snapshot.academic_class_id,
+            snapshot_topic_id,
+            snapshot_academic_class_id,
         ):
             raise HTTPException(409, "Question classification changed. Please retry.")
         _require_status_permission(current, question, target_status)

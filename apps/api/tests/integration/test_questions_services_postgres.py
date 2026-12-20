@@ -234,6 +234,14 @@ def test_question_service_commits_remain_inside_outer_rollback(
             )
             assert published.status == "published"
             assert sum(option.is_correct for option in published.options) == 1
+            session.execute(text("SET CONSTRAINTS ALL IMMEDIATE"))
+            assert (
+                session.scalar(
+                    text("SELECT status FROM questions WHERE id=:id"),
+                    {"id": created.id},
+                )
+                == "published"
+            )
 
             with pytest.raises(HTTPException) as error:
                 services.update_question(

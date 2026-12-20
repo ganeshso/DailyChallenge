@@ -341,6 +341,89 @@ def test_admin_can_edit_any_draft(monkeypatch: pytest.MonkeyPatch) -> None:
     session.commit.assert_called_once()
 
 
+def test_update_rejects_concurrent_question_classification_change(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    current = profile(ApplicationRole.ADMIN)
+    question = question_row(owner=current.profile.id)
+    initial_topic_id = question.topic_id
+    initial_class_id = question.academic_class_id
+    new_topic_id = uuid4()
+    new_class_id = uuid4()
+    session = Mock()
+    calls = 0
+
+    def get_question(*_args, for_update=False):
+        nonlocal calls
+        calls += 1
+        if for_update:
+            question.topic_id = uuid4()
+            question.academic_class_id = uuid4()
+        return question
+
+    monkeypatch.setattr(repository, "get_question", get_question)
+    lock_eligibility = Mock()
+    monkeypatch.setattr(repository, "lock_catalog_eligibility", lock_eligibility)
+
+    with pytest.raises(Exception) as error:
+        services.update_question(
+            session,
+            current,
+            question.id,
+            QuestionUpdate(topic_id=new_topic_id, academic_class_id=new_class_id),
+        )
+
+    assert getattr(error.value, "status_code", None) == 409
+    lock_eligibility.assert_called_once_with(session, new_topic_id, new_class_id)
+    assert calls == 2
+    assert (question.topic_id, question.academic_class_id) != (
+        initial_topic_id,
+        initial_class_id,
+    )
+    session.commit.assert_not_called()
+    session.rollback.assert_called_once()
+
+
+def test_publication_rejects_concurrent_question_classification_change(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    current = profile(ApplicationRole.TEACHER)
+    question = question_row(owner=current.profile.id, status_value="in_review")
+    initial_topic_id = question.topic_id
+    initial_class_id = question.academic_class_id
+    session = Mock()
+    calls = 0
+
+    def get_question(*_args, for_update=False):
+        nonlocal calls
+        calls += 1
+        if for_update:
+            question.topic_id = uuid4()
+            question.academic_class_id = uuid4()
+        return question
+
+    monkeypatch.setattr(repository, "get_question", get_question)
+    lock_eligibility = Mock()
+    monkeypatch.setattr(repository, "lock_catalog_eligibility", lock_eligibility)
+
+    with pytest.raises(Exception) as error:
+        services.update_question_status(
+            session,
+            current,
+            question.id,
+            QuestionStatusUpdate(status="published"),
+        )
+
+    assert getattr(error.value, "status_code", None) == 409
+    lock_eligibility.assert_called_once_with(
+        session, initial_topic_id, initial_class_id
+    )
+    assert calls == 2
+    assert question.status == "in_review"
+    session.commit.assert_not_called()
+    session.rollback.assert_called_once()
+
+
 def test_teacher_can_review_another_authors_valid_question(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
