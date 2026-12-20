@@ -27,7 +27,7 @@ foreach ($key in $required) {
     }
 }
 
-$uv = (Get-Command uv).Source
+$uv = (Get-Command uv).Name
 $arguments = @('run', 'pytest')
 $arguments += @('--run-integration', '-m', 'integration and not destructive')
 $names = @(

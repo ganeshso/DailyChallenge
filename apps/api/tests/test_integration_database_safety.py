@@ -18,6 +18,7 @@ from tests.integration_support.database import (
     run_cleanup_preserving_failure,
     verify_dbapi_connection,
     verify_integration_database,
+    verify_integration_lock,
 )
 
 VALID_ENV = {
@@ -297,6 +298,29 @@ def test_alembic_wrapper_rolls_back_failed_operation() -> None:
         run_alembic(connection, target, fail)
     assert connection.active is False
     assert connection.rollbacks == 2
+
+
+@pytest.mark.parametrize("lock_state", [False, "connection-lost"])
+def test_lost_integration_lock_stops_before_mutation(lock_state: Any) -> None:
+    class LockConnection:
+        def execute(self, statement: Any) -> Any:
+            if lock_state == "connection-lost":
+                raise OSError("connection lost")
+
+            class Result:
+                def scalar_one(self) -> bool:
+                    return lock_state
+
+            return Result()
+
+        def rollback(self) -> None:
+            pass
+
+    writes: list[str] = []
+    with pytest.raises(IntegrationSafetyError, match="stop before further writes"):
+        verify_integration_lock(LockConnection())  # type: ignore[arg-type]
+        writes.append("DELETE")
+    assert writes == []
 
 
 @pytest.mark.parametrize("sqlstate", ["23505", "23503", "42601", "08006"])

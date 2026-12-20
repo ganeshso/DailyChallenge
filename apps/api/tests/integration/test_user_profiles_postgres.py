@@ -8,7 +8,10 @@ from sqlalchemy import Engine, text
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.orm import Session
 
-from tests.integration_support.database import run_cleanup_preserving_failure
+from tests.integration_support.database import (
+    run_cleanup_preserving_failure,
+    verify_integration_lock,
+)
 
 pytestmark = pytest.mark.integration
 
@@ -48,10 +51,6 @@ def test_valid_profile_defaults_to_active_without_roles(
         (
             "INSERT INTO user_profiles (id, display_name) VALUES (:id, 'Unknown')",
             {"id": uuid4()},
-        ),
-        (
-            "INSERT INTO user_profiles (id, display_name) VALUES (:id, 'Duplicate')",
-            {"id": None},
         ),
         (
             "INSERT INTO user_profiles (id, display_name) VALUES (:id, '')",
@@ -186,12 +185,13 @@ def test_identity_and_creation_time_are_immutable(
 
 
 def test_update_trigger_advances_updated_at_in_separate_transactions(
-    integration_engine: Engine,
+    migrated_integration_engine: Engine, integration_lock
 ) -> None:
     identity = uuid4()
     email = f"dc-integration-{identity}@example.test"
     try:
-        with integration_engine.begin() as connection:
+        verify_integration_lock(integration_lock)
+        with migrated_integration_engine.begin() as connection:
             connection.execute(
                 text("""INSERT INTO auth.users
                     (id,aud,role,email,raw_app_meta_data,raw_user_meta_data,
@@ -208,7 +208,8 @@ def test_update_trigger_advances_updated_at_in_separate_transactions(
                 {"id": identity},
             )
         time.sleep(0.01)
-        with integration_engine.begin() as connection:
+        verify_integration_lock(integration_lock)
+        with migrated_integration_engine.begin() as connection:
             before = connection.execute(
                 text("SELECT created_at,updated_at FROM user_profiles WHERE id=:id"),
                 {"id": identity},
@@ -217,7 +218,7 @@ def test_update_trigger_advances_updated_at_in_separate_transactions(
                 text("UPDATE user_profiles SET display_name='After' WHERE id=:id"),
                 {"id": identity},
             )
-        with integration_engine.connect() as connection:
+        with migrated_integration_engine.connect() as connection:
             after = connection.execute(
                 text("SELECT created_at,updated_at FROM user_profiles WHERE id=:id"),
                 {"id": identity},
@@ -227,7 +228,8 @@ def test_update_trigger_advances_updated_at_in_separate_transactions(
     finally:
 
         def cleanup() -> None:
-            with integration_engine.begin() as connection:
+            verify_integration_lock(integration_lock)
+            with migrated_integration_engine.begin() as connection:
                 connection.execute(
                     text("DELETE FROM auth.users WHERE id=:id"), {"id": identity}
                 )

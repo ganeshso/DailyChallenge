@@ -189,6 +189,28 @@ def verify_integration_database(
     _validate_identity(identity, target)
 
 
+def verify_integration_lock(connection: Connection) -> None:
+    """Fail closed if the session advisory lock is no longer held."""
+    try:
+        held = connection.execute(
+            text("""SELECT EXISTS (
+                SELECT 1 FROM pg_locks
+                WHERE locktype = 'advisory'
+                  AND pid = pg_backend_pid()
+                  AND classid = 0 AND objid = 420042 AND objsubid = 1
+            )""")
+        ).scalar_one()
+        connection.rollback()
+    except Exception:
+        raise IntegrationSafetyError(
+            "Integration lock connection was lost; stop before further writes."
+        ) from None
+    if not held:
+        raise IntegrationSafetyError(
+            "Integration advisory lock is no longer held; stop before further writes."
+        )
+
+
 def alembic_config_for_connection(connection: Connection) -> Any:
     """Build Alembic configuration with the guarded connection injected."""
     from alembic.config import Config

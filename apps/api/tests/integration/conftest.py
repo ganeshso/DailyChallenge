@@ -5,7 +5,7 @@ from collections.abc import Generator
 from uuid import UUID, uuid4
 
 import pytest
-from sqlalchemy import Engine, text
+from sqlalchemy import Engine, event, text
 from sqlalchemy.orm import Session
 
 from alembic import command
@@ -16,6 +16,7 @@ from tests.integration_support.database import (
     run_alembic,
     run_cleanup_preserving_failure,
     verify_integration_database,
+    verify_integration_lock,
 )
 
 
@@ -26,10 +27,8 @@ def integration_target() -> IntegrationTarget:
 
 
 @pytest.fixture(scope="session")
-def integration_engine(
-    integration_target: IntegrationTarget,
-) -> Generator[Engine, None, None]:
-    """Yield an engine only after checking the pinned PostgreSQL cluster ID."""
+def integration_lock(integration_target: IntegrationTarget) -> Generator:
+    """Hold the cooperating-run advisory lock on a dedicated connection."""
     engine = create_integration_engine(integration_target)
     connection = engine.connect()
     try:
@@ -43,7 +42,8 @@ def integration_engine(
             raise RuntimeError(
                 "Another integration session holds the exclusive test lock."
             )
-        yield engine
+        connection.rollback()
+        yield connection
     finally:
         if connection.in_transaction():
             connection.rollback()
@@ -58,9 +58,45 @@ def integration_engine(
 
 
 @pytest.fixture(scope="session")
-def migrated_integration_engine(integration_engine: Engine) -> Engine:
+def integration_engine(
+    integration_target: IntegrationTarget, integration_lock
+) -> Generator[Engine, None, None]:
+    """Yield a target-validated engine while the integration lock is held."""
+    engine = create_integration_engine(integration_target)
+
+    def check_lock_before_write(
+        _connection, _cursor, statement, _parameters, _context, _executemany
+    ) -> None:
+        words = statement.lstrip().split(maxsplit=1)
+        first_word = words[0].upper() if words else ""
+        if first_word in {
+            "INSERT",
+            "UPDATE",
+            "DELETE",
+            "MERGE",
+            "CREATE",
+            "ALTER",
+            "DROP",
+            "TRUNCATE",
+            "GRANT",
+            "REVOKE",
+        }:
+            verify_integration_lock(integration_lock)
+
+    event.listen(engine, "before_cursor_execute", check_lock_before_write)
+    try:
+        with engine.connect() as connection:
+            verify_integration_database(connection, integration_target)
+        yield engine
+    finally:
+        engine.dispose()
+
+
+@pytest.fixture(scope="session")
+def migrated_integration_engine(integration_engine: Engine, integration_lock) -> Engine:
     """Apply the current Alembic head only to the guarded local test database."""
     target = load_integration_target(os.environ)
+    verify_integration_lock(integration_lock)
     with integration_engine.connect() as connection:
         run_alembic(connection, target, lambda config: command.upgrade(config, "head"))
     return integration_engine
@@ -78,9 +114,11 @@ def destructive_integration_engine(
 @pytest.fixture
 def integration_session(
     migrated_integration_engine: Engine,
+    integration_lock,
 ) -> Generator[Session, None, None]:
     """Provide one rollback-only transaction for isolated integration data."""
     with Session(migrated_integration_engine) as session:
+        verify_integration_lock(integration_lock)
         transaction = session.begin()
         try:
             yield session

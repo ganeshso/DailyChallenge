@@ -285,7 +285,6 @@ For the migration lifecycle test, which downgrades application tables and reappl
 
 ```powershell
 $env:DAILY_CHALLENGE_ALLOW_DESTRUCTIVE_TESTS = '1'
-./scripts/Invoke-IntegrationTests.ps1 -Destructive
 ```
 
 The lifecycle test accepts only the known baseline or DC-42 head, rejects unrelated public application objects and nonempty profile tables, takes an advisory lock, and fingerprints protected Supabase schemas and unmanaged public objects. It verifies identity before Alembic operations and verifies final state using a fresh connection. Restoration is attempted after test failure; if it fails, the original failure and recovery problem are reported. Never run a reset automatically. Stop test execution and inspect revision/schema state manually before any recovery command. Do not run another database process concurrently; parallel destructive runs are unsupported.
