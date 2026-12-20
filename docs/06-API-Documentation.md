@@ -173,6 +173,46 @@ List or retrieve topics. The list accepts optional `subject_id`, `academic_class
 
 Admin and Teacher may create or update topics. Names are trimmed, nonblank, at most 100 characters, and unique case-insensitively within a subject. `display_order` is a non-negative integer. Active topics require an active subject. New class associations must reference existing active classes; an existing association to a class that later becomes inactive is retained. `academic_class_ids` is optional on create and defaults to an empty list. On PATCH, omission leaves associations unchanged; supplying a list replaces them atomically, including `[]` to remove all. Duplicate IDs are rejected. Inactive subjects cannot receive active topics, and inactive topics cannot be reactivated under an inactive subject. Topics and their historical associations are not hard-deleted.
 
-Topic selection for new class-specific question content must use active topics with an applicable active class. A topic with no class associations is not eligible for class-specific content; DC-39 owns question-bank enforcement.
+Topic selection for new class-specific question content must use active topics with an applicable active class. A topic with no class associations is not eligible for class-specific content; DC-51 enforces this on create, classification change, review submission, and publication.
 
 Missing resources return `404`, duplicate subject/topic names and lifecycle conflicts return `409`, invalid names or associations return `422`, and sanitized database failures return `503`. Authentication failures return `401`; missing or inactive profiles and insufficient roles return `403` as defined by the shared authorization dependencies.
+
+## Teacher question bank
+
+All question-bank routes require a verified Supabase token, an active application profile, and a database-stored Admin or Teacher role. Both roles can list and retrieve the shared question bank, including correctness and explanation fields. Admins can create and edit any draft or in-review question and archive any published question. Teachers can create questions, edit and submit their own drafts, review/return/publish any in-review question (including their own), and archive only their own published questions. There is no second-reviewer requirement.
+
+### `GET /api/v1/questions` and `GET /api/v1/questions/{question_id}`
+
+List in deterministic creation-time/UUID order or retrieve one question. The list accepts optional `topic_id`, `academic_class_id`, `difficulty=easy|medium|hard`, and `status=draft|in_review|published|archived` filters. Staff responses explicitly contain question ID, topic/class IDs, text, difficulty, explanation, status, author profile ID, timestamps, and ordered options with `id`, `option_text`, `display_order`, and `is_correct`.
+
+### `POST /api/v1/questions`
+
+Create a draft and its initial options atomically. The server sets `created_by_user_profile_id` from the verified active profile. The request accepts `topic_id`, `academic_class_id`, `question_text`, `difficulty`, optional `explanation`, and optional `options`. Each option accepts `option_text`, positive-smallint `display_order`, and `is_correct`.
+
+```json
+{
+  "topic_id": "00000000-0000-0000-0000-000000000000",
+  "academic_class_id": "00000000-0000-0000-0000-000000000000",
+  "question_text": "Which number is even?",
+  "difficulty": "easy",
+  "explanation": "An even number is divisible by two.",
+  "options": [
+    {"option_text": "2", "display_order": 1, "is_correct": true},
+    {"option_text": "3", "display_order": 2, "is_correct": false}
+  ]
+}
+```
+
+Question and option text are trimmed and must be nonblank. Display orders must be unique and between 1 and 32767. Drafts may have no options or an incomplete option set. Subject, topic, and class must be active, and the topic must be associated with the selected class.
+
+### `PATCH /api/v1/questions/{question_id}`
+
+Edit content only while the question is draft or in review. Omitted fields remain unchanged. Omitted `options` leaves choices unchanged; a supplied list atomically replaces all options. Classification changes require active eligible subject/topic/class records. The body cannot include status, author, identity, roles, or audit fields; use the status route for lifecycle changes. Empty updates return `422`.
+
+### `PATCH /api/v1/questions/{question_id}/status`
+
+Accepts `{"status":"in_review"}`, `{"status":"draft"}`, `{"status":"published"}`, or `{"status":"archived"}` only when it is a permitted next transition: draft to in-review; in-review to draft or published; published to archived. Entering in-review or publishing requires an active applicable catalog and at least two options with exactly one correct option. Return-to-draft and archival do not revalidate historical catalog activity. Published content/options are immutable, archived records are terminal, and published questions cannot be hard-deleted. Corrections require a new draft.
+
+Question and catalog rows are locked in the established subject, topic, class, then question order. Option replacement locks the parent question, deletes old options before inserting replacements, and commits as one transaction. Database triggers and deferred constraints remain the final integrity boundary. Invalid input/associations return `422`, ownership and role denials return `403`, lifecycle/data conflicts return `409`, missing records return `404`, and sanitized database failures return `503`.
+
+There is no student question-bank endpoint. The reusable student-safe schema contract contains only question ID/text and option ID/text/order; it excludes explanations, correctness flags, and answer-key metadata. It is tested independently for schema and serialized payload isolation.

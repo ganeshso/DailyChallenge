@@ -338,3 +338,7 @@ uv run pytest
 ```
 
 Tests use fakes and do not require a live database, Supabase credentials, or external services. Dependencies are declared in `pyproject.toml` and resolved in `uv.lock`.
+
+Revision `0006_questions_and_options` adds Question and QuestionOption persistence, historical class classification, lifecycle/immutability triggers, parent-row locking, deferred answer-set checks, partial uniqueness, RLS, and browser-role denial.
+
+DC-51 adds staff-authenticated question-bank routes through `app.modules.questions`. The module uses the shared request-scoped SQLAlchemy session and stored Admin/Teacher dependencies. Catalog eligibility locks subject, topic, and class before question writes; option replacement commits atomically. Student-safe response schemas are isolated from staff answer-key responses. No migration or new dependency is required.
