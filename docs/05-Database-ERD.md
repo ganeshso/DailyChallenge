@@ -1,6 +1,6 @@
 # Core Domain Database ERD
 
-This diagram covers the core application-owned entities. DC-42 implements profiles and role assignments; DC-44 implements students and academic classes; DC-46 implements learning groups and memberships; DC-48 implements subjects, topics, and grade applicability; DC-50 implements questions and options. `auth_users` represents the externally managed Supabase `auth.users` table and is shown only to make the profile identity FK explicit. Column types and constraints are detailed in [Database Design](04-Database-Design.md).
+This diagram shows implemented application tables and the proposed DC-52 challenge domain as separate entities. DC-42 implements profiles and role assignments; DC-44 implements students and academic classes; DC-46 implements learning groups and memberships; DC-48 implements subjects, topics, and grade applicability; DC-50 implements questions and options. `PROPOSED_CHALLENGES`, `PROPOSED_CHALLENGE_PARTICIPANTS`, and `PROPOSED_MESSAGE_OUTBOX` are design-only and do not exist in the database. `auth_users` represents the externally managed Supabase `auth.users` table. Column types and proposed constraints are detailed in [Database Design](04-Database-Design.md).
 
 ```mermaid
 erDiagram
@@ -19,6 +19,12 @@ erDiagram
     ACADEMIC_CLASSES ||--o{ QUESTIONS : "retained grade"
     USER_PROFILES o|--o{ QUESTIONS : "authors"
     QUESTIONS ||--o{ QUESTION_OPTIONS : "has choices"
+    LEARNING_GROUPS ||--o{ PROPOSED_CHALLENGES : "one per local date"
+    QUESTIONS ||--o{ PROPOSED_CHALLENGES : "immutable approved reference"
+    USER_PROFILES ||--o{ PROPOSED_CHALLENGES : "created by verified staff"
+    PROPOSED_CHALLENGES ||--o{ PROPOSED_CHALLENGE_PARTICIPANTS : "snapshots on publish"
+    STUDENTS ||--o{ PROPOSED_CHALLENGE_PARTICIPANTS : "eligible student snapshot"
+    PROPOSED_CHALLENGES ||--o{ PROPOSED_MESSAGE_OUTBOX : "queues provider-neutral event"
 
     AUTH_USERS {
         uuid id PK "Supabase-managed auth.users id"
@@ -113,6 +119,41 @@ erDiagram
         timestamptz created_at
         timestamptz updated_at
     }
+    PROPOSED_CHALLENGES {
+        uuid id PK
+        uuid learning_group_id FK
+        uuid question_id FK
+        uuid created_by_user_profile_id FK
+        date challenge_date "Local date in time_zone; unique with group"
+        text time_zone "IANA identifier"
+        text status "draft, published, closed, cancelled"
+        timestamptz closes_at
+        timestamptz published_at
+        timestamptz closed_at
+        timestamptz created_at
+        timestamptz updated_at
+    }
+    PROPOSED_CHALLENGE_PARTICIPANTS {
+        uuid challenge_id PK, FK
+        uuid student_id PK, FK
+        varchar display_name_snapshot
+        smallint grade_level_snapshot
+        timestamptz snapshot_at
+    }
+    PROPOSED_MESSAGE_OUTBOX {
+        uuid id PK
+        uuid challenge_id FK
+        text event_type
+        text idempotency_key UK
+        jsonb payload
+        text delivery_status
+        integer attempt_count
+        timestamptz available_at
+        timestamptz claimed_at
+        timestamptz sent_at
+        timestamptz created_at
+        timestamptz updated_at
+    }
 ```
 
 ## Diagram notes
@@ -124,11 +165,14 @@ erDiagram
 - `GROUP_MEMBERSHIPS` is an entity because each row represents a distinct membership period. A partial unique index on active memberships prevents duplicate current group/student links while preserving prior periods.
 - The unique key labels on subject/topic names represent functional unique indexes on normalized lowercase values; for topics, the subject ID is part of the index. The `QUESTION_OPTIONS.display_order` unique key is composite with `question_id`.
 - The diagram shows the question-option relationship, but draft questions may temporarily have no options. Option writes and status changes lock their question row; a deferred database constraint trigger requires at least two options and exactly one correct option before an in-review/published question transaction commits. `is_correct` is never included in student response schemas.
+- The three `PROPOSED_*` entities are DC-52 design proposals only. The composite participant key makes each student's publication-time eligibility unique. Outbox delivery state is independent from challenge lifecycle state. Mixed-grade eligibility is unresolved; the recommended subset policy and approval question are documented in Database Design and ADR-009.
 
 ## Visual ERD
 
-![Daily Challenge Core Domain ERD](images/daily_challenge_core_domain_erd.svg)
+![DC-52 proposed challenge domain ERD with implemented reference tables](images/daily_challenge_challenge_domain_erd.svg)
 
-[View scalable SVG version](images/daily_challenge_core_domain_erd.svg)
+[View scalable proposed challenge ERD](images/daily_challenge_challenge_domain_erd.svg)
+
+The [original core-domain SVG](images/daily_challenge_core_domain_erd.svg) predates DC-52 and depicts implemented tables only. The proposed challenge SVG labels implemented reference tables separately from proposed tables.
 
 The Mermaid diagram below provides an editable representation of the same model.

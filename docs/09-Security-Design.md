@@ -51,6 +51,14 @@ Revision `0005_subjects_and_topics` enables RLS and revokes `PUBLIC`, `anon`, an
 
 PyJWT's JWKS client caches keys for five minutes and refreshes the key set when a token references a newly rotated `kid`. JWKS requests use a five-second timeout. See [Backend Setup](13-Backend-Setup.md) for local configuration and isolated testing guidance.
 
+## Proposed challenge domain (DC-52 design only)
+
+The proposed `challenges`, `challenge_participants`, and `message_outbox` tables are not implemented. When implemented, they will be API-owned with RLS enabled, no browser policies, and direct `PUBLIC`, `anon`, and `authenticated` privileges revoked. Challenge mutations require a verified Supabase identity, active application profile, and stored Admin/Teacher assignment; Admin can manage all groups and Teacher only owned groups. Creator identity is derived from the verified profile. Student membership does not grant write access.
+
+Publication must atomically validate the active group and published compatible question, snapshot only eligible minimal student fields, change challenge lifecycle state, and enqueue a provider-neutral message event. Snapshot rows are immutable and retained by restrictive FKs. Outbox payloads must omit credentials, provider IDs, answer correctness, and other unnecessary student data; outbox delivery status is separate from challenge state. Student response projections must omit `question_options.is_correct` and must not expose raw outbox content.
+
+Mixed-grade compatibility remains a product decision. The proposed grade-subset policy publishes only to students matching the selected question's class and should expose the resulting eligible count before confirmation. An all-members policy cannot safely reuse a single grade-specific question without an approved grade-neutral or multi-question contract.
+
 ## Integration database safety
 
 Ordinary PostgreSQL integration tests are opt-in through the PowerShell runner and require the dedicated .env.integration target, exact loopback address/port, role/database, and independently pinned PostgreSQL system identifier. The runner scopes integration variables to test execution and sets destructive opt-in to 0; pytest also requires --run-integration. Migration lifecycle tests are unconditionally skipped and deferred until preflight, recovery, and lock-loss safeguards are complete. No integration path falls back to DAILY_CHALLENGE_DATABASE_URL. Test fixtures use rollback-only transactions; tests that commit create a unique synthetic Auth identity and remove only that identity in finally cleanup.

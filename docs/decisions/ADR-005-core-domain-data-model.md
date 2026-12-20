@@ -72,6 +72,10 @@ The DC-34 ERD's subject/topic catalog is implemented by DC-48 in revision `0005_
 
 Revision `0006_questions_and_options` implements the approved question-bank tables. Each question stores one required academic class independently from topic applicability, preserving its historical grade classification. Published question UUIDs are immutable for future challenge references. Partial uniqueness limits each question to one correct option, while deferred triggers validate the final option set at commit; parent row locks serialize option edits with publication. Question APIs and eligibility services remain DC-51 scope.
 
+### DC-52 challenge-domain proposal
+
+[ADR-009](ADR-009-challenge-lifecycle-and-outbox.md) proposes challenge, publication-time participant snapshot, and provider-independent outbox tables without modifying this ADR's implemented entity list. The proposal is design-only and awaits review. In particular, the product must approve how a single-grade question applies to a mixed-grade group before challenge persistence is implemented.
+
 ## Security and privacy implications
 
 - Supabase Auth owns credentials; application tables contain no password or token material.

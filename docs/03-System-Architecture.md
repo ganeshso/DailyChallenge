@@ -29,3 +29,11 @@ Challenge and scoring services must not call Telegram SDK methods directly. They
 ## Background work
 
 Start with a database-backed transactional outbox. Manual publishing is sufficient for the first POC. Add a lightweight scheduler only when required; avoid Redis/Celery initially.
+
+## Proposed DC-52 challenge architecture (design only)
+
+The challenge-domain proposal is documented in [ADR-009](decisions/ADR-009-challenge-lifecycle-and-outbox.md), [Database Design](04-Database-Design.md), and [Database ERD](05-Database-ERD.md). `challenges`, `challenge_participants`, and `message_outbox` are proposed only; they are not implemented tables, models, or services.
+
+Challenge domain services will own group/question compatibility, role and owner authorization, state transitions, and publication-time student snapshots. Publishing a challenge, inserting its immutable eligible-student snapshot, and adding its provider-neutral outbox event must commit in one PostgreSQL transaction. Provider adapters run only after commit; delivery state remains independent from challenge state. A worker, scheduler, Telegram integration, scoring, and APIs are future implementation work, not part of DC-52.
+
+The mixed-grade group rule needs product approval before persistence. The current proposal scopes one question to students matching its academic class and snapshots only those students; an all-members policy requires grade-neutral or multiple-question semantics.

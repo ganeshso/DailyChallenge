@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- DC-52 proposes the challenge lifecycle, local-date/timezone rules, immutable publication-time participant snapshot, transactional provider-independent outbox, authorization and compatibility constraints, including a mixed-grade eligibility decision for review. No database objects or runtime features are implemented.
 - DC-51 adds staff-only question-bank listing, author-scoped editing, lifecycle review/publication, active topic/class eligibility, atomic option replacement, and explicit answer-key-safe response schemas with API and PostgreSQL coverage.
 - DC-50 adds registered Question and QuestionOption models with revision `0006_questions_and_options`, class-specific indexes, restrictive references, RLS/browser-role denial, immutable lifecycle triggers, and deferred transaction-level answer-option integrity.
 

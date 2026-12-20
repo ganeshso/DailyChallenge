@@ -2,7 +2,7 @@
 
 ## Scope and status
 
-This document defines the approved core learning-domain entities. DC-34 covered design only. DC-42 implements profiles and separate role assignments; DC-44 implements academic classes and students in revision `0003_students_and_classes`; DC-46 implements learning groups and memberships in revision `0004_groups_and_memberships`; DC-48 implements subjects, topics, and grade applicability in revision `0005_subjects_and_topics`; DC-50 implements questions and options in revision `0006_questions_and_options`. Future database changes must be delivered through reviewed Alembic migrations based on the shared SQLAlchemy 2.x `app.db.Base` and explicit `app.db.model_registry` convention. The original empty baseline remains unchanged.
+This document distinguishes implemented core tables from proposed designs. DC-34 covered the original design only. DC-42 implements profiles and separate role assignments; DC-44 implements academic classes and students in revision `0003_students_and_classes`; DC-46 implements learning groups and memberships in revision `0004_groups_and_memberships`; DC-48 implements subjects, topics, and grade applicability in revision `0005_subjects_and_topics`; DC-50 implements questions and options in revision `0006_questions_and_options`. DC-52 proposes the challenge domain below; the three proposed tables do not exist yet. Future database changes require reviewed Alembic migrations based on the shared SQLAlchemy 2.x `app.db.Base` and explicit `app.db.model_registry` convention. The original empty baseline remains unchanged.
 
 The entity relationship diagram is in [Database ERD](05-Database-ERD.md). Table names below use `snake_case` and are intended for the `public` schema, except for the Supabase-managed `auth.users` reference.
 
@@ -18,7 +18,9 @@ The entity relationship diagram is in [Database ERD](05-Database-ERD.md). Table 
 - **Alembic ownership:** Application tables use SQLAlchemy's default-schema representation (`schema=None`) for the configured PostgreSQL `public` schema. Alembic autogeneration includes only registered application tables in the default/public schema; Supabase-managed schemas and unregistered public objects are excluded. External FKs such as `auth.users` remain explicit references and are not registered as application tables. See [ADR-007](decisions/ADR-007-alembic-schema-ownership.md).
 - **Integration database isolation:** PostgreSQL integration tests use a dedicated local Supabase instance, a test-only URL and a pinned PostgreSQL system identifier. They never use the ordinary development URL as a fallback. Migration lifecycle tests require separate destructive opt-in; see [ADR-008](decisions/ADR-008-postgresql-integration-tests.md).
 
-## Entity relationship summary
+## Entity relationship summary (implemented and proposed DC-52 rows)
+
+Rows involving `challenges`, `challenge_participants`, or `message_outbox` describe the proposed DC-52 model below; they are not existing foreign keys.
 
 | Relationship | Cardinality | Rule |
 | --- | --- | --- |
@@ -36,6 +38,12 @@ The entity relationship diagram is in [Database ERD](05-Database-ERD.md). Table 
 | `topics` → `questions` | 1 → many | Each question belongs to one topic. |
 | `user_profiles` → `questions` | 1 → 0..many | A human-authored question can record its author; system-seeded content may have no profile author. |
 | `questions` → `question_options` | 1 → 0..many | Draft questions may have no options. In-review/published questions require at least two. |
+| **Proposed DC-52:** `learning_groups` → `challenges` | 1 → many | At most one challenge per group and declared local calendar date. |
+| **Proposed DC-52:** `questions` → `challenges` | 1 → many | A challenge references one immutable, published question; the FK preserves the reference after archival. |
+| **Proposed DC-52:** `user_profiles` → `challenges` | 1 → many | Creator/owner attribution is stored from the verified active profile. |
+| **Proposed DC-52:** `challenges` → `challenge_participants` | 1 → many | Publication snapshots each eligible student once; snapshots are retained. |
+| **Proposed DC-52:** `students` → `challenge_participants` | 1 → many | Student identity is retained by a restrictive FK and minimal display/grade snapshots. |
+| **Proposed DC-52:** `challenges` → `message_outbox` | 1 → many | Lifecycle events enqueue provider-independent deliveries in the same transaction. |
 
 ## Table definitions
 
@@ -249,12 +257,103 @@ All listed FKs also use `ON UPDATE RESTRICT`; application UUID keys are immutabl
 
 Future feature-owned models should import the shared `Base` from `app.db.base`; Alembic imports feature modules through `app.db.model_registry` so metadata is populated without reverse imports. Recommended SQLAlchemy mapping uses `Uuid(as_uuid=True)`, `DateTime(timezone=True)`, `server_default=text("gen_random_uuid()")` for generated IDs, and `server_default=func.now()` for timestamps. Represent case-insensitive and partial unique indexes with SQLAlchemy `Index(..., unique=True, postgresql_where=...)`/functional expressions. Implement `updated_at`, published-question and question-option immutability guards, and the published-question option invariant in reviewed Alembic migrations. Do not modify the empty baseline in place or apply this design directly to a database.
 
+## Proposed DC-52 challenge domain (design only; not implemented)
+
+The following three tables are a proposal for review. They have no SQLAlchemy models, migration, API, or live database representation yet. They reuse the implemented `learning_groups`, `group_memberships`, `students`, `academic_classes`, `questions`, and `user_profiles` tables. The proposal is recorded separately in [ADR-009](decisions/ADR-009-challenge-lifecycle-and-outbox.md) and shown with existing-table boundaries in [Database ERD](05-Database-ERD.md).
+
+### `challenges` (proposed)
+
+One manually managed daily challenge, with one question, one learning group, and one declared local calendar date.
+
+| Column | Proposed PostgreSQL type | Nullable | Default | Proposed constraint / reference |
+| --- | --- | --- | --- | --- |
+| `id` | `uuid` | No | `gen_random_uuid()` | PK |
+| `learning_group_id` | `uuid` | No | — | FK → `learning_groups(id)` `ON DELETE RESTRICT ON UPDATE RESTRICT` |
+| `question_id` | `uuid` | No | — | FK → `questions(id)` `ON DELETE RESTRICT ON UPDATE RESTRICT` |
+| `created_by_user_profile_id` | `uuid` | No | — | FK → `user_profiles(id)` `ON DELETE RESTRICT ON UPDATE RESTRICT` |
+| `challenge_date` | `date` | No | — | Local calendar date in this row's `time_zone` |
+| `time_zone` | `text` | No | — | Nonblank IANA timezone identifier, validated by the service |
+| `status` | `text` | No | `'draft'` | Named check: `draft`, `published`, `closed`, `cancelled` |
+| `closes_at` | `timestamptz` | No | — | Absolute UTC instant; must be after actual publication |
+| `published_at` | `timestamptz` | Yes | — | Set once when a draft is manually published |
+| `closed_at` | `timestamptz` | Yes | — | Set once when a published challenge is closed |
+| `created_at` | `timestamptz` | No | `now()` | Immutable audit timestamp |
+| `updated_at` | `timestamptz` | No | `now()` | Shared update trigger |
+
+Named constraints: `uq_challenges_group_date` on `(learning_group_id, challenge_date)`; `fk_challenges_group`, `fk_challenges_question`, and `fk_challenges_creator`; `ck_challenges_status`; `ck_challenges_timezone_nonblank`; and `ck_challenges_lifecycle_timestamps`. The timestamp check requires `published_at` for `published` and `closed`, requires `closed_at` only for `closed`, and requires `closes_at > published_at` and `closed_at >= published_at` whenever those timestamps exist. Draft and cancelled rows have no publication/close timestamps. The lifecycle guard permits `draft → published|cancelled` and `published → closed`; closed and cancelled rows are terminal. Proposed trigger `trg_challenges_lifecycle_guard` enforces those transitions and immutable published fields. Published challenge content and references are immutable except for the single close transition and database-maintained `updated_at`.
+
+Indexes: the unique group/date index is also the main group history lookup; add `ix_challenges_status_closes_at` for operational open/overdue queries and `ix_challenges_question_id` for question reference lookups if the FK does not receive an equivalent index. There is no scheduled state or scheduler in this design. `published_at` is the actual manual publication instant, not a requested future send time.
+
+The date is interpreted only in the stored IANA timezone; timestamps are stored as `timestamptz` instants. A trusted service validates the timezone with its standard timezone database and converts local input to an instant. Nonexistent or ambiguous DST local close times must be rejected unless the request supplies an explicit UTC offset. `challenge_date` is the teacher-selected local date and is not recomputed from UTC after creation. A timezone change therefore cannot silently move an existing challenge to another business date. The initial product timezone/default is unresolved; do not silently hard-code one in persistence.
+
+`question_id` is the immutable reference to the approved content. DC-50 makes published question content/options immutable and keeps archived rows; a challenge must reference a question in `published` state at publication time. Do not copy option correctness or explanation into participant rows. The future student-facing API must join the referenced question using a safe response projection and must never return `is_correct`.
+
+### `challenge_participants` (proposed)
+
+Immutable eligibility snapshot created atomically with publication. Use composite PK `(challenge_id, student_id)` so an eligible student occurs once per challenge.
+
+| Column | Proposed PostgreSQL type | Nullable | Default | Proposed constraint / reference |
+| --- | --- | --- | --- | --- |
+| `challenge_id` | `uuid` | No | — | PK part; FK → `challenges(id)` `ON DELETE RESTRICT ON UPDATE RESTRICT` |
+| `student_id` | `uuid` | No | — | PK part; FK → `students(id)` `ON DELETE RESTRICT ON UPDATE RESTRICT` |
+| `display_name_snapshot` | `varchar(120)` | No | — | Nonblank minimal display snapshot |
+| `grade_level_snapshot` | `smallint` | No | — | Check `BETWEEN 1 AND 12`; copied from the student's class at publication |
+| `snapshot_at` | `timestamptz` | No | `now()` | Publication snapshot instant |
+
+Named constraints: `pk_challenge_participants`, `fk_challenge_participants_challenge`, `fk_challenge_participants_student`, `ck_challenge_participants_name_nonblank`, and `ck_challenge_participants_grade_range`. Index `ix_challenge_participants_student_challenge` on `(student_id, challenge_id)` supports a student's challenge history. Proposed trigger `trg_challenge_participants_immutable` allows insertion only while the parent is draft and rejects update/delete after publication; the service inserts the complete snapshot only inside the publication transaction. API services do not expose direct snapshot mutation. Student deletion is restricted by membership history and this snapshot; student display name, current class, or membership changes do not rewrite historical eligibility. Future responses should reference `(challenge_id, student_id)` so a non-snapshot student cannot submit.
+
+The eligible count is `count(*)` over this snapshot, not a live membership query. The participation threshold remains `ceil(snapshot_count * 0.5)` from the functional requirements. Do not persist a redundant count unless later requirements show a measured need.
+
+### `message_outbox` (proposed)
+
+Provider-independent durable work records. Delivery progress is separate from `challenges.status`; a failed send never reopens or cancels a challenge.
+
+| Column | Proposed PostgreSQL type | Nullable | Default | Proposed constraint / reference |
+| --- | --- | --- | --- | --- |
+| `id` | `uuid` | No | `gen_random_uuid()` | PK |
+| `challenge_id` | `uuid` | No | — | FK → `challenges(id)` `ON DELETE RESTRICT ON UPDATE RESTRICT` |
+| `event_type` | `text` | No | — | Check: `challenge_published`, `threshold_reached`, `challenge_closed` |
+| `idempotency_key` | `text` | No | — | Globally unique deterministic event key |
+| `payload` | `jsonb` | No | — | Object check; provider-neutral, contains no secrets or answer key |
+| `delivery_status` | `text` | No | `'pending'` | Check: `pending`, `processing`, `sent`, `failed` |
+| `attempt_count` | `integer` | No | `0` | Check `>= 0` |
+| `available_at` | `timestamptz` | No | `now()` | Earliest retry/claim instant |
+| `claimed_at` | `timestamptz` | Yes | — | Worker claim time for processing |
+| `sent_at` | `timestamptz` | Yes | — | Set after provider accepts delivery |
+| `last_error` | `text` | Yes | — | Sanitized operational summary; no credentials or raw sensitive payload |
+| `created_at` | `timestamptz` | No | `now()` | Audit timestamp |
+| `updated_at` | `timestamptz` | No | `now()` | Shared update trigger |
+
+Named constraints: `fk_message_outbox_challenge`, `uq_message_outbox_idempotency_key`, `uq_message_outbox_challenge_event` on `(challenge_id, event_type)` for the one-shot lifecycle events above, `ck_message_outbox_event_type`, `ck_message_outbox_delivery_status`, `ck_message_outbox_attempt_count`, `ck_message_outbox_payload_object`, and `ck_message_outbox_timestamps`. The timestamp check requires `claimed_at` exactly while processing and `sent_at` exactly when sent; pending and failed rows have neither timestamp. A future worker clears `claimed_at` on success or retry/failure. Partial index `ix_message_outbox_due` on `(delivery_status, available_at, created_at)` for pending/failed rows supports due work; `ix_message_outbox_challenge_created` on `(challenge_id, created_at)` supports challenge audit. A future worker claims rows transactionally with `FOR UPDATE SKIP LOCKED`, commits the claim, performs provider I/O outside the transaction, then records success or retry/failure. Reusing the deterministic idempotency key makes retries safe; external exactly-once delivery is not promised.
+
+The outbox stores logical challenge events and rendered provider-neutral content, not Telegram chat/user IDs or provider state. Provider adapters resolve logical recipients and record delivery outcomes. If a future design needs per-recipient delivery tracking, add a delivery child keyed to a challenge participant; do not overload challenge lifecycle state. Initial events are one group-scoped publish, one threshold explanation, and one final close explanation, each at most once per challenge.
+
+### Eligibility, authorization, and transaction boundary (proposed)
+
+- Challenge create/read/update/publish/close requires a verified Supabase identity, active `user_profiles` row, and database-stored Admin or Teacher role. Admins may manage all groups; Teachers only groups they own. Creator ID is always derived from the active profile. Student access remains a separate safe projection; students cannot write challenges, snapshots, or outbox rows.
+- Draft creation and publication require an active group and a question that is currently published. At publish, revalidate active subject/topic/class applicability and current group/question compatibility. Group-specific means the question class equals the group class.
+- Mixed-grade eligibility is unresolved (see the decision below). Recommended behavior: a mixed group challenge targets only active members whose current grade matches the selected question's class, and snapshots only that subset. Reject publication if the eligible snapshot is empty; show the teacher the actual eligible count before publish. This avoids sending grade-inappropriate content but means not every active group member participates.
+- Publish in one DB transaction: lock challenge, group, selected question and relevant class/catalog rows using the existing catalog lock order; lock/snapshot active memberships and students consistently with DC-47 lifecycle operations; validate nonempty eligibility and `closes_at > now()`; insert immutable participant snapshots; set `published_at`/status; insert the unique `challenge_published` outbox event; commit. Any failure rolls back all three effects.
+- Close in one transaction: lock challenge, transition to closed, set `closed_at`, and insert the unique `challenge_closed` event. A threshold event should be enqueued in the transaction that first records the response crossing the threshold (future response work), guarded by the unique challenge/event key.
+- External provider calls happen only after commit. Workers use a short claim transaction, perform network work outside database locks, and then update delivery state in a separate transaction. A database transaction cannot make external messaging exactly once; event keys and provider idempotency where available provide at-least-once/retry safety.
+- Enable RLS on all three future tables and revoke direct `PUBLIC`, `anon`, and `authenticated` privileges with no browser policies, matching existing API-owned tables. The trusted API session enforces application role and resource authorization. Student response projections omit correctness, explanations until the product release condition, and all internal outbox fields.
+
+### Unresolved product decision: mixed-grade groups
+
+Existing `questions` have exactly one required `academic_class_id`, while `learning_groups.academic_class_id IS NULL` explicitly represents mixed grades. The functional requirement says one question per group/date but does not say whether a mixed group's question must serve every member or only the matching grade. Approve one of these before DC-53 implementation:
+
+1. **Recommended: grade-subset challenge.** Select one grade-specific question, snapshot only active students at that grade, and clearly show eligible count/grade before publication. A mixed group may have different grade-scoped challenges on different dates, but still only one challenge total per group/date. No schema expansion is needed.
+2. **All-members challenge.** Requires approved grade-neutral questions or a multi-question/per-grade challenge shape and a response contract for choosing each student's applicable question. The current question schema cannot guarantee compatibility for all members; do not silently use it.
+
+Also confirm the default timezone and whether closing may be manual before the configured deadline. The proposed schema records an explicit timezone per challenge and allows an authorized manual close after publication; a scheduler remains excluded by current functional requirements.
+
 ## Future-domain boundaries
 
-DC-34 defines only the nine entities above. Challenges, challenge polls, poll responses, response events, badges, student badges, point transactions, messaging identities/groups, Telegram updates, and notification outbox are deferred to their own stories. This design leaves stable UUID references and lifecycle history for those modules. Later designs should enforce one challenge per group/date, one current response per student/challenge while retaining response events, an eligible-student snapshot at publication, an auditable points ledger, idempotent Telegram update handling, and a database-backed transactional outbox. Those tables and their detailed contracts are not defined here.
+DC-34 defined the original nine entities above. DC-52 now proposes `challenges`, `challenge_participants`, and `message_outbox`, but they remain unimplemented until design review and later persistence work. Challenge responses/events, badges, student badges, point transactions, provider identity mappings, Telegram updates, and an auditable scoring ledger remain deferred. The proposed participant composite key is the eligibility boundary for future responses; scoring must use an auditable ledger in its own story.
 
 ## Open questions for later stories
 
 - Confirm whether future school or section entities are needed; `academic_classes` currently means a canonical grade level, not a school-specific classroom.
 - Confirm whether a student may later link multiple guardian accounts. This design permits at most one `UserProfile` link per student and should be extended explicitly if guardian relationships are required.
-- DC-39 must define content versioning/snapshot behavior for published questions referenced by challenges.
+- DC-52 proposes an immutable FK to published questions; mixed-grade eligibility and timezone defaults must be approved before implementation.
+- Future response/scoring stories must define response versioning, answer submission idempotency, and scoring ledger constraints without exposing answer keys.
