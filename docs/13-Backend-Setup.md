@@ -34,12 +34,14 @@ apps/api/
     modules/groups/schemas.py
     modules/groups/services.py
     modules/groups/routes.py
+    modules/subjects/models.py
   alembic/
     env.py
     versions/0001_empty_baseline.py
     versions/0002_user_profiles.py
     versions/0003_students_and_classes.py
     versions/0004_groups_and_memberships.py
+    versions/0005_subjects_and_topics.py
   alembic.ini
   tests/
     test_database.py
@@ -73,7 +75,7 @@ uv run uvicorn app.main:app --reload
 
 The API runs at `http://127.0.0.1:8000`. FastAPI serves interactive documentation at `/docs` and its OpenAPI schema at `/openapi.json`.
 
-Profile endpoints are `GET` and `PATCH /api/v1/users/me`; class routes are under `/api/v1/classes`, the shared student roster is under `/api/v1/students`, and group/membership routes are under `/api/v1/groups`. Every protected route resolves identity from the verified JWT and roles from stored `user_profile_roles`; JWT claims and request fields do not grant access. Admin and Teacher can read classes and manage students; only Admin can mutate classes or link/unlink login profiles. Admins manage all groups, while Teachers manage only their own. See [API Documentation](06-API-Documentation.md) and [Security Design](09-Security-Design.md).
+Profile endpoints are `GET` and `PATCH /api/v1/users/me`; class routes are under `/api/v1/classes`, the shared student roster is under `/api/v1/students`, and group/membership routes are under `/api/v1/groups`. Every protected route resolves identity from the verified JWT and roles from stored `user_profile_roles`; JWT claims and request fields do not grant access. Admin and Teacher can read classes and manage students; only Admin can mutate classes or link/unlink login profiles. Admins manage all groups, while Teachers manage only their own. Revision `0005_subjects_and_topics` adds the Subject and Topic persistence catalog; its HTTP routes are DC-49 scope. See [API Documentation](06-API-Documentation.md) and [Security Design](09-Security-Design.md).
 
 ## Settings and Supabase connection
 

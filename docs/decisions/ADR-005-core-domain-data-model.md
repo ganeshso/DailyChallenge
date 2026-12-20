@@ -64,6 +64,10 @@ The design establishes UUID references and retained membership/question lifecycl
 - Published/archived question and option immutability will be guarded by both application validation and database triggers; the corresponding trigger behavior and error handling must be implemented and tested with DC-39.
 - A grade range of 1–12 is a current catalog constraint; expansion requires a reviewed migration.
 
+### DC-48 approved catalog extension
+
+The DC-34 ERD's subject/topic catalog is implemented by DC-48 in revision `0005_subjects_and_topics`. Topics have a restrictive many-to-many association with canonical academic classes through `topic_academic_classes`, using `(topic_id, academic_class_id)` as its primary key. The Mathematics seed topics apply to existing active grades 3, 4, and 5. This preserves grade catalog ownership in DC-44 and avoids embedding grade-specific topic rules in application code. Catalog HTTP behavior remains DC-49 scope.
+
 ## Security and privacy implications
 
 - Supabase Auth owns credentials; application tables contain no password or token material.

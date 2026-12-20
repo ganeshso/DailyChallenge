@@ -2,7 +2,7 @@
 
 ## Scope and status
 
-This document defines the approved design for the nine core learning-domain entities. DC-34 covered design only. DC-42 implements profiles and separate role assignments; DC-44 implements academic classes and students in revision `0003_students_and_classes`; DC-46 implements learning groups and memberships in revision `0004_groups_and_memberships`. Remaining entities are design only. Future database changes must be delivered through reviewed Alembic migrations based on the shared SQLAlchemy 2.x `app.db.Base` and explicit `app.db.model_registry` convention. The original empty baseline remains unchanged.
+This document defines the approved design for the nine core learning-domain entities. DC-34 covered design only. DC-42 implements profiles and separate role assignments; DC-44 implements academic classes and students in revision `0003_students_and_classes`; DC-46 implements learning groups and memberships in revision `0004_groups_and_memberships`; DC-48 implements subjects, topics, and grade applicability in revision `0005_subjects_and_topics`. Questions and options remain design only. Future database changes must be delivered through reviewed Alembic migrations based on the shared SQLAlchemy 2.x `app.db.Base` and explicit `app.db.model_registry` convention. The original empty baseline remains unchanged.
 
 The entity relationship diagram is in [Database ERD](05-Database-ERD.md). Table names below use `snake_case` and are intended for the `public` schema, except for the Supabase-managed `auth.users` reference.
 
@@ -31,6 +31,8 @@ The entity relationship diagram is in [Database ERD](05-Database-ERD.md). Table 
 | `learning_groups` → `group_memberships` | 1 → many | Each membership belongs to one group. |
 | `students` → `group_memberships` | 1 → many | Membership rows retain each student's group participation periods. |
 | `subjects` → `topics` | 1 → many | Each topic belongs to one subject. |
+| `topics` → `topic_academic_classes` | 1 → many | Each association links a topic to one applicable grade. |
+| `academic_classes` → `topic_academic_classes` | 1 → many | Each association links a grade to one topic. |
 | `topics` → `questions` | 1 → many | Each question belongs to one topic. |
 | `user_profiles` → `questions` | 1 → 0..many | A human-authored question can record its author; system-seeded content may have no profile author. |
 | `questions` → `question_options` | 1 → 0..many | Draft questions may have no options. In-review/published questions require at least two. |
@@ -136,6 +138,8 @@ Check lifecycle consistency: active implies `deactivated_at IS NULL`; inactive i
 
 ### `subjects`
 
+Revision `0005_subjects_and_topics` implements subjects, topics, and their many-to-many grade applicability. DC-49 owns the HTTP catalog APIs.
+
 Top-level academic subject catalog.
 
 | Column | PostgreSQL type | Nullable | Default | Constraint / reference |
@@ -165,6 +169,10 @@ Ordered topic catalog within one subject.
 | `updated_at` | `timestamptz` | No | `now()` | Set by shared update trigger |
 
 Unique expression index `(subject_id, lower(name))` prevents duplicate topic names within one subject. Index `(subject_id, status, display_order)` supports ordered active-topic lists. Deactivate topics with question history rather than deleting them. Initial Mathematics topics include Division, Fractions, Measurement, Time, and Money.
+
+### `topic_academic_classes` (DC-48)
+
+Associates catalog topics with canonical grade levels. It uses a composite primary key and restrictive foreign keys so the same association cannot be duplicated and referenced topics or grades cannot be deleted. `ix_topic_academic_classes_academic_class_id` supports grade-to-topic lookup. The migration associates each seeded Mathematics topic with existing active grades 3, 4, and 5; it resolves grades by `grade_level` and does not create or alter class records.
 
 ### `questions`
 
