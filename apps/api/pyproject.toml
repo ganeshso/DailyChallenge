@@ -36,3 +36,7 @@ select = ["E", "F", "I", "UP"]
 testpaths = ["tests"]
 pythonpath = ["."]
 addopts = "-ra"
+markers = [
+    "integration: requires the explicitly enabled dedicated local PostgreSQL instance",
+    "destructive: performs explicit Alembic downgrade and re-upgrade lifecycle checks",
+]

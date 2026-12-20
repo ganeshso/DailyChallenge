@@ -2,7 +2,7 @@
 
 ## Scope and status
 
-This document defines the approved design for the nine core learning-domain entities. It is a design artifact only: no domain tables, SQLAlchemy models, or migrations are implemented by DC-34. Future database changes must be delivered through reviewed Alembic migrations based on the shared SQLAlchemy 2.x `app.db.Base` and explicit `app.db.model_registry` convention. The current empty baseline remains unchanged.
+This document defines the approved design for the nine core learning-domain entities. DC-34 covered design only. DC-42 implements profiles and separate role assignments. Future database changes must be delivered through reviewed Alembic migrations based on the shared SQLAlchemy 2.x `app.db.Base` and explicit `app.db.model_registry` convention. The current empty baseline remains unchanged.
 
 The entity relationship diagram is in [Database ERD](05-Database-ERD.md). Table names below use `snake_case` and are intended for the `public` schema, except for the Supabase-managed `auth.users` reference.
 
@@ -15,12 +15,15 @@ The entity relationship diagram is in [Database ERD](05-Database-ERD.md). Table 
 - **Names:** Name and display-name inputs are trimmed by application validation and checked as nonblank in PostgreSQL. Case-insensitive catalog uniqueness uses a unique index on `lower(name)`; this avoids a new extension or dependency.
 - **Deletion:** Deactivate or archive records that carry educational history. Hard-delete only transient/unpublished content where its children are owned data and no history references it. `RESTRICT` protects referenced history and forces explicit reassignment or archival.
 - **Schema ownership:** These tables belong to the API. Student clients must not access tables directly. The API uses authenticated service logic and narrowly defined response schemas; any future Supabase RLS policy is defense in depth, not a replacement for API authorization.
+- **Alembic ownership:** Application tables use SQLAlchemy's default-schema representation (`schema=None`) for the configured PostgreSQL `public` schema. Alembic autogeneration includes only registered application tables in the default/public schema; Supabase-managed schemas and unregistered public objects are excluded. External FKs such as `auth.users` remain explicit references and are not registered as application tables. See [ADR-007](decisions/ADR-007-alembic-schema-ownership.md).
+- **Integration database isolation:** PostgreSQL integration tests use a dedicated local Supabase instance, a test-only URL and a pinned PostgreSQL system identifier. They never use the ordinary development URL as a fallback. Migration lifecycle tests require separate destructive opt-in; see [ADR-008](decisions/ADR-008-postgresql-integration-tests.md).
 
 ## Entity relationship summary
 
 | Relationship | Cardinality | Rule |
 | --- | --- | --- |
-| Supabase `auth.users` → `user_profiles` | 1 → 1 | A profile's `id` is the referenced Auth user ID. |
+| Supabase `auth.users` → `user_profiles` | 1 → 0..1 | A profile's `id` is the referenced Auth user ID. |
+| `user_profiles` → `user_profile_roles` | 1 → 0..2 | One row per distinct application role. |
 | `user_profiles` → `students` | 1 → 0..1 | Student account link is optional; a profile can link to at most one student. |
 | `academic_classes` → `students` | 1 → many | Every student has one current grade-level catalog entry. |
 | `user_profiles` → `learning_groups` | 1 → many | Each group has one owner/creator profile. |
@@ -48,7 +51,11 @@ Application profile and authorization subject for one Supabase Auth account. It 
 | `created_at` | `timestamptz` | No | `now()` | Creation audit timestamp |
 | `updated_at` | `timestamptz` | No | `now()` | Set by shared update trigger |
 
-The PK/FK enforces exactly one profile per Auth user without a duplicate `auth_user_id` column. Auth user deletion cascades to its profile and future app-role assignments. Owned groups must first be transferred or retired because their owner FK is restrictive. Student links are cleared and human question authorship is subject to the question FK behavior below. For account deactivation, prefer setting `account_status='deactivated'` and disabling the Auth account over deleting it.
+The PK/FK allows at most one profile per Auth user without a duplicate `auth_user_id` column. Auth user deletion cascades to its profile and app-role assignments. Owned groups must first be transferred or retired because their owner FK is restrictive. Student links are cleared and human question authorship is subject to the question FK behavior below. For account deactivation, prefer setting `account_status='deactivated'` and disabling the Auth account over deleting it.
+
+### `user_profile_roles` (DC-42)
+
+Revision `0002_user_profiles` implements profiles and the [ADR-006](decisions/ADR-006-profile-role-assignments.md) assignment table. Both columns are required without defaults. The composite PK is `(profile_id, role)`. The UUID `profile_id` references `public.user_profiles(id)` with delete cascade and update restrict. A named check limits `role varchar(7)` to `admin` and `teacher`. The two tables' primary key indexes cover identity and assignment lookup. No secondary index is required. Both tables enable RLS and have no browser policies; `PUBLIC`, `anon`, and `authenticated` privileges are revoked. FastAPI requires a trusted server-side principal whose effective access is verified against the deployed ownership, grants, and RLS behavior.
 
 ### `students`
 
@@ -210,7 +217,7 @@ All listed FKs also use `ON UPDATE RESTRICT`; application UUID keys are immutabl
 ## Application authorization and privacy
 
 - **Authentication mapping:** Supabase Auth owns credentials and the canonical account. `user_profiles.id` equals `auth.users.id`; the application profile holds only the display name, status, and audit times. No password, email duplicate, JWT, private key, or Supabase service key is stored in the domain profile.
-- **Role separation:** These nine entities do not encode Admin/Teacher/Student authorization roles. Roles are application-managed data, to be designed with DC-35 role management. Do not trust client-submitted roles or interpret the JWT/PostgreSQL `role` claim as an application role. Backend services must resolve current authorization from trusted server-side data.
+- **Role separation:** These nine entities do not encode Admin/Teacher/Student authorization roles. DC-42 stores roles in a separate application-managed table. Do not trust client-submitted roles or interpret the JWT/PostgreSQL `role` claim as an application role. Backend services must resolve current authorization from trusted server-side data.
 - **Teacher/Admin boundaries:** Only authorized teacher/admin services may create or review questions, inspect correctness, or manage groups. Group ownership is an ownership reference, not by itself proof that a request is authorized. Verify actor role and resource ownership for every operation.
 - **Membership protection:** A membership is changed only through an authorized backend transaction that validates the actor, group, student eligibility, and current active-membership uniqueness. Student clients have no direct table writes.
 - **Student minimization:** Store a display name and grade relationship only. The optional UserProfile link permits student participation without a login; avoid duplicating Auth attributes or collecting sensitive demographic data.
@@ -229,5 +236,4 @@ DC-34 defines only the nine entities above. Challenges, challenge polls, poll re
 
 - Confirm whether future school or section entities are needed; `academic_classes` currently means a canonical grade level, not a school-specific classroom.
 - Confirm whether a student may later link multiple guardian accounts. This design permits at most one `UserProfile` link per student and should be extended explicitly if guardian relationships are required.
-- DC-35 must define the role-assignment data model and role lifecycle before implementing authorization.
 - DC-39 must define content versioning/snapshot behavior for published questions referenced by challenges.

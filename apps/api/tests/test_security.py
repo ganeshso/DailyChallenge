@@ -476,23 +476,26 @@ def test_auth_me_returns_only_verified_user_identity(
     assert response.json() == {"user_id": "verified-user-123"}
 
 
-def test_auth_me_requires_bearer_token() -> None:
+@pytest.mark.parametrize("path", ["/api/v1/auth/me", "/api/v1/users/me"])
+def test_authenticated_endpoints_require_bearer_token(path: str) -> None:
     """The endpoint rejects a request without an Authorization header."""
-    response = make_api_client().get("/api/v1/auth/me")
+    response = make_api_client().get(path)
 
     assert response.status_code == 401
     assert response.headers["www-authenticate"] == "Bearer"
 
 
-def test_auth_me_rejects_invalid_token(
+@pytest.mark.parametrize("path", ["/api/v1/auth/me", "/api/v1/users/me"])
+def test_authenticated_endpoints_reject_invalid_token(
     monkeypatch: pytest.MonkeyPatch,
     settings: Settings,
+    path: str,
 ) -> None:
     """The endpoint maps malformed access tokens to a generic 401 response."""
     monkeypatch.setattr(dependencies, "get_settings", lambda: settings)
 
     response = make_api_client().get(
-        "/api/v1/auth/me",
+        path,
         headers={"Authorization": "Bearer invalid-token-value"},
     )
 
@@ -501,10 +504,12 @@ def test_auth_me_rejects_invalid_token(
     assert response.json() == {"detail": "Invalid authentication credentials."}
 
 
-def test_auth_me_rejects_expired_token(
+@pytest.mark.parametrize("path", ["/api/v1/auth/me", "/api/v1/users/me"])
+def test_authenticated_endpoints_reject_expired_token(
     monkeypatch: pytest.MonkeyPatch,
     settings: Settings,
     signing_key: SigningKeyFixture,
+    path: str,
 ) -> None:
     """An expired but correctly signed token cannot access the endpoint."""
     install_test_jwks(monkeypatch, signing_key)
@@ -512,7 +517,7 @@ def test_auth_me_rejects_expired_token(
     token = make_token(signing_key, settings, claims={"exp": int(time.time()) - 60})
 
     response = make_api_client().get(
-        "/api/v1/auth/me",
+        path,
         headers={"Authorization": f"Bearer {token}"},
     )
 

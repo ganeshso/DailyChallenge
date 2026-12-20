@@ -1,19 +1,36 @@
 """Tests for the model registry and Alembic migration foundation."""
 
-import os
+import shutil
 from pathlib import Path
 
 import pytest
+from alembic.autogenerate import compare_metadata
 from alembic.config import Config
+from alembic.migration import MigrationContext
 from alembic.script import ScriptDirectory
-from sqlalchemy import Engine, create_engine, inspect, text
+from sqlalchemy import (
+    Column,
+    Engine,
+    ForeignKeyConstraint,
+    Integer,
+    MetaData,
+    String,
+    Table,
+    create_engine,
+    inspect,
+    text,
+)
+from sqlalchemy.dialects import postgresql
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
+from sqlalchemy.schema import CreateTable
 
 from alembic import command
 from app.core.config import Settings, get_settings
 from app.core.database import get_database_url
 from app.db import model_registry
+from app.db.alembic_filters import make_include_name
 from app.db.base import Base
+from app.modules.users.models import UserProfile
 
 API_ROOT = Path(__file__).resolve().parents[1]
 
@@ -53,6 +70,75 @@ def test_alembic_configuration_has_no_database_url() -> None:
     baseline = script.get_revision("0001_empty_baseline")
     assert baseline is not None
     assert baseline.down_revision is None
+    assert script.get_heads() == ["0002_user_profiles"]
+    assert script.get_revision("0002_user_profiles").down_revision == baseline.revision
+
+
+def test_schema_filter_allows_only_registered_default_schema_tables() -> None:
+    """App tables are inspected; external schemas and public objects are not."""
+    include_name = make_include_name(model_registry.metadata)
+    for schema in (None, "public"):
+        assert include_name(schema, "schema", {}) is True
+    for schema in ("auth", "realtime", "storage", "vault", "other_external"):
+        assert include_name(schema, "schema", {}) is False
+    assert include_name("user_profiles", "table", {"schema_name": None}) is True
+    assert include_name("user_profiles", "table", {"schema_name": "public"}) is True
+    assert (
+        include_name("unmanaged_public_object", "table", {"schema_name": "public"})
+        is False
+    )
+    assert include_name("external_table", "table", {"schema_name": "storage"}) is False
+
+
+def test_default_schema_metadata_preserves_external_auth_foreign_key() -> None:
+    """Unqualified app FKs match PostgreSQL reflection; Auth stays explicit."""
+    assert "auth.users" not in model_registry.metadata.tables
+    assert UserProfile.__table__.schema is None
+    (foreign_key,) = UserProfile.__table__.foreign_keys
+    assert foreign_key.target_fullname == "auth.users.id"
+    role_table = model_registry.metadata.tables["user_profile_roles"]
+    (role_foreign_key,) = role_table.c.profile_id.foreign_keys
+    assert role_foreign_key.target_fullname == "user_profiles.id"
+    sql = str(CreateTable(UserProfile.__table__).compile(dialect=postgresql.dialect()))
+    assert "REFERENCES auth.users (id)" in sql
+    assert "CREATE TABLE auth.users" not in sql
+
+
+def test_autogeneration_keeps_genuine_application_drift() -> None:
+    """The allowlist still compares registered columns and foreign keys."""
+    engine = create_engine("sqlite://")
+    with engine.begin() as connection:
+        connection.execute(text("CREATE TABLE parents (id INTEGER PRIMARY KEY)"))
+        connection.execute(
+            text(
+                "CREATE TABLE children (id INTEGER PRIMARY KEY, parent_id INTEGER, "
+                "FOREIGN KEY(parent_id) REFERENCES parents(id) ON DELETE RESTRICT)"
+            )
+        )
+
+    metadata = MetaData()
+    Table("parents", metadata, Column("id", Integer, primary_key=True))
+    Table(
+        "children",
+        metadata,
+        Column("id", Integer, primary_key=True),
+        Column("parent_id", Integer),
+        Column("new_column", String(20)),
+        ForeignKeyConstraint(
+            ["parent_id"], ["parents.id"], ondelete="CASCADE", name="fk_children_parent"
+        ),
+    )
+    with engine.connect() as connection:
+        context = MigrationContext.configure(
+            connection,
+            opts={"include_name": make_include_name(metadata)},
+        )
+        differences = compare_metadata(context, metadata)
+    engine.dispose()
+    rendered = repr(differences)
+    assert "add_column" in rendered
+    assert "remove_fk" in rendered
+    assert "add_fk" in rendered
 
 
 def test_settings_url_is_normalized_without_exposing_password() -> None:
@@ -84,6 +170,20 @@ def test_offline_upgrade_and_downgrade_use_application_settings(
         upgrade_sql = upgrade_capture.out
         assert "CREATE TABLE alembic_version" in upgrade_sql
         assert "INSERT INTO alembic_version" in upgrade_sql
+        assert "CREATE TABLE public.user_profiles" in upgrade_sql
+        assert (
+            "REFERENCES auth.users (id) ON DELETE CASCADE ON UPDATE RESTRICT"
+            in upgrade_sql
+        )
+        assert "PRIMARY KEY (profile_id, role)" in upgrade_sql
+        assert "role IN ('admin', 'teacher')" in upgrade_sql
+        assert "CREATE TRIGGER trg_user_profiles_update_audit" in upgrade_sql
+        assert "dc_user_profiles_update_audit_fields" in upgrade_sql
+        assert upgrade_sql.count("ENABLE ROW LEVEL SECURITY") == 2
+        assert "FROM PUBLIC, anon, authenticated" in upgrade_sql
+        assert "CREATE TABLE auth." not in upgrade_sql
+        assert "DROP TABLE auth." not in upgrade_sql
+        assert "ALTER TABLE auth." not in upgrade_sql
         assert "offline%secret" not in upgrade_capture.out + upgrade_capture.err
         assert "db.example.test" not in upgrade_capture.out + upgrade_capture.err
 
@@ -91,6 +191,18 @@ def test_offline_upgrade_and_downgrade_use_application_settings(
         downgrade_capture = capsys.readouterr()
         downgrade_sql = downgrade_capture.out
         assert "DELETE FROM alembic_version" in downgrade_sql
+        assert downgrade_sql.index(
+            "DROP TABLE public.user_profile_roles"
+        ) < downgrade_sql.index("DROP TABLE public.user_profiles")
+        assert downgrade_sql.index(
+            "DROP TRIGGER trg_user_profiles_update_audit"
+        ) < downgrade_sql.index("DROP TABLE public.user_profiles")
+        assert (
+            "DROP FUNCTION public.dc_user_profiles_update_audit_fields()"
+            in downgrade_sql
+        )
+        assert "DROP TABLE auth." not in downgrade_sql
+        assert "ALTER TABLE auth." not in downgrade_sql
         assert "offline%secret" not in downgrade_capture.out + downgrade_capture.err
         assert "db.example.test" not in downgrade_capture.out + downgrade_capture.err
         for rendered_sql in (upgrade_sql, downgrade_sql):
@@ -107,10 +219,10 @@ def test_online_upgrade_downgrade_and_autogeneration_are_isolated(
     engine: Engine = create_engine("sqlite://")
     connection = engine.connect()
     config = alembic_config()
-    config.set_main_option(
-        "version_locations",
-        os.pathsep.join([str(API_ROOT / "alembic" / "versions"), str(tmp_path)]),
-    )
+    # SQLite supports the empty baseline only. Exercise real autogeneration
+    # against that revision without translating PostgreSQL DDL to SQLite.
+    shutil.copy(API_ROOT / "alembic/versions/0001_empty_baseline.py", tmp_path)
+    config.set_main_option("version_locations", str(tmp_path))
     config.attributes["connection"] = connection
 
     try:
@@ -143,6 +255,11 @@ def test_online_upgrade_downgrade_and_autogeneration_are_isolated(
             assert generated is not None
             revision_text = Path(generated.path).read_text(encoding="utf-8")
             assert "dc19_autogeneration_probe" in revision_text
+            assert "user_profiles" in revision_text
+            assert "user_profile_roles" in revision_text
+            assert "CREATE TABLE auth" not in revision_text
+            assert "DROP TABLE auth" not in revision_text
+            assert "ALTER TABLE auth" not in revision_text
         finally:
             Base.metadata.remove(AutogenerationProbe.__table__)
     finally:

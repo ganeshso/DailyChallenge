@@ -1,6 +1,6 @@
 # Backend Setup
 
-The Daily Challenge API is a Python 3.11+ FastAPI application managed with uv. It provides Pydantic v2 settings, an application factory, a central `/api/v1` router, process health, and lazy SQLAlchemy 2.x connectivity to Supabase PostgreSQL using psycopg 3. Authentication and business feature functionality are separate implementation stories.
+The Daily Challenge API is a Python 3.11+ FastAPI application managed with uv. It provides Pydantic v2 settings, an application factory, a central `/api/v1` router, process health, and lazy SQLAlchemy 2.x connectivity to Supabase PostgreSQL using psycopg 3. Authentication, profile resolution, and role authorization are separated into feature modules.
 
 ## Structure
 
@@ -11,16 +11,24 @@ apps/api/
     core/config.py
     core/database.py
     db/base.py
+    db/alembic_filters.py
     db/model_registry.py
     main.py
+    modules/users/models.py
+    modules/users/repository.py
+    modules/users/schemas.py
+    modules/users/services.py
+    modules/users/routes.py
   alembic/
     env.py
     versions/0001_empty_baseline.py
+    versions/0002_user_profiles.py
   alembic.ini
   tests/
     test_database.py
     test_health.py
     test_models_and_migrations.py
+    test_user_profiles.py
   .env.example
   pyproject.toml
   uv.lock
@@ -45,6 +53,8 @@ uv run uvicorn app.main:app --reload
 
 The API runs at `http://127.0.0.1:8000`. FastAPI serves interactive documentation at `/docs` and its OpenAPI schema at `/openapi.json`.
 
+The profile endpoints are `GET /api/v1/users/me` and `PATCH /api/v1/users/me`. Profile identity comes only from the verified JWT subject. Active status and stored `user_profile_roles` rows control access; JWT claims and request fields do not grant application roles. PATCH accepts only a normalized display name. See [API Documentation](06-API-Documentation.md#user-profiles) and [Security Design](09-Security-Design.md).
+
 ## Settings and Supabase connection
 
 `app.core.config.Settings` reads environment variables with the `DAILY_CHALLENGE_` prefix and also loads `.env` from the API working directory. The required database setting is:
@@ -58,6 +68,34 @@ The API runs at `http://127.0.0.1:8000`. FastAPI serves interactive documentatio
 In the Supabase dashboard, open **Project Settings → Database → Connection string**, choose URI format, and copy the URI to `apps/api/.env`. Use the exact host, port, username, and database Supabase provides. If the password contains URI-reserved characters, percent-encode them. The checked-in `.env.example` uses placeholders only; never commit `.env`, credentials, or a real project URI.
 
 The API uses SQLAlchemy 2.x and psycopg 3. `core/database.py` creates a cached engine only when a session or the database health route is requested. Creating the engine does not open a connection, and importing the application does not contact PostgreSQL. Connection attempts use a 10-second timeout, `pool_pre_ping` checks pooled connections before reuse, SQL parameters are hidden, and each request session is closed during dependency cleanup. Failed connectivity checks log a sanitized message and exception type only; exception messages and tracebacks are omitted because they may contain connection details.
+
+### Isolated local Supabase instance
+
+The repository-root `supabase/` config is a dedicated local DailyChallenge instance for future PostgreSQL integration testing. It uses Supabase CLI v2.117.0-compatible configuration and this port range:
+
+| Service | Local port |
+| --- | ---: |
+| API | 55321 |
+| PostgreSQL | 55322 |
+| Shadow database | 55320 |
+| Studio | 55323 |
+| Email testing UI | 55324 |
+| SMTP / POP3 | 55325 / 55326 |
+| Analytics | 55327 |
+| Pooler (disabled) | 55329 |
+| Edge Runtime inspector | 8183 |
+
+These ports keep this instance separate from other Supabase projects using the standard 5432x ports. Analytics is disabled because it is not required by database integration tests; the config change takes effect only after a subsequent controlled restart of the DailyChallenge instance. Do not restart it during this task. Docker Desktop/Engine must be available. From the repository root, use:
+
+```powershell
+supabase start
+supabase status
+supabase stop
+```
+
+Do not use `supabase link`; this project is local and independent. `supabase status` may print local keys and database credentials, so keep its output private. Keep Docker's unauthenticated TCP endpoint disabled and avoid exposing local database/API ports outside the development machine. The checked-in config disables Supabase CLI migrations and seeding. Alembic owns all DailyChallenge application migrations; do not add application schema migrations to `supabase/migrations` or use CLI database push/pull/reset workflows for application schema changes.
+
+Do not change `apps/api/.env` to point at the local instance. The existing `DAILY_CHALLENGE_DATABASE_URL` may target remote development. A future integration harness must require a distinct `DAILY_CHALLENGE_TEST_DATABASE_URL`, refuse to fall back to the development URL, require explicit opt-in, and validate a loopback host plus the dedicated `55322` port before destructive setup. These runtime guards and the PostgreSQL integration suite are planned safeguards and are not implemented yet. Until then, use only a reviewed, command-scoped local URL for any manual integration command and confirm its host/port before running it.
 
 ## Health and local connectivity verification
 
@@ -105,12 +143,14 @@ The response contains only the verified `user_id`. A missing, invalid, or expire
 
 `app.db.Base` is the shared SQLAlchemy 2.x `DeclarativeBase`. Feature modules own their model classes and import `Base` from `app.db.base`. Import each model module in `app/db/model_registry.py`; Alembic imports this registry to populate `Base.metadata`. The registry must not be imported by feature model modules, which keeps imports one-way and avoids circular dependencies.
 
-The initial revision `0001_empty_baseline` deliberately creates no domain tables. No domain models exist in this story's scope. Alembic records the applied revision in its own `alembic_version` table.
+Application tables represent PostgreSQL's `public` default schema as `schema=None`. `app.db.alembic_filters.make_include_name` allows only that schema and registered application table names; it excludes Supabase-managed schemas and unregistered objects in `public` before reflection. It does not filter columns, indexes, constraints, or FKs on registered application tables. External FKs keep their explicit schema target (for example `auth.users`), while the external table itself stays outside application metadata. Review generated revisions and never treat Supabase-managed objects as application-owned. See [ADR-007](decisions/ADR-007-alembic-schema-ownership.md).
 
-Run commands from `apps/api`, with `DAILY_CHALLENGE_DATABASE_URL` configured in `.env` or the process environment. On a new development database, apply the checked-in empty baseline first. After adding model classes, generate and inspect a revision before applying it:
+The empty `0001_empty_baseline` precedes `0002_user_profiles`. Read the [local Supabase prerequisites and rollback checks](../apps/api/README.md#sqlalchemy-models-and-migrations) before applying either revision.
+
+Run from `apps/api` with `DAILY_CHALLENGE_DATABASE_URL` pointing to disposable local Supabase. Generate a revision only for future model changes.
 
 ```bash
-# Initialize a new development database with the empty baseline.
+# Apply checked-in revisions.
 uv run alembic upgrade head
 
 # After adding model classes, create a revision from registered metadata.
@@ -130,6 +170,135 @@ uv run alembic upgrade head --sql
 ```
 
 Online migration commands use the existing `get_database_engine` and settings from DC-18. `alembic.ini` contains no database URL. URL parsing stays in SQLAlchemy's `URL` object rather than ConfigParser interpolation, so percent-encoded credentials are handled without writing them to the configuration or logs. Autogeneration requires a reachable development database to compare its schema; review generated operations before applying them. Do not use downgrade commands against a shared database without reviewing their effects.
+
+### Profile database access diagnostics
+
+The runtime API database user must be a trusted server-side principal, never `anon` or `authenticated`. It needs SELECT on both application tables and must either own the tables (with RLS enabled) or have an explicitly reviewed `BYPASSRLS` attribute. Browser roles remain revoked and no policies grant them access. Do not disable RLS or change grants as a diagnostic step. Connect with the same principal the API uses, run these read-only queries, and record results without printing the connection URL or credentials:
+
+```sql
+SELECT current_user AS current_database_user,
+       session_user AS session_database_user,
+       current_database() AS database_name;
+
+SELECT rolname, rolsuper, rolinherit, rolcreaterole, rolcreatedb,
+       rolcanlogin, rolreplication, rolbypassrls
+FROM pg_roles
+WHERE rolname IN (current_user, session_user, 'anon', 'authenticated')
+ORDER BY rolname;
+
+SELECT n.nspname AS schema_name, c.relname AS table_name,
+       pg_get_userbyid(c.relowner) AS owner,
+       c.relrowsecurity AS rls_enabled,
+       c.relforcerowsecurity AS rls_forced
+FROM pg_class AS c
+JOIN pg_namespace AS n ON n.oid = c.relnamespace
+WHERE n.nspname = 'public'
+  AND c.relname IN ('user_profiles', 'user_profile_roles')
+ORDER BY c.relname;
+
+SELECT grantee, table_name, privilege_type, is_grantable
+FROM information_schema.role_table_grants
+WHERE table_schema = 'public'
+  AND table_name IN ('user_profiles', 'user_profile_roles')
+ORDER BY table_name, grantee, privilege_type;
+
+SELECT schemaname, tablename, policyname, roles, cmd, qual, with_check
+FROM pg_policies
+WHERE schemaname = 'public'
+  AND tablename IN ('user_profiles', 'user_profile_roles')
+ORDER BY tablename, policyname;
+
+SELECT has_table_privilege(current_user, 'public.user_profiles', 'SELECT')
+           AS can_select_profiles,
+       has_table_privilege(current_user, 'public.user_profile_roles', 'SELECT')
+           AS can_select_profile_roles,
+       row_security_active('public.user_profiles'::regclass)
+           AS profile_rls_active_for_current_user,
+       row_security_active('public.user_profile_roles'::regclass)
+           AS role_rls_active_for_current_user;
+
+-- Execute as the actual runtime API principal. This checks effective access,
+-- including RLS behavior, without exposing profile contents.
+SELECT (SELECT count(*) FROM public.user_profiles) AS visible_profile_rows,
+       (SELECT count(*) FROM public.user_profile_roles) AS visible_role_rows;
+```
+
+### Disposable PostgreSQL integration procedure
+
+Use a dedicated **disposable local Supabase instance** with isolated test data. First confirm the target and current user, then upgrade to `head`, verify `alembic_version` is `0002_user_profiles`, and run `alembic check`. Create fresh Auth test accounts through the local Auth API; never reuse or delete existing accounts. For each new UUID, verify profile creation succeeds once; unknown Auth UUID, duplicate profile, invalid status, blank name, unsupported role, and duplicate role pair must fail. Insert both supported roles and verify both rows exist. Update the display name in a later transaction and verify `updated_at` advances while `created_at` remains unchanged; attempts to update `id` or `created_at` must fail. Delete one fresh profile and confirm role rows cascade, then delete a second fresh Auth account through the local Auth API and verify the profile cascade. Use a browser role connection to confirm SELECT is denied. Downgrade to `0001_empty_baseline` only after confirming the disposable database contains no other needed data, verify application tables/function are gone and `auth.users` remains, then upgrade again and run `alembic check`. Never run this destructive procedure on a shared or remote database.
+
+The regular suite has no PostgreSQL service and does not run these checks. Offline SQL and SQLite baseline tests are not proof of PostgreSQL execution. PostgreSQL-aware validation is therefore an explicit local operational step; do not point it at an existing project database.
+
+### Reusable integration test framework
+
+Supported ordinary integration execution uses `./scripts/Invoke-IntegrationTests.ps1` from PowerShell in `apps/api`. The runner reads only `.env.integration`, validates its two required keys, rejects duplicates and unexpected keys, scopes integration variables to pytest execution, restores prior values in `finally`, and propagates pytest's exit code. It does not read `.env` or use stale integration settings. Destructive opt-in is set to `0`; pytest additionally requires `--run-integration`. Destructive migration lifecycle tests are unconditionally skipped and deferred. Ordinary test setup validates the dedicated local URL and pinned cluster identity before Alembic receives the explicit connection. Transactions roll back by default; committed audit tests clean up only their unique synthetic Auth identity. The session advisory lock coordinates cooperating integration runs only and does not prevent external database writers. Lock-loss recovery is not supported. For uv cache access issues, use `$env:UV_CACHE_DIR = "$env:LOCALAPPDATA\uv-dailychallenge-cache"`.
+
+`tests/integration_support/database.py` is the shared fail-closed target and connection helper for database integration tests. It reads only `DAILY_CHALLENGE_TEST_DATABASE_URL`; it does not call `get_settings()` and cannot fall back to the normal development URL. The URL must use PostgreSQL, username/database `postgres`, host exactly `127.0.0.1`, port `55322`, and no query or fragment parameters. `DAILY_CHALLENGE_RUN_INTEGRATION_TESTS=1` is mandatory. Migration lifecycle tests additionally require `DAILY_CHALLENGE_ALLOW_DESTRUCTIVE_TESTS=1`.
+
+Pin `DAILY_CHALLENGE_TEST_POSTGRES_SYSTEM_IDENTIFIER` independently from the database URL. First inspect the local Docker container labels, compose working directory, and persistent volume with `docker inspect`; confirm they identify this repository's DailyChallenge project. Then capture the identifier directly from that container:
+
+```powershell
+docker exec supabase_db_DailyChallenge psql -U postgres -d postgres -Atc "SELECT system_identifier FROM pg_control_system();"
+```
+
+Set that value explicitly in ignored `.env.integration`. Pytest never learns or fills in the expected value. The system identifier is an identity safeguard, not authentication. Every newly established physical connection compares its live identifier and also checks current/session role, database name and `auth.users`; it fails closed if `pg_control_system()` is unavailable. Docker access is not needed during test execution.
+
+#### Prepare the ignored local integration environment
+
+After the controlled local instance is running, copy the example and fill in its URL from the local-only output of `supabase status`. Keep that output private:
+
+```powershell
+Set-Location apps/api
+Copy-Item .env.integration.example .env.integration
+# Edit .env.integration locally: set the 127.0.0.1:55322 URL; leave opt-ins at 0.
+Get-Content .env.integration | ForEach-Object {
+  if ($_ -match '^\s*([A-Z0-9_]+)=(.*)$') {
+    Set-Item -Path "Env:$($Matches[1])" -Value $Matches[2]
+  }
+}
+```
+
+Do not obtain the expected identifier through the configured test URL. Capture it from the independently verified Docker container and copy the value explicitly into `.env.integration`:
+
+```powershell
+docker inspect supabase_db_DailyChallenge --format '{{json .Config.Labels}}'
+docker inspect supabase_db_DailyChallenge --format '{{.Config.WorkingDir}}'
+docker inspect supabase_db_DailyChallenge --format '{{json .Mounts}}'
+docker exec supabase_db_DailyChallenge psql -U postgres -d postgres -Atc "SELECT system_identifier FROM pg_control_system();"
+```
+
+Reload `.env.integration` after saving. The example file is tracked and contains placeholders only; `.env.integration` is ignored. The normal `apps/api/.env` is never read by the integration helper and must remain unchanged.
+
+#### Execute tests
+
+Ordinary pytest runs unit tests only; integration items are skipped before fixture setup and never connect to a database. Supported PowerShell integration execution uses an isolated child process:
+
+```powershell
+uv run pytest
+uv run pytest --collect-only -q
+./scripts/Invoke-IntegrationTests.ps1
+```
+
+For non-destructive PostgreSQL integration tests, explicitly opt in. The session fixture verifies the target, upgrades the isolated database to Alembic head, and each test uses a rollback-only transaction except the audit timestamp test, which performs targeted cleanup for its unique synthetic Auth identity:
+
+```powershell
+$env:DAILY_CHALLENGE_RUN_INTEGRATION_TESTS = '1'
+./scripts/Invoke-IntegrationTests.ps1
+```
+
+For the migration lifecycle test, which downgrades application tables and reapplies them, set the second opt-in and run only that test module:
+
+```powershell
+$env:DAILY_CHALLENGE_ALLOW_DESTRUCTIVE_TESTS = '1'
+```
+
+The lifecycle test accepts only the known baseline or DC-42 head, rejects unrelated public application objects and nonempty profile tables, takes an advisory lock, and fingerprints protected Supabase schemas and unmanaged public objects. It verifies identity before Alembic operations and verifies final state using a fresh connection. Restoration is attempted after test failure; if it fails, the original failure and recovery problem are reported. Never run a reset automatically. Stop test execution and inspect revision/schema state manually before any recovery command. Do not run another database process concurrently; parallel destructive runs are unsupported.
+
+Expected privilege-denial assertions require PostgreSQL SQLSTATE `42501`; constraint and other errors are not accepted. Committed synthetic data cleanup must target only that test's generated UUID, preserve the original test failure, and report cleanup failure. Do not use table truncation or broad deletes.
+
+Future database stories should reuse `integration_engine`, `migrated_integration_engine`, and `integration_session` from `tests/integration/conftest.py`, add the `integration` marker, and use unique synthetic data with rollback or targeted cleanup. Do not add another test URL fallback or duplicate migration/identity setup. `pytest` default behavior is a safety property; do not remove the collection-time skip.
+
+Troubleshooting: a target rejection means check the exact host/port and that the expected system identifier was captured from this local instance. An identity query failure may mean the local `postgres` role cannot read `pg_control_system()`; do not bypass that check. If port 55322 is unavailable, do not point tests at another project: resolve the local port assignment and update the guard/config as one reviewed change. Do not enable Docker's unauthenticated TCP socket. Do not run `supabase db reset` as a test fixture.
 
 ## Code quality
 

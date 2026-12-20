@@ -6,5 +6,6 @@ registry, keeping registration one-way and avoiding circular imports.
 """
 
 from app.db.base import Base
+from app.modules.users import models as users_models  # noqa: F401
 
 metadata = Base.metadata

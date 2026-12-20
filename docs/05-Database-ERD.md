@@ -4,7 +4,8 @@ This diagram is the DC-34 design for the nine application-owned core entities. `
 
 ```mermaid
 erDiagram
-    AUTH_USERS ||--|| USER_PROFILES : "identity profile"
+    AUTH_USERS ||--o| USER_PROFILES : "identity profile"
+    USER_PROFILES ||--o{ USER_PROFILE_ROLES : "assigned"
     USER_PROFILES ||--o| STUDENTS : "optional student login"
     ACADEMIC_CLASSES ||--o{ STUDENTS : "grade for"
     USER_PROFILES ||--o{ LEARNING_GROUPS : "owns"
@@ -25,6 +26,10 @@ erDiagram
         text account_status
         timestamptz created_at
         timestamptz updated_at
+    }
+    USER_PROFILE_ROLES {
+        uuid profile_id PK, FK
+        varchar role PK "admin or teacher"
     }
     STUDENTS {
         uuid id PK
@@ -104,7 +109,7 @@ erDiagram
 
 ## Diagram notes
 
-- There are nine application-owned entities. `AUTH_USERS` is external to the application schema and is managed by Supabase Auth.
+- DC-42 adds a role assignment table alongside the nine DC-34 entities. Only profiles and assignments are implemented here. The Auth FK enforces one account per profile and allows an account to await provisioning. The visual and Mermaid diagrams both include `USER_PROFILE_ROLES`.
 - Optionality is represented on the FK side: a student may have no linked login, a learning group may have no grade, and a question may have no human author when seeded by the system.
 - `GROUP_MEMBERSHIPS` is an entity because each row represents a distinct membership period. A partial unique index on active memberships prevents duplicate current group/student links while preserving prior periods.
 - The unique key labels on subject/topic names represent functional unique indexes on normalized lowercase values; for topics, the subject ID is part of the index. The `QUESTION_OPTIONS.display_order` unique key is composite with `question_id`.
@@ -112,7 +117,7 @@ erDiagram
 
 ## Visual ERD
 
-![Daily Challenge Core Domain ERD](images/daily_challenge_core_domain_erd.png)
+![Daily Challenge Core Domain ERD](images/daily_challenge_core_domain_erd.svg)
 
 [View scalable SVG version](images/daily_challenge_core_domain_erd.svg)
 
