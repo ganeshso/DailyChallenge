@@ -10,4 +10,4 @@ Both application tables use RLS with no browser policies and revoke `PUBLIC`, `a
 
 The profile audit trigger is owned by this migration and calls `public.dc_user_profiles_update_audit_fields()`. Downgrade drops the named trigger before its table, then drops the profile-specific function without `CASCADE`.
 
-DC-43 must translate the repository's malformed Supabase subject `ValueError` into a controlled authentication response at the service or route boundary. The persistence layer remains independent of HTTP exceptions.
+DC-43 translates the repository's malformed Supabase subject `ValueError` into a controlled 401 response at the service boundary. The persistence layer remains independent of HTTP exceptions.

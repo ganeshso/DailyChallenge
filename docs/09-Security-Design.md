@@ -11,11 +11,11 @@
 
 ## Application profiles
 
-Pass only the identity from `get_current_user` to `get_user_profile` with the request session. A malformed UUID fails before SQL. A missing row returns `None`. Lookup includes suspended and deactivated profiles and grants no access. DC-43 must enforce active status, stored roles and resource scope. No student link, JWT claim or request field confers privileges.
+Pass only the identity from `get_current_user` to `get_user_profile` with the request session. A malformed UUID fails before SQL. A missing row returns `None`. Lookup includes suspended and deactivated profiles, but the active-profile dependency denies access to either. Staff role checks use stored assignments. No student link, JWT claim or request field confers privileges.
 
 Both tables enable RLS without client policies and revoke public and browser grants. FastAPI must use a trusted server-side database principal with explicit read access and owner/BYPASSRLS behavior that has been reviewed. Do not disable RLS to make application queries work. The actual configured role and effective access remain a live database verification requirement. Backend Setup contains read-only diagnostic SQL; never print the connection URL or credentials.
 
-The repository rejects a malformed verified subject before issuing SQL. DC-43 must map that `ValueError` to a controlled authentication response at the API boundary, without putting HTTP exceptions into persistence code.
+The repository rejects a malformed verified subject before issuing SQL. The users service maps that `ValueError` to a controlled 401 response at the boundary; the repository remains independent of HTTP exceptions.
 
 Alembic schema filtering is an ownership boundary, not an access control mechanism. Only registered application tables in `public` are compared; Supabase-managed schemas and unregistered public objects are excluded. External Auth FKs remain explicit. Database permissions and RLS must still be verified independently.
 
@@ -27,7 +27,7 @@ The integration URL guard is defense in depth, not authentication. Obtain the ex
 
 Protected FastAPI routes use the reusable `get_current_user` dependency from `app.modules.auth.dependencies`. It delegates framework-independent JWT and JWKS verification to `app.core.security`, accepts only Bearer access tokens signed with ES256, and verifies the signature against the project's HTTPS JWKS endpoint. The issuer and JWKS endpoint are derived from `DAILY_CHALLENGE_SUPABASE_URL`; the expected audience is configured with `DAILY_CHALLENGE_SUPABASE_JWT_AUDIENCE` (default: `authenticated`). Tokens must include valid `exp`, `iss`, `aud`, and `sub` claims.
 
-The dependency exposes only a user identity derived from the verified `sub`. It does not accept client-supplied identity, infer application roles, or interpret Supabase's PostgreSQL `role` claim as an application authorization role. Admin/Teacher authorization remains a separate concern. Missing or invalid credentials return HTTP 401 with a Bearer challenge; missing authentication configuration or unavailable JWKS returns a sanitized HTTP 503. Token values, claims, and internal verification errors are not logged or returned to callers.
+The dependency exposes only a user identity derived from the verified `sub`. It does not accept client-supplied identity, infer application roles, or interpret Supabase's PostgreSQL `role` claim as an application authorization role. The users module resolves an active application profile and reads Admin/Teacher assignments from `user_profile_roles`; reusable role dependencies reject callers without a stored matching grant. Missing, suspended, or deactivated profiles receive 403. Malformed verified UUID subjects receive 401. Database failures return a sanitized 503. The profile PATCH schema allows only a normalized display name and rejects identity, status, and role fields. Token values, claims, and internal verification errors are not logged or returned to callers.
 
 PyJWT's JWKS client caches keys for five minutes and refreshes the key set when a token references a newly rotated `kid`. JWKS requests use a five-second timeout. See [Backend Setup](13-Backend-Setup.md) for local configuration and isolated testing guidance.
 

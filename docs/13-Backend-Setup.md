@@ -1,6 +1,6 @@
 # Backend Setup
 
-The Daily Challenge API is a Python 3.11+ FastAPI application managed with uv. It provides Pydantic v2 settings, an application factory, a central `/api/v1` router, process health, and lazy SQLAlchemy 2.x connectivity to Supabase PostgreSQL using psycopg 3. Authentication and business feature functionality are separate implementation stories.
+The Daily Challenge API is a Python 3.11+ FastAPI application managed with uv. It provides Pydantic v2 settings, an application factory, a central `/api/v1` router, process health, and lazy SQLAlchemy 2.x connectivity to Supabase PostgreSQL using psycopg 3. Authentication, profile resolution, and role authorization are separated into feature modules.
 
 ## Structure
 
@@ -16,6 +16,9 @@ apps/api/
     main.py
     modules/users/models.py
     modules/users/repository.py
+    modules/users/schemas.py
+    modules/users/services.py
+    modules/users/routes.py
   alembic/
     env.py
     versions/0001_empty_baseline.py
@@ -49,6 +52,8 @@ uv run uvicorn app.main:app --reload
 ```
 
 The API runs at `http://127.0.0.1:8000`. FastAPI serves interactive documentation at `/docs` and its OpenAPI schema at `/openapi.json`.
+
+The profile endpoints are `GET /api/v1/users/me` and `PATCH /api/v1/users/me`. Profile identity comes only from the verified JWT subject. Active status and stored `user_profile_roles` rows control access; JWT claims and request fields do not grant application roles. PATCH accepts only a normalized display name. See [API Documentation](06-API-Documentation.md#user-profiles) and [Security Design](09-Security-Design.md).
 
 ## Settings and Supabase connection
 

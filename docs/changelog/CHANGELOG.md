@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- DC-43 adds active-profile resolution, stored Admin/Teacher role dependencies, and authenticated profile GET/PATCH endpoints with allowlisted display-name updates and automated authorization tests.
 - Hardened DC-42 PostgreSQL integration checks with per-physical-connection identity verification, independent Docker cluster pinning guidance, destructive migration preflight/recovery, SQLSTATE-specific permission assertions and targeted cleanup reporting.
 - Added reusable opt-in PostgreSQL integration fixtures, cluster identity and loopback guards, DC-42 database/security/migration tests, and disabled local Supabase Analytics; ordinary pytest remains database-free.
 - Configured an isolated local Supabase project for DC-42 PostgreSQL integration work with dedicated ports, Alembic-only application migration ownership, disabled CLI seeding, and documented remote-fallback safeguards.

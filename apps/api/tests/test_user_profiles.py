@@ -8,7 +8,6 @@ from sqlalchemy import CheckConstraint, Text, Uuid
 from sqlalchemy.orm import Session
 
 from app.db.model_registry import metadata
-from app.modules.auth.dependencies import AuthenticatedUser
 from app.modules.users.models import ApplicationRole, UserProfile, UserProfileRole
 from app.modules.users.repository import get_user_profile
 
@@ -73,7 +72,7 @@ def test_profile_lookup_by_verified_subject(exists):
     session = Mock(spec=Session)
     profile = UserProfile(id=identity, display_name="Sam") if exists else None
     session.get.return_value = profile
-    assert get_user_profile(session, AuthenticatedUser(str(identity))) is profile
+    assert get_user_profile(session, str(identity)) is profile
     session.get.assert_called_once_with(UserProfile, identity)
     session.add.assert_not_called()
     session.commit.assert_not_called()
@@ -83,5 +82,5 @@ def test_profile_lookup_by_verified_subject(exists):
 def test_invalid_subject_never_queries_database(subject):
     session = Mock(spec=Session)
     with pytest.raises(ValueError, match="^Invalid Supabase subject"):
-        get_user_profile(session, AuthenticatedUser(subject))
+        get_user_profile(session, subject)
     assert not session.mock_calls
