@@ -39,6 +39,10 @@ Group routes require an active application profile and stored Admin or Teacher r
 
 Only active students can join active groups. Active class-specific groups require an active class, and members must belong to that class; a null class context denotes a mixed-grade group. Membership removal is a soft deactivation that preserves history, and rejoining creates a new row. Group deactivation, class deactivation, student deactivation, and student reassignment are rejected when they would invalidate active memberships. Group, student, and class rows are locked through the relevant service transactions so concurrent lifecycle requests cannot bypass eligibility or ownership checks. RLS remains enabled with browser-role privileges revoked; only the trusted API database session accesses these tables.
 
+## Subject and topic catalogs
+
+Revision `0005_subjects_and_topics` enables RLS and revokes `PUBLIC`, `anon`, and `authenticated` table privileges on subjects, topics, and topic-grade associations. Catalog APIs require an active application profile and stored Admin/Teacher assignment. Both roles may read subjects and topics and manage topic-class associations; only Admin may create, edit, or deactivate subjects. Teacher and Admin topic writes derive identity from the verified profile dependency and cannot accept client role, identity, or audit fields. The API validates active subject/class eligibility inside row-locked transactions; new links require active classes, while links remain recorded if their class later becomes inactive. Browser clients have no direct table access. DC-39 must enforce active topic and applicable active class eligibility for new question content.
+
 PyJWT's JWKS client caches keys for five minutes and refreshes the key set when a token references a newly rotated `kid`. JWKS requests use a five-second timeout. See [Backend Setup](13-Backend-Setup.md) for local configuration and isolated testing guidance.
 
 ## Integration database safety

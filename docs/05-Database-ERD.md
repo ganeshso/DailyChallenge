@@ -1,6 +1,6 @@
 # Core Domain Database ERD
 
-This diagram is the DC-34 design for the nine application-owned core entities. DC-42 implements profiles and role assignments; DC-44 implements students and academic classes; DC-46 implements learning groups and memberships. `auth_users` represents the externally managed Supabase `auth.users` table and is shown only to make the profile identity FK explicit. Column types and constraints are detailed in [Database Design](04-Database-Design.md).
+This diagram is the DC-34 design for the nine application-owned core entities. DC-42 implements profiles and role assignments; DC-44 implements students and academic classes; DC-46 implements learning groups and memberships; DC-48 implements subjects, topics, and grade applicability. Questions and options remain design only. `auth_users` represents the externally managed Supabase `auth.users` table and is shown only to make the profile identity FK explicit. Column types and constraints are detailed in [Database Design](04-Database-Design.md).
 
 ```mermaid
 erDiagram
@@ -13,6 +13,8 @@ erDiagram
     LEARNING_GROUPS ||--o{ GROUP_MEMBERSHIPS : "has periods"
     STUDENTS ||--o{ GROUP_MEMBERSHIPS : "participates through"
     SUBJECTS ||--o{ TOPICS : "contains"
+    TOPICS ||--o{ TOPIC_ACADEMIC_CLASSES : "applies to"
+    ACADEMIC_CLASSES ||--o{ TOPIC_ACADEMIC_CLASSES : "covers"
     TOPICS ||--o{ QUESTIONS : "categorizes"
     USER_PROFILES o|--o{ QUESTIONS : "authors"
     QUESTIONS ||--o{ QUESTION_OPTIONS : "has choices"
@@ -85,6 +87,10 @@ erDiagram
         timestamptz created_at
         timestamptz updated_at
     }
+    TOPIC_ACADEMIC_CLASSES {
+        uuid topic_id PK, FK
+        uuid academic_class_id PK, FK
+    }
     QUESTIONS {
         uuid id PK
         uuid topic_id FK
@@ -109,7 +115,8 @@ erDiagram
 
 ## Diagram notes
 
-- DC-42 adds a role assignment table alongside the nine DC-34 entities. Only profiles and assignments are implemented here. The Auth FK enforces one account per profile and allows an account to await provisioning. The visual and Mermaid diagrams both include `USER_PROFILE_ROLES`.
+- DC-42 adds a role assignment table alongside the nine DC-34 entities. The Auth FK enforces one account per profile and allows an account to await provisioning. The visual and Mermaid diagrams both include `USER_PROFILE_ROLES`.
+- DC-48 implements `SUBJECTS`, `TOPICS`, and the `TOPIC_ACADEMIC_CLASSES` junction table. Each Mathematics seed topic applies to existing grade catalog entries 3, 4, and 5; the migration does not create grade rows.
 - Optionality is represented on the FK side: a student may have no linked login, a learning group may have no grade, and a question may have no human author when seeded by the system.
 - `GROUP_MEMBERSHIPS` is an entity because each row represents a distinct membership period. A partial unique index on active memberships prevents duplicate current group/student links while preserving prior periods.
 - The unique key labels on subject/topic names represent functional unique indexes on normalized lowercase values; for topics, the subject ID is part of the index. The `QUESTION_OPTIONS.display_order` unique key is composite with `question_id`.

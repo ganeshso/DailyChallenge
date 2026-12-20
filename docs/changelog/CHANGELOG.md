@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- DC-49 adds authenticated subject/topic CRUD and class applicability filters with stored Admin/Teacher authorization, normalized validation, row-locked lifecycle checks, atomic association replacement, and sanitized conflict/database responses.
+- DC-48 adds Subject, Topic, and TopicAcademicClass persistence in revision `0005_subjects_and_topics`, including case-insensitive catalog indexes, restrictive grade associations, seeded Mathematics topics for existing grades 3–5, audit triggers, RLS, and browser-role access denial. Subject/topic APIs remain DC-49 scope.
 - DC-47 adds owner-scoped group and membership APIs with stored Admin/Teacher authorization, active-class/student eligibility, soft membership removal and rejoin history, lifecycle conflict checks, transaction row locks, and focused API/PostgreSQL tests.
 - DC-46 adds registered LearningGroup and GroupMembership models with a reversible `0004_groups_and_memberships` migration, restrictive foreign keys, membership lifecycle constraints, partial indexes, immutable audit triggers, and RLS/browser-role restrictions. APIs and ownership or membership lifecycle services remain deferred to DC-47.
 - DC-45 adds Admin/Teacher class and student roster APIs with strict request/response schemas, transaction-locked class/student lifecycle checks, active-class reactivation validation, Admin-only login-profile linking, and database-free authorization/error tests.

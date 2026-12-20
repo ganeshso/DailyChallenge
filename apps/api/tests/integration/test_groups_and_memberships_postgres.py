@@ -75,12 +75,12 @@ def test_dc46_migration_persists_and_alembic_check_is_clean(
     integration_target: IntegrationTarget,
     integration_lock,
 ) -> None:
-    """Revision 0004 is installed and registered schema matches PostgreSQL."""
+    """The current schema includes group persistence and matches PostgreSQL."""
     assert (
         MigrationContext.configure(
             integration_session.connection()
         ).get_current_revision()
-        == "0004_groups_and_memberships"
+        == "0005_subjects_and_topics"
     )
     verify_integration_lock(integration_lock)
     with migrated_integration_engine.connect() as connection:
