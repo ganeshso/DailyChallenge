@@ -1,6 +1,6 @@
 # Core Domain Database ERD
 
-This diagram is the DC-34 design for the nine application-owned core entities. DC-42 implements profiles and role assignments; DC-44 implements students and academic classes. `auth_users` represents the externally managed Supabase `auth.users` table and is shown only to make the profile identity FK explicit. Column types and constraints are detailed in [Database Design](04-Database-Design.md).
+This diagram is the DC-34 design for the nine application-owned core entities. DC-42 implements profiles and role assignments; DC-44 implements students and academic classes; DC-46 implements learning groups and memberships. `auth_users` represents the externally managed Supabase `auth.users` table and is shown only to make the profile identity FK explicit. Column types and constraints are detailed in [Database Design](04-Database-Design.md).
 
 ```mermaid
 erDiagram

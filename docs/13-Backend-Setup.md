@@ -29,16 +29,19 @@ apps/api/
     modules/students/schemas.py
     modules/students/services.py
     modules/students/routes.py
+    modules/groups/models.py
   alembic/
     env.py
     versions/0001_empty_baseline.py
     versions/0002_user_profiles.py
     versions/0003_students_and_classes.py
+    versions/0004_groups_and_memberships.py
   alembic.ini
   tests/
     test_database.py
     test_health.py
     test_models_and_migrations.py
+    test_group_models.py
     test_user_profiles.py
     test_student_class_api.py
   .env.example
