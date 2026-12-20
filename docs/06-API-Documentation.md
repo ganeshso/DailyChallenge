@@ -62,7 +62,49 @@ Returns the active caller's application profile and stored roles:
 
 The `roles` array may be empty. Admin and Teacher role checks use reusable `require_roles(...)` dependencies and authorize when the profile has any requested stored role. Profiles without assignments receive no staff privileges.
 
-### `PATCH /api/v1/users/me`
+## Academic classes
+
+Class routes require an active profile with a stored Admin or Teacher role to read. Creation, updates, and deactivation require Admin. Responses contain only the class UUID, grade level, optional description, lifecycle status, and audit timestamps.
+
+### `GET /api/v1/classes` and `GET /api/v1/classes/{id}`
+
+Return all grade catalog rows ordered by grade level, or one row. Missing IDs return `404`.
+
+### `POST /api/v1/classes`
+
+Admin creates a grade from 1 through 12. Description is optional; status defaults to `active` and may be `inactive`. Unexpected fields are rejected. Duplicate grade levels return `409`.
+
+```json
+{"grade_level":6,"description":"Middle grade","status":"active"}
+```
+
+### `PATCH /api/v1/classes/{id}`
+
+Admin may change grade level, description, or status. A grade must remain in range 1–12. Deactivation returns `409` while an active student references the class. Duplicate grade values also return `409`.
+
+## Student roster
+
+All student routes require an active profile with a stored Admin or Teacher role. Teachers and Admins manage the shared roster. Only Admin may set or clear `user_profile_id`; all other clients receive `403`. Responses include only student ID, display name, class ID, optional linked profile ID, status, and audit timestamps.
+
+### `GET /api/v1/students` and `GET /api/v1/students/{id}`
+
+List or retrieve roster rows. The list accepts optional `academic_class_id` and `status=active|inactive` filters. Missing IDs return `404`.
+
+### `POST /api/v1/students`
+
+Create a student in an existing active class. Display names are trimmed and must contain 1–120 characters. A profile association is optional and may be supplied only by Admin. Invalid or inactive classes and missing profiles return `422`; duplicate profile links return `409`.
+
+```json
+{"display_name":"A Student","academic_class_id":"00000000-0000-0000-0000-000000000000"}
+```
+
+### `PATCH /api/v1/students/{id}`
+
+Update display name, class assignment, status, or (Admin only) profile association. Class reassignment requires an existing active class. Set status to `inactive` to deactivate a student; there is no hard-delete endpoint. Unexpected fields and invalid names or statuses return `422`.
+
+Database failures use sanitized `503` responses. Authorization is resolved from stored roles; request fields and JWT role claims do not grant access.
+
+## `PATCH /api/v1/users/me`
 
 Updates only the authenticated caller's display name:
 

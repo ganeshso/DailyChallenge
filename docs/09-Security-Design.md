@@ -29,6 +29,10 @@ Protected FastAPI routes use the reusable `get_current_user` dependency from `ap
 
 The dependency exposes only a user identity derived from the verified `sub`. It does not accept client-supplied identity, infer application roles, or interpret Supabase's PostgreSQL `role` claim as an application authorization role. The users module resolves an active application profile and reads Admin/Teacher assignments from `user_profile_roles`; reusable role dependencies reject callers without a stored matching grant. Missing, suspended, or deactivated profiles receive 403. Malformed verified UUID subjects receive 401. Database failures return a sanitized 503. The profile PATCH schema allows only a normalized display name and rejects identity, status, and role fields. Token values, claims, and internal verification errors are not logged or returned to callers.
 
+## Class and student management
+
+The class and shared student roster endpoints require an active application profile and stored Admin or Teacher role. Teachers can retrieve classes and manage student records; only Admin can create, edit, or deactivate classes and link or unlink a student's login profile. Student requests cannot set roles, account state, or other unrecognized fields. Responses use explicit allowlisted schemas and never include Auth credentials or unrelated profile attributes. Class deactivation is rejected while active students reference the class, and new or reassigned students require an active class. RLS remains enabled with browser-role access revoked; these operations use the trusted request-scoped API session.
+
 PyJWT's JWKS client caches keys for five minutes and refreshes the key set when a token references a newly rotated `kid`. JWKS requests use a five-second timeout. See [Backend Setup](13-Backend-Setup.md) for local configuration and isolated testing guidance.
 
 ## Integration database safety

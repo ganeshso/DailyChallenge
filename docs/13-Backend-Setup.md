@@ -19,6 +19,16 @@ apps/api/
     modules/users/schemas.py
     modules/users/services.py
     modules/users/routes.py
+    modules/classes/models.py
+    modules/classes/repository.py
+    modules/classes/schemas.py
+    modules/classes/services.py
+    modules/classes/routes.py
+    modules/students/models.py
+    modules/students/repository.py
+    modules/students/schemas.py
+    modules/students/services.py
+    modules/students/routes.py
   alembic/
     env.py
     versions/0001_empty_baseline.py
@@ -30,6 +40,7 @@ apps/api/
     test_health.py
     test_models_and_migrations.py
     test_user_profiles.py
+    test_student_class_api.py
   .env.example
   pyproject.toml
   uv.lock
@@ -54,7 +65,7 @@ uv run uvicorn app.main:app --reload
 
 The API runs at `http://127.0.0.1:8000`. FastAPI serves interactive documentation at `/docs` and its OpenAPI schema at `/openapi.json`.
 
-The profile endpoints are `GET /api/v1/users/me` and `PATCH /api/v1/users/me`. Profile identity comes only from the verified JWT subject. Active status and stored `user_profile_roles` rows control access; JWT claims and request fields do not grant application roles. PATCH accepts only a normalized display name. See [API Documentation](06-API-Documentation.md#user-profiles) and [Security Design](09-Security-Design.md). DC-44 adds database-only `AcademicClass` and `Student` models in their feature modules; their HTTP endpoints are deferred to DC-45.
+Profile endpoints are `GET` and `PATCH /api/v1/users/me`; class routes are under `/api/v1/classes` and the shared student roster is under `/api/v1/students`. Every route resolves identity from the verified JWT and roles from stored `user_profile_roles`; JWT claims and request fields do not grant access. Admin and Teacher can read classes and manage students, while only Admin can mutate classes or link/unlink login profiles. See [API Documentation](06-API-Documentation.md) and [Security Design](09-Security-Design.md).
 
 ## Settings and Supabase connection
 

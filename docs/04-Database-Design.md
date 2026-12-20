@@ -82,6 +82,8 @@ ON students (academic_class_id, status);
 
 This supports roster filtering by academic class and active/inactive status. Deactivate rather than delete a student with membership or future response history.
 
+DC-45 exposes the shared roster to Admin and Teacher roles. New students and class reassignments require an active class; only Admin may link or unlink a user profile. Class deactivation is refused while active students reference it.
+
 ### `academic_classes`
 
 Revision `0003_students_and_classes` implements this canonical grade catalog. It seeds grades 3, 4, and 5; other grade levels from 1 through 12 can be added through a trusted server-side workflow.
