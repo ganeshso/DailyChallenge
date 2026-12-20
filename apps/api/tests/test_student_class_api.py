@@ -200,6 +200,7 @@ def test_admin_can_update_class_and_deactivate_empty_class(
     client, session = make_client(ApplicationRole.ADMIN)
     monkeypatch.setattr(class_repository, "get_class", lambda *_, **__: item)
     monkeypatch.setattr(class_repository, "count_active_students", lambda *_: 0)
+    monkeypatch.setattr(class_repository, "count_active_groups", lambda *_: 0)
 
     response = client.patch(
         f"/api/v1/classes/{item.id}",
@@ -428,6 +429,9 @@ def test_student_patch_supports_deactivation_and_admin_unlink(
     student = student_row(user_profile_id=uuid4())
     client, session = make_client(ApplicationRole.ADMIN)
     monkeypatch.setattr(student_repository, "get_student", lambda *_, **__: student)
+    monkeypatch.setattr(
+        student_repository, "lock_active_groups_for_student", lambda *_: []
+    )
     response = client.patch(
         f"/api/v1/students/{student.id}",
         json={"status": "inactive", "user_profile_id": None},
@@ -445,6 +449,9 @@ def test_student_reassignment_requires_an_active_class(
     target_class = class_row(status_value="inactive")
     client, session = make_client(ApplicationRole.TEACHER)
     monkeypatch.setattr(student_repository, "get_student", lambda *_, **__: student)
+    monkeypatch.setattr(
+        student_repository, "lock_active_groups_for_student", lambda *_: []
+    )
     locked_classes = Mock(
         side_effect=lambda _session, ids: (
             {target_class.id: target_class} if target_class.id in ids else {}
@@ -474,6 +481,9 @@ def test_student_reactivation_requires_existing_active_class(
     )
     client, session = make_client(ApplicationRole.TEACHER)
     monkeypatch.setattr(student_repository, "get_student", lambda *_, **__: student)
+    monkeypatch.setattr(
+        student_repository, "lock_active_groups_for_student", lambda *_: []
+    )
     locked_classes = Mock(
         return_value={class_item.id: class_item} if class_item is not None else {}
     )
@@ -502,6 +512,9 @@ def test_student_reactivation_succeeds_with_active_class(
         lambda _session, ids: (
             {class_item.id: class_item} if class_item.id in ids else {}
         ),
+    )
+    monkeypatch.setattr(
+        student_repository, "lock_active_groups_for_student", lambda *_: []
     )
 
     response = client.patch(f"/api/v1/students/{student.id}", json={"status": "active"})
@@ -533,6 +546,60 @@ def test_relevant_repository_reads_use_postgresql_row_locks() -> None:
         student_session.scalar.call_args.args[0].compile(dialect=postgresql.dialect())
     )
     assert "FOR UPDATE" in student_row_sql
+
+    student_repository.lock_active_groups_for_student(student_session, uuid4())
+    group_sql = str(
+        student_session.scalars.call_args.args[0].compile(dialect=postgresql.dialect())
+    )
+    assert "FOR UPDATE OF learning_groups" in group_sql
+
+
+def test_class_deactivation_is_blocked_while_active_groups_reference_it(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    item = class_row()
+    client, session = make_client(ApplicationRole.ADMIN)
+    monkeypatch.setattr(class_repository, "get_class", lambda *_, **__: item)
+    monkeypatch.setattr(class_repository, "count_active_students", lambda *_: 0)
+    monkeypatch.setattr(class_repository, "count_active_groups", lambda *_: 1)
+
+    response = client.patch(f"/api/v1/classes/{item.id}", json={"status": "inactive"})
+
+    assert response.status_code == 409
+    session.commit.assert_not_called()
+
+
+def test_student_deactivation_and_reassignment_cannot_break_active_memberships(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    student = student_row()
+    group = Mock(academic_class_id=student.academic_class_id)
+    target_class = class_row()
+    client, session = make_client(ApplicationRole.TEACHER)
+    monkeypatch.setattr(student_repository, "get_student", lambda *_, **__: student)
+    monkeypatch.setattr(
+        student_repository,
+        "lock_active_groups_for_student",
+        lambda *_: [group],
+    )
+    monkeypatch.setattr(
+        student_repository,
+        "lock_classes",
+        lambda _, class_ids: (
+            {target_class.id: target_class} if target_class.id in class_ids else {}
+        ),
+    )
+
+    deactivation = client.patch(
+        f"/api/v1/students/{student.id}", json={"status": "inactive"}
+    )
+    reassignment = client.patch(
+        f"/api/v1/students/{student.id}",
+        json={"academic_class_id": str(target_class.id)},
+    )
+
+    assert deactivation.status_code == reassignment.status_code == 409
+    session.commit.assert_not_called()
 
 
 def test_student_not_found_and_database_failure_are_sanitized(

@@ -30,6 +30,10 @@ apps/api/
     modules/students/services.py
     modules/students/routes.py
     modules/groups/models.py
+    modules/groups/repository.py
+    modules/groups/schemas.py
+    modules/groups/services.py
+    modules/groups/routes.py
   alembic/
     env.py
     versions/0001_empty_baseline.py
@@ -42,6 +46,7 @@ apps/api/
     test_health.py
     test_models_and_migrations.py
     test_group_models.py
+    test_groups_api.py
     test_user_profiles.py
     test_student_class_api.py
   .env.example
@@ -68,7 +73,7 @@ uv run uvicorn app.main:app --reload
 
 The API runs at `http://127.0.0.1:8000`. FastAPI serves interactive documentation at `/docs` and its OpenAPI schema at `/openapi.json`.
 
-Profile endpoints are `GET` and `PATCH /api/v1/users/me`; class routes are under `/api/v1/classes` and the shared student roster is under `/api/v1/students`. Every route resolves identity from the verified JWT and roles from stored `user_profile_roles`; JWT claims and request fields do not grant access. Admin and Teacher can read classes and manage students, while only Admin can mutate classes or link/unlink login profiles. See [API Documentation](06-API-Documentation.md) and [Security Design](09-Security-Design.md).
+Profile endpoints are `GET` and `PATCH /api/v1/users/me`; class routes are under `/api/v1/classes`, the shared student roster is under `/api/v1/students`, and group/membership routes are under `/api/v1/groups`. Every protected route resolves identity from the verified JWT and roles from stored `user_profile_roles`; JWT claims and request fields do not grant access. Admin and Teacher can read classes and manage students; only Admin can mutate classes or link/unlink login profiles. Admins manage all groups, while Teachers manage only their own. See [API Documentation](06-API-Documentation.md) and [Security Design](09-Security-Design.md).
 
 ## Settings and Supabase connection
 

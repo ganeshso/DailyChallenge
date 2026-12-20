@@ -60,6 +60,13 @@ def update_class(
                     status_code=status.HTTP_409_CONFLICT,
                     detail="A class with active students cannot be deactivated.",
                 )
+            if repository.count_active_groups(session, class_id):
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail=(
+                        "A class referenced by an active group cannot be deactivated."
+                    ),
+                )
         except SQLAlchemyError:
             raise _unavailable() from None
     for key, value in changes.items():

@@ -5,6 +5,7 @@ from fastapi import APIRouter
 from app.api.v1.health import router as health_router
 from app.modules.auth.routes import router as auth_router
 from app.modules.classes.routes import router as classes_router
+from app.modules.groups.routes import router as groups_router
 from app.modules.students.routes import router as students_router
 from app.modules.users.routes import router as users_router
 
@@ -12,5 +13,6 @@ router = APIRouter()
 router.include_router(auth_router, tags=["auth"])
 router.include_router(users_router, tags=["users"])
 router.include_router(classes_router, tags=["classes"])
+router.include_router(groups_router, tags=["groups"])
 router.include_router(students_router, tags=["students"])
 router.include_router(health_router, tags=["health"])

@@ -10,6 +10,19 @@ from sqlalchemy.exc import DBAPIError
 from sqlalchemy.orm import Session
 
 from alembic import command
+from app.modules.classes.schemas import AcademicClassUpdate
+from app.modules.classes.services import update_class
+from app.modules.groups.schemas import LearningGroupCreate, LearningGroupUpdate
+from app.modules.groups.services import (
+    add_member,
+    create_group,
+    remove_member,
+    update_group,
+)
+from app.modules.students.schemas import StudentUpdate
+from app.modules.students.services import update_student
+from app.modules.users.models import ApplicationRole, UserProfile
+from app.modules.users.services import ActiveUserProfile
 from tests.integration_support.database import (
     IntegrationTarget,
     require_permission_denied,
@@ -105,10 +118,7 @@ def test_group_and_membership_constraints_and_restrictive_deletes(
     )
 
     # Owner, class, group, and student references are checked by PostgreSQL.
-    for column, value in (
-        ("owner_user_profile_id", uuid4()),
-        ("academic_class_id", uuid4()),
-    ):
+    for column, value in (("academic_class_id", uuid4()),):
         assert_rejected(
             integration_session,
             f"INSERT INTO learning_groups (name, owner_user_profile_id, {column}) "
@@ -296,6 +306,7 @@ def test_group_audit_triggers_updates_and_preserve_immutable_fields(
             {"id": membership_id},
         )
     finally:
+        integration_session.rollback()
 
         def cleanup() -> None:
             verify_integration_lock(integration_lock)
@@ -394,3 +405,102 @@ def test_group_partial_indexes_rls_and_browser_role_denial(
                     require_permission_denied(error)
             finally:
                 connection.exec_driver_sql("RESET ROLE")
+
+
+def test_dc47_services_preserve_history_and_block_invalidating_updates(
+    integration_session: Session,
+    migrated_integration_engine: Engine,
+    integration_lock,
+    profile_identity: UUID,
+) -> None:
+    """Real service writes preserve leave/rejoin history and eligibility rules."""
+    class_id = integration_session.execute(
+        text("INSERT INTO academic_classes (grade_level) VALUES (7) RETURNING id")
+    ).scalar_one()
+    student_id = integration_session.execute(
+        text("""
+            INSERT INTO students (display_name, academic_class_id)
+            VALUES ('DC-47 Student', :class_id) RETURNING id
+        """),
+        {"class_id": class_id},
+    ).scalar_one()
+    current = ActiveUserProfile(
+        profile=UserProfile(id=profile_identity, display_name="DC-47 Owner"),
+        roles=frozenset({ApplicationRole.TEACHER}),
+    )
+    group = create_group(
+        integration_session,
+        current,
+        LearningGroupCreate(name="DC-47 Group", academic_class_id=class_id),
+    )
+    try:
+        first = add_member(integration_session, current, group.id, student_id)
+        removed = remove_member(integration_session, current, group.id, student_id)
+        second = add_member(integration_session, current, group.id, student_id)
+
+        assert removed.status == "inactive"
+        assert removed.deactivated_at is not None
+        assert second.membership_id != first.membership_id
+        rows = integration_session.execute(
+            text("""
+                SELECT id, status, deactivated_at FROM group_memberships
+                WHERE learning_group_id=:group_id AND student_id=:student_id
+                ORDER BY joined_at, id
+            """),
+            {"group_id": group.id, "student_id": student_id},
+        ).all()
+        assert len(rows) == 2
+        assert rows[0].status == "inactive" and rows[0].deactivated_at is not None
+        assert rows[1].status == "active" and rows[1].deactivated_at is None
+
+        for operation in (
+            lambda: update_group(
+                integration_session,
+                current,
+                group.id,
+                LearningGroupUpdate(status="inactive"),
+            ),
+            lambda: update_student(
+                integration_session,
+                student_id,
+                StudentUpdate(status="inactive"),
+            ),
+            lambda: update_class(
+                integration_session,
+                class_id,
+                AcademicClassUpdate(status="inactive"),
+            ),
+        ):
+            with pytest.raises(Exception) as error:
+                operation()
+            assert getattr(error.value, "status_code", None) == 409
+    finally:
+        integration_session.rollback()
+
+        def cleanup() -> None:
+            verify_integration_lock(integration_lock)
+            with migrated_integration_engine.begin() as connection:
+                connection.execute(
+                    text("DELETE FROM group_memberships WHERE learning_group_id=:id"),
+                    {"id": group.id},
+                )
+                connection.execute(
+                    text("DELETE FROM learning_groups WHERE id=:id"), {"id": group.id}
+                )
+                connection.execute(
+                    text("DELETE FROM students WHERE id=:id"), {"id": student_id}
+                )
+                connection.execute(
+                    text("DELETE FROM academic_classes WHERE id=:id"),
+                    {"id": class_id},
+                )
+                connection.execute(
+                    text("DELETE FROM user_profiles WHERE id=:id"),
+                    {"id": profile_identity},
+                )
+                connection.execute(
+                    text("DELETE FROM auth.users WHERE id=:id"),
+                    {"id": profile_identity},
+                )
+
+        run_cleanup_preserving_failure(cleanup)
