@@ -174,11 +174,15 @@ def test_audit_triggers_advance_and_protect_identity(
     """Both audit triggers advance timestamps and preserve immutable columns."""
     identity = uuid4()
     student_id = uuid4()
+    class_id = None
     try:
         verify_integration_lock(integration_lock)
         with migrated_integration_engine.begin() as connection:
+            # Keep audit updates off the migration-seeded grade catalog rows.
             class_id = connection.execute(
-                text("SELECT id FROM academic_classes WHERE grade_level=3")
+                text(
+                    "INSERT INTO academic_classes (grade_level) VALUES (6) RETURNING id"
+                )
             ).scalar_one()
             connection.execute(
                 text("""
@@ -277,6 +281,11 @@ def test_audit_triggers_advance_and_protect_identity(
                 connection.execute(
                     text("DELETE FROM auth.users WHERE id=:id"), {"id": identity}
                 )
+                if class_id is not None:
+                    connection.execute(
+                        text("DELETE FROM academic_classes WHERE id=:id"),
+                        {"id": class_id},
+                    )
 
         run_cleanup_preserving_failure(cleanup)
 
