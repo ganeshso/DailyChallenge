@@ -6,6 +6,7 @@ from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from app.modules.classes.models import AcademicClass
+from app.modules.groups.models import LearningGroup
 from app.modules.students.models import Student
 
 
@@ -34,6 +35,19 @@ def count_active_students(session: Session, class_id: UUID) -> int:
         .where(
             Student.academic_class_id == class_id,
             Student.status == "active",
+        )
+    )
+    return session.scalar(statement) or 0
+
+
+def count_active_groups(session: Session, class_id: UUID) -> int:
+    """Count active groups whose class context must remain active."""
+    statement = (
+        select(func.count())
+        .select_from(LearningGroup)
+        .where(
+            LearningGroup.academic_class_id == class_id,
+            LearningGroup.status == "active",
         )
     )
     return session.scalar(statement) or 0

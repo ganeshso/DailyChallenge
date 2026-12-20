@@ -70,11 +70,15 @@ def test_alembic_configuration_has_no_database_url() -> None:
     baseline = script.get_revision("0001_empty_baseline")
     assert baseline is not None
     assert baseline.down_revision is None
-    assert script.get_heads() == ["0003_students_and_classes"]
+    assert script.get_heads() == ["0004_groups_and_memberships"]
     assert script.get_revision("0002_user_profiles").down_revision == baseline.revision
     assert (
         script.get_revision("0003_students_and_classes").down_revision
         == "0002_user_profiles"
+    )
+    assert (
+        script.get_revision("0004_groups_and_memberships").down_revision
+        == "0003_students_and_classes"
     )
 
 
@@ -185,6 +189,8 @@ def test_offline_upgrade_and_downgrade_use_application_settings(
         assert "dc_user_profiles_update_audit_fields" in upgrade_sql
         assert "CREATE TABLE public.academic_classes" in upgrade_sql
         assert "CREATE TABLE public.students" in upgrade_sql
+        assert "CREATE TABLE public.learning_groups" in upgrade_sql
+        assert "CREATE TABLE public.group_memberships" in upgrade_sql
         assert "grade_level BETWEEN 1 AND 12" in upgrade_sql
         assert "VALUES (3), (4), (5)" in upgrade_sql
         assert "REFERENCES public.user_profiles (id) ON DELETE SET NULL" in upgrade_sql
@@ -194,8 +200,19 @@ def test_offline_upgrade_and_downgrade_use_application_settings(
         assert "CREATE INDEX ix_students_academic_class_status" in upgrade_sql
         assert "trg_academic_classes_update_audit" in upgrade_sql
         assert "trg_students_update_audit" in upgrade_sql
-        assert upgrade_sql.count("ENABLE ROW LEVEL SECURITY") == 4
-        assert upgrade_sql.count("FROM PUBLIC, anon, authenticated") == 2
+        assert "CREATE INDEX ix_learning_groups_owner_status" in upgrade_sql
+        assert "academic_class_id IS NOT NULL" in upgrade_sql
+        assert (
+            "CREATE UNIQUE INDEX uq_group_memberships_active_group_student"
+            in upgrade_sql
+        )
+        assert "CREATE INDEX ix_group_memberships_active_student" in upgrade_sql
+        assert "deactivated_at >= joined_at" in upgrade_sql
+        assert "Membership join time is immutable" in upgrade_sql
+        assert "trg_learning_groups_update_audit" in upgrade_sql
+        assert "trg_group_memberships_update_audit" in upgrade_sql
+        assert upgrade_sql.count("ENABLE ROW LEVEL SECURITY") == 6
+        assert upgrade_sql.count("FROM PUBLIC, anon, authenticated") == 3
         assert "FROM PUBLIC, anon, authenticated" in upgrade_sql
         assert "CREATE TABLE auth." not in upgrade_sql
         assert "DROP TABLE auth." not in upgrade_sql
@@ -220,6 +237,16 @@ def test_offline_upgrade_and_downgrade_use_application_settings(
         assert "DROP TABLE auth." not in downgrade_sql
         assert downgrade_sql.index("DROP TABLE public.students") < downgrade_sql.index(
             "DROP TABLE public.academic_classes"
+        )
+        assert downgrade_sql.index(
+            "DROP TABLE public.group_memberships"
+        ) < downgrade_sql.index("DROP TABLE public.learning_groups")
+        assert downgrade_sql.index(
+            "DROP TRIGGER trg_group_memberships_update_audit"
+        ) < downgrade_sql.index("DROP TABLE public.group_memberships")
+        assert (
+            "DROP FUNCTION public.dc_groups_memberships_update_audit_fields()"
+            in downgrade_sql
         )
         assert "DROP TRIGGER trg_students_update_audit" in downgrade_sql
         assert (

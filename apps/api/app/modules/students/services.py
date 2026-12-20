@@ -76,6 +76,19 @@ def update_student(session: Session, student_id: UUID, data: StudentUpdate) -> S
     student = get_student(session, student_id, for_update=True)
     changes = data.model_dump(exclude_unset=True)
     reactivating = changes.get("status") == "active" and student.status != "active"
+    active_groups = []
+    if "status" in changes or "academic_class_id" in changes:
+        try:
+            active_groups = repository.lock_active_groups_for_student(
+                session, student_id
+            )
+        except SQLAlchemyError:
+            raise _unavailable() from None
+    if changes.get("status") == "inactive" and active_groups:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="A student with active group memberships cannot be deactivated.",
+        )
     class_ids_to_lock: set[UUID] = set()
     if "academic_class_id" in changes:
         class_ids_to_lock.add(changes["academic_class_id"])
@@ -92,6 +105,17 @@ def update_student(session: Session, student_id: UUID, data: StudentUpdate) -> S
         resulting_class = locked_classes.get(resulting_class_id)
         if resulting_class is None or resulting_class.status != "active":
             raise _invalid_association("An existing active academic class is required.")
+    if "academic_class_id" in changes and any(
+        group.academic_class_id is not None
+        and group.academic_class_id != resulting_class_id
+        for group in active_groups
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=(
+                "The class change would make an active group membership incompatible."
+            ),
+        )
     profile_id = changes.get("user_profile_id")
     if profile_id is not None:
         _require_profile(session, profile_id)

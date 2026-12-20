@@ -37,12 +37,12 @@ def test_dc44_migration_persists_and_alembic_check_is_clean(
     integration_target: IntegrationTarget,
     integration_lock,
 ) -> None:
-    """The ordinary fixture upgrades to 0003 and metadata matches the schema."""
+    """The ordinary fixture upgrades to the current head and matches metadata."""
     assert (
         MigrationContext.configure(
             integration_session.connection()
         ).get_current_revision()
-        == "0003_students_and_classes"
+        == "0004_groups_and_memberships"
     )
     grades = set(
         integration_session.execute(

@@ -2,7 +2,7 @@
 
 API version prefix: `/api/v1`
 
-Planned endpoint groups:
+Endpoint groups:
 
 - Authentication: `/auth`
 - User profiles: `/users`
@@ -14,7 +14,7 @@ Planned endpoint groups:
 - Reports: `/reports`
 - Telegram webhook: `/webhooks/telegram`
 
-The live FastAPI OpenAPI document will become the source of truth once the API scaffold is implemented.
+The live FastAPI OpenAPI document describes implemented endpoints. The endpoint contracts below summarize supported authentication and behavior.
 
 ## Authentication dependency
 
@@ -103,6 +103,40 @@ Create a student in an existing active class. Display names are trimmed and must
 Update display name, class assignment, status, or (Admin only) profile association. Class reassignment and reactivation require an existing active class. Set status to `inactive` to deactivate a student; there is no hard-delete endpoint. Unexpected fields and invalid names or statuses return `422`.
 
 Database failures use sanitized `503` responses. Authorization is resolved from stored roles; request fields and JWT role claims do not grant access.
+
+## Learning groups and memberships
+
+All group endpoints require an active application profile and a stored Admin or Teacher role. Admins can manage every group. Teachers can list and manage only groups owned by their verified application profile; another teacher's group is returned as `404`. Group ownership is assigned from the profile resolved through the verified JWT and cannot be supplied or changed by the client. Responses omit owner identity and unrelated student profile data.
+
+### `GET /api/v1/groups` and `GET /api/v1/groups/{group_id}`
+
+List groups visible to the caller or retrieve one authorized group. Admins see all groups; Teachers see only their own. Group responses contain `id`, `name`, optional `academic_class_id`, `status`, and audit timestamps.
+
+### `POST /api/v1/groups`
+
+Create a group. An omitted or null `academic_class_id` creates a mixed-grade group; a class ID creates a class-specific group. Active class-specific groups require an existing active class. Names are trimmed and must contain 1–120 characters. Status defaults to `active`.
+
+```json
+{"name":"Grade 4 Maths","academic_class_id":"00000000-0000-0000-0000-000000000000"}
+```
+
+### `PATCH /api/v1/groups/{group_id}`
+
+Update the name, optional class context, or status. Deactivation returns `409` while active memberships exist. A class change returns `409` if it would make an active membership incompatible. Active class-specific groups require an active class. Ownership, roles, and audit fields are rejected as unexpected input. There is no hard-delete operation.
+
+### `GET /api/v1/groups/{group_id}/members`
+
+Return active members for an authorized group. Each response contains only membership ID, student ID, display name, academic class ID, student status, and join time.
+
+### `POST /api/v1/groups/{group_id}/members`
+
+Add one active student using `{"student_id":"..."}`. The group and student must be active. A class-specific group accepts only students assigned to that class. Duplicate active memberships return `409`; incompatible or inactive student/class selections return `422`.
+
+### `DELETE /api/v1/groups/{group_id}/members/{student_id}`
+
+Leave the active membership. The API marks the existing row inactive and records `deactivated_at`; it does not delete history. Rejoining creates a new membership row. Missing active membership returns `404`.
+
+All routes use explicit response schemas and sanitized database errors (`503`). Group, student, and class lifecycle operations use PostgreSQL row locks to serialize eligibility checks. Student deactivation or reassignment is rejected when it would invalidate active memberships, and a class cannot be deactivated while an active group uses it.
 
 ## `PATCH /api/v1/users/me`
 

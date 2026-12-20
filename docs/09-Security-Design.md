@@ -33,6 +33,12 @@ The dependency exposes only a user identity derived from the verified `sub`. It 
 
 The class and shared student roster endpoints require an active application profile and stored Admin or Teacher role. Teachers can retrieve classes and manage student records; only Admin can create, edit, or deactivate classes and link or unlink a student's login profile. Student requests cannot set roles, account state, or other unrecognized fields. Responses use explicit allowlisted schemas and never include Auth credentials or unrelated profile attributes. Class deactivation is rejected while active students reference the class, and new, reassigned, or reactivated students require an active class. Lifecycle checks lock the affected class rows through the write transaction so concurrent roster and class-status changes cannot bypass these rules. RLS remains enabled with browser-role access revoked; these operations use the trusted request-scoped API session.
 
+## Learning groups and memberships
+
+Group routes require an active application profile and stored Admin or Teacher role. Admins may manage all groups; Teachers may manage only groups whose `owner_user_profile_id` matches their verified profile ID. Ownership is set by the API and cannot be transferred or overridden through request fields. Unauthorized group details and member lists return `404` to avoid exposing another teacher's resources. Group and membership responses use explicit allowlists and omit unrelated profile data.
+
+Only active students can join active groups. Active class-specific groups require an active class, and members must belong to that class; a null class context denotes a mixed-grade group. Membership removal is a soft deactivation that preserves history, and rejoining creates a new row. Group deactivation, class deactivation, student deactivation, and student reassignment are rejected when they would invalidate active memberships. Group, student, and class rows are locked through the relevant service transactions so concurrent lifecycle requests cannot bypass eligibility or ownership checks. RLS remains enabled with browser-role privileges revoked; only the trusted API database session accesses these tables.
+
 PyJWT's JWKS client caches keys for five minutes and refreshes the key set when a token references a newly rotated `kid`. JWKS requests use a five-second timeout. See [Backend Setup](13-Backend-Setup.md) for local configuration and isolated testing guidance.
 
 ## Integration database safety

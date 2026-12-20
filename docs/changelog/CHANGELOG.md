@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- DC-47 adds owner-scoped group and membership APIs with stored Admin/Teacher authorization, active-class/student eligibility, soft membership removal and rejoin history, lifecycle conflict checks, transaction row locks, and focused API/PostgreSQL tests.
+- DC-46 adds registered LearningGroup and GroupMembership models with a reversible `0004_groups_and_memberships` migration, restrictive foreign keys, membership lifecycle constraints, partial indexes, immutable audit triggers, and RLS/browser-role restrictions. APIs and ownership or membership lifecycle services remain deferred to DC-47.
 - DC-45 adds Admin/Teacher class and student roster APIs with strict request/response schemas, transaction-locked class/student lifecycle checks, active-class reactivation validation, Admin-only login-profile linking, and database-free authorization/error tests.
 - DC-44 adds registered Student and AcademicClass models, a reversible `0003_students_and_classes` migration, grades 3–5 seed data, audit triggers, RLS/browser-role restrictions, and metadata/offline migration coverage. HTTP endpoints remain deferred to DC-45.
 - DC-43 adds active-profile resolution, stored Admin/Teacher role dependencies, and authenticated profile GET/PATCH endpoints with allowlisted display-name updates and automated authorization tests.
