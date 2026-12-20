@@ -2,7 +2,7 @@
 
 ## Scope and status
 
-This document defines the approved design for the nine core learning-domain entities. DC-34 covered design only. DC-42 implements profiles and separate role assignments; DC-44 implements academic classes and students in revision `0003_students_and_classes`; DC-46 implements learning groups and memberships in revision `0004_groups_and_memberships`; DC-48 implements subjects, topics, and grade applicability in revision `0005_subjects_and_topics`. Questions and options remain design only. Future database changes must be delivered through reviewed Alembic migrations based on the shared SQLAlchemy 2.x `app.db.Base` and explicit `app.db.model_registry` convention. The original empty baseline remains unchanged.
+This document defines the approved core learning-domain entities. DC-34 covered design only. DC-42 implements profiles and separate role assignments; DC-44 implements academic classes and students in revision `0003_students_and_classes`; DC-46 implements learning groups and memberships in revision `0004_groups_and_memberships`; DC-48 implements subjects, topics, and grade applicability in revision `0005_subjects_and_topics`; DC-50 implements questions and options in revision `0006_questions_and_options`. Future database changes must be delivered through reviewed Alembic migrations based on the shared SQLAlchemy 2.x `app.db.Base` and explicit `app.db.model_registry` convention. The original empty baseline remains unchanged.
 
 The entity relationship diagram is in [Database ERD](05-Database-ERD.md). Table names below use `snake_case` and are intended for the `public` schema, except for the Supabase-managed `auth.users` reference.
 
@@ -178,12 +178,15 @@ Associates catalog topics with canonical grade levels. It uses a composite prima
 
 ### `questions`
 
+Revision `0006_questions_and_options` implements these tables. Each question stores one required, restrictive `academic_class_id` independently from topic applicability, retaining historical grade classification for future challenge references. `ix_questions_class_status_difficulty` supports grade-specific lookup alongside the approved topic/status/difficulty index. Published question UUIDs remain stable: corrections create a replacement and archive the original.
+
 Teacher-reviewed question-bank entry. Question text and explanation are trusted content; `explanation` and answer-key data are not student response fields.
 
 | Column | PostgreSQL type | Nullable | Default | Constraint / reference |
 | --- | --- | --- | --- | --- |
 | `id` | `uuid` | No | `gen_random_uuid()` | PK |
 | `topic_id` | `uuid` | No | — | FK → `topics(id)` `ON DELETE RESTRICT` |
+| `academic_class_id` | `uuid` | No | none | FK academic_classes(id), ON DELETE RESTRICT; historical grade classification |
 | `question_text` | `text` | No | — | Check `btrim(question_text) <> ''` |
 | `difficulty` | `text` | No | — | Check: `easy`, `medium`, `hard` |
 | `explanation` | `text` | Yes | — | Teacher/internal explanation; not returned to students by default |
@@ -192,11 +195,13 @@ Teacher-reviewed question-bank entry. Question text and explanation are trusted 
 | `created_at` | `timestamptz` | No | `now()` | Creation audit timestamp |
 | `updated_at` | `timestamptz` | No | `now()` | Set by shared update trigger |
 
-Index `(topic_id, status, difficulty)` supports published-question selection and filtered bank management. The application enforces the review lifecycle `draft → in_review → published → archived`; in-review questions may return to draft. Published content is immutable; corrections create a replacement question and archive the old entry so future challenge history can continue to refer to the original. Human author deletion is restricted while authored questions exist.
+`ix_questions_topic_status_difficulty` supports published-question selection and filtered bank management; `ix_questions_class_status_difficulty` supports grade-specific lookup. Database lifecycle triggers enforce the review lifecycle `draft → in_review → published → archived`; in-review questions may return to draft. Published content is immutable; corrections create a replacement question and archive the old entry so future challenge history can continue to refer to the original. Human author deletion is restricted while authored questions exist.
 
 Enforce immutability at both layers. Backend question-bank services reject content edits after publication and return a clear validation error; only the `published → archived` status transition is allowed. For questions whose existing status is `published` or `archived`, the trigger rejects all status changes except `published → archived`. Archived questions are terminal. For `draft` and `in_review` questions, the documented review lifecycle transitions remain permitted. For an archived row, no business fields may change. The trigger may permit the database-maintained `updated_at` value to change during the allowed archive transition.
 
 ### `question_options`
+
+At commit, deferred constraint triggers require in-review, published, and archived questions to retain at least two options and exactly one correct option. The trigger resolves the final persisted question state and permits valid question/option assembly within one transaction. The `BEFORE` option guard locks the parent before insert/update/delete, rejects mutation after publication or archival, and prevents changing the owning question. Draft deletion can cascade options; published and archived question deletion is rejected.
 
 Multiple-choice answer options. `is_correct` is confidential answer-key data. It must only be selected by explicitly authorized teacher/admin response schemas and must never be serialized into student-facing schemas. Options of a published or archived question are immutable as well.
 

@@ -1,6 +1,6 @@
 # Core Domain Database ERD
 
-This diagram is the DC-34 design for the nine application-owned core entities. DC-42 implements profiles and role assignments; DC-44 implements students and academic classes; DC-46 implements learning groups and memberships; DC-48 implements subjects, topics, and grade applicability. Questions and options remain design only. `auth_users` represents the externally managed Supabase `auth.users` table and is shown only to make the profile identity FK explicit. Column types and constraints are detailed in [Database Design](04-Database-Design.md).
+This diagram covers the core application-owned entities. DC-42 implements profiles and role assignments; DC-44 implements students and academic classes; DC-46 implements learning groups and memberships; DC-48 implements subjects, topics, and grade applicability; DC-50 implements questions and options. `auth_users` represents the externally managed Supabase `auth.users` table and is shown only to make the profile identity FK explicit. Column types and constraints are detailed in [Database Design](04-Database-Design.md).
 
 ```mermaid
 erDiagram
@@ -16,6 +16,7 @@ erDiagram
     TOPICS ||--o{ TOPIC_ACADEMIC_CLASSES : "applies to"
     ACADEMIC_CLASSES ||--o{ TOPIC_ACADEMIC_CLASSES : "covers"
     TOPICS ||--o{ QUESTIONS : "categorizes"
+    ACADEMIC_CLASSES ||--o{ QUESTIONS : "retained grade"
     USER_PROFILES o|--o{ QUESTIONS : "authors"
     QUESTIONS ||--o{ QUESTION_OPTIONS : "has choices"
 
@@ -94,6 +95,7 @@ erDiagram
     QUESTIONS {
         uuid id PK
         uuid topic_id FK
+        uuid academic_class_id FK
         text question_text
         text difficulty
         text explanation
@@ -117,6 +119,7 @@ erDiagram
 
 - DC-42 adds a role assignment table alongside the nine DC-34 entities. The Auth FK enforces one account per profile and allows an account to await provisioning. The visual and Mermaid diagrams both include `USER_PROFILE_ROLES`.
 - DC-48 implements `SUBJECTS`, `TOPICS`, and the `TOPIC_ACADEMIC_CLASSES` junction table. Each Mathematics seed topic applies to existing grade catalog entries 3, 4, and 5; the migration does not create grade rows.
+- DC-50 implements `QUESTIONS` and `QUESTION_OPTIONS`. Each question retains one required academic class independently of topic applicability. Deferred constraint triggers require a valid option set for reviewed, published, and archived questions.
 - Optionality is represented on the FK side: a student may have no linked login, a learning group may have no grade, and a question may have no human author when seeded by the system.
 - `GROUP_MEMBERSHIPS` is an entity because each row represents a distinct membership period. A partial unique index on active memberships prevents duplicate current group/student links while preserving prior periods.
 - The unique key labels on subject/topic names represent functional unique indexes on normalized lowercase values; for topics, the subject ID is part of the index. The `QUESTION_OPTIONS.display_order` unique key is composite with `question_id`.

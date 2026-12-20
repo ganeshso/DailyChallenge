@@ -338,3 +338,5 @@ uv run pytest
 ```
 
 Tests use fakes and do not require a live database, Supabase credentials, or external services. Dependencies are declared in `pyproject.toml` and resolved in `uv.lock`.
+
+Revision `0006_questions_and_options` adds Question and QuestionOption persistence, historical class classification, lifecycle/immutability triggers, parent-row locking, deferred answer-set checks, partial uniqueness, RLS, and browser-role denial. Question APIs remain DC-51 scope.

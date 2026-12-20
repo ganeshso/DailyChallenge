@@ -70,7 +70,7 @@ def test_alembic_configuration_has_no_database_url() -> None:
     baseline = script.get_revision("0001_empty_baseline")
     assert baseline is not None
     assert baseline.down_revision is None
-    assert script.get_heads() == ["0005_subjects_and_topics"]
+    assert script.get_heads() == ["0006_questions_and_options"]
     assert script.get_revision("0002_user_profiles").down_revision == baseline.revision
     assert (
         script.get_revision("0003_students_and_classes").down_revision
@@ -83,6 +83,10 @@ def test_alembic_configuration_has_no_database_url() -> None:
     assert (
         script.get_revision("0005_subjects_and_topics").down_revision
         == "0004_groups_and_memberships"
+    )
+    assert (
+        script.get_revision("0006_questions_and_options").down_revision
+        == "0005_subjects_and_topics"
     )
 
 
@@ -198,6 +202,8 @@ def test_offline_upgrade_and_downgrade_use_application_settings(
         assert "CREATE TABLE public.subjects" in upgrade_sql
         assert "CREATE TABLE public.topics" in upgrade_sql
         assert "CREATE TABLE public.topic_academic_classes" in upgrade_sql
+        assert "CREATE TABLE public.questions" in upgrade_sql
+        assert "CREATE TABLE public.question_options" in upgrade_sql
         assert "uq_subjects_name_lower" in upgrade_sql
         assert "uq_topics_subject_name_lower" in upgrade_sql
         assert "ix_topics_subject_status_order" in upgrade_sql
@@ -228,8 +234,15 @@ def test_offline_upgrade_and_downgrade_use_application_settings(
         assert "Membership join time is immutable" in upgrade_sql
         assert "trg_learning_groups_update_audit" in upgrade_sql
         assert "trg_group_memberships_update_audit" in upgrade_sql
-        assert upgrade_sql.count("ENABLE ROW LEVEL SECURITY") == 9
-        assert upgrade_sql.count("FROM PUBLIC, anon, authenticated") == 4
+        assert "ix_questions_topic_status_difficulty" in upgrade_sql
+        assert "ix_questions_class_status_difficulty" in upgrade_sql
+        assert "uq_question_options_one_correct" in upgrade_sql
+        assert "DEFERRABLE INITIALLY DEFERRED" in upgrade_sql
+        assert "dc_validate_question_option_set" in upgrade_sql
+        assert "Question identity and creation time are immutable" in upgrade_sql
+        assert "An option cannot change its question" in upgrade_sql
+        assert upgrade_sql.count("ENABLE ROW LEVEL SECURITY") == 11
+        assert upgrade_sql.count("FROM PUBLIC, anon, authenticated") == 5
         assert "FROM PUBLIC, anon, authenticated" in upgrade_sql
         assert "CREATE TABLE auth." not in upgrade_sql
         assert "DROP TABLE auth." not in upgrade_sql
@@ -258,6 +271,12 @@ def test_offline_upgrade_and_downgrade_use_application_settings(
         assert downgrade_sql.index(
             "DROP TABLE public.group_memberships"
         ) < downgrade_sql.index("DROP TABLE public.learning_groups")
+        assert downgrade_sql.index(
+            "DROP TABLE public.question_options"
+        ) < downgrade_sql.index("DROP TABLE public.questions")
+        assert downgrade_sql.index(
+            "DROP TRIGGER trg_question_options_set_check"
+        ) < downgrade_sql.index("DROP TABLE public.question_options")
         assert downgrade_sql.index(
             "DROP TRIGGER trg_group_memberships_update_audit"
         ) < downgrade_sql.index("DROP TABLE public.group_memberships")

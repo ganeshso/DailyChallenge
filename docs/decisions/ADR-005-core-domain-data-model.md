@@ -68,6 +68,10 @@ The design establishes UUID references and retained membership/question lifecycl
 
 The DC-34 ERD's subject/topic catalog is implemented by DC-48 in revision `0005_subjects_and_topics`. Topics have a restrictive many-to-many association with canonical academic classes through `topic_academic_classes`, using `(topic_id, academic_class_id)` as its primary key. The Mathematics seed topics apply to existing active grades 3, 4, and 5. This preserves grade catalog ownership in DC-44 and avoids embedding grade-specific topic rules in application code. Catalog HTTP behavior remains DC-49 scope.
 
+### DC-50 question-bank implementation
+
+Revision `0006_questions_and_options` implements the approved question-bank tables. Each question stores one required academic class independently from topic applicability, preserving its historical grade classification. Published question UUIDs are immutable for future challenge references. Partial uniqueness limits each question to one correct option, while deferred triggers validate the final option set at commit; parent row locks serialize option edits with publication. Question APIs and eligibility services remain DC-51 scope.
+
 ## Security and privacy implications
 
 - Supabase Auth owns credentials; application tables contain no password or token material.

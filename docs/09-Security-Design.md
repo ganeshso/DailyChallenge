@@ -1,5 +1,9 @@
 # Security Design
 
+## Question bank and answer-key integrity
+
+Questions and answer options are API-owned tables with RLS enabled and direct `PUBLIC`, `anon`, and `authenticated` privileges revoked. Question author, topic, and academic-class references use restrictive foreign keys. Published question content and IDs are immutable; archival preserves the historical question and its valid answer set. The option trigger locks the parent question and rejects insert, update, or delete after publication or archival. A partial unique index permits at most one correct answer; deferred constraints require at least two options and exactly one correct option before an in-review, published, or archived question transaction commits. Future student response schemas must omit correctness and explanation fields; authorized teacher/admin schemas require explicit allowlists. DC-51 owns question-bank HTTP authorization and eligibility checks.
+
 - Keep all secrets in local environment variables or a managed secret store; never commit them.
 - Validate Supabase Auth JWTs in the API.
 - Enforce role-based and resource-level authorization in backend services.
