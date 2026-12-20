@@ -9,6 +9,20 @@
 - Apply rate limits to authentication-sensitive and webhook-facing endpoints.
 - Avoid logging tokens, passwords, or unnecessary student personal data.
 
+## Application profiles
+
+Pass only the identity from `get_current_user` to `get_user_profile` with the request session. A malformed UUID fails before SQL. A missing row returns `None`. Lookup includes suspended and deactivated profiles and grants no access. DC-43 must enforce active status, stored roles and resource scope. No student link, JWT claim or request field confers privileges.
+
+Both tables enable RLS without client policies and revoke public and browser grants. FastAPI must use a trusted server-side database principal with explicit read access and owner/BYPASSRLS behavior that has been reviewed. Do not disable RLS to make application queries work. The actual configured role and effective access remain a live database verification requirement. Backend Setup contains read-only diagnostic SQL; never print the connection URL or credentials.
+
+The repository rejects a malformed verified subject before issuing SQL. DC-43 must map that `ValueError` to a controlled authentication response at the API boundary, without putting HTTP exceptions into persistence code.
+
+Alembic schema filtering is an ownership boundary, not an access control mechanism. Only registered application tables in `public` are compared; Supabase-managed schemas and unregistered public objects are excluded. External Auth FKs remain explicit. Database permissions and RLS must still be verified independently.
+
+The local Supabase integration instance uses dedicated ports and is independent of the configured development database. Do not copy local keys into shared logs or commit local environment/signing files. Integration tests require an explicit test-only connection setting, validate loopback and the dedicated database port, pin the PostgreSQL cluster system identifier, and never fall back to `DAILY_CHALLENGE_DATABASE_URL`. Migration lifecycle tests require a separate destructive opt-in. Docker's unauthenticated TCP endpoint must remain disabled.
+
+The integration URL guard is defense in depth, not authentication. Obtain the expected PostgreSQL system identifier from the verified `supabase_db_DailyChallenge` Docker container only after checking project labels, working directory and persistent volume. Physical connections recheck that identity. PostgreSQL privilege checks must distinguish table and column ACLs, schema privileges, effective role membership, and trigger-function defaults; trigger functions are not assumed to need a PUBLIC EXECUTE revocation when PostgreSQL cannot invoke them as ordinary functions. Permission-denial tests accept SQLSTATE `42501` only.
+
 ## Supabase access-token verification
 
 Protected FastAPI routes use the reusable `get_current_user` dependency from `app.modules.auth.dependencies`. It delegates framework-independent JWT and JWKS verification to `app.core.security`, accepts only Bearer access tokens signed with ES256, and verifies the signature against the project's HTTPS JWKS endpoint. The issuer and JWKS endpoint are derived from `DAILY_CHALLENGE_SUPABASE_URL`; the expected audience is configured with `DAILY_CHALLENGE_SUPABASE_JWT_AUDIENCE` (default: `authenticated`). Tokens must include valid `exp`, `iss`, `aud`, and `sub` claims.
@@ -16,3 +30,7 @@ Protected FastAPI routes use the reusable `get_current_user` dependency from `ap
 The dependency exposes only a user identity derived from the verified `sub`. It does not accept client-supplied identity, infer application roles, or interpret Supabase's PostgreSQL `role` claim as an application authorization role. Admin/Teacher authorization remains a separate concern. Missing or invalid credentials return HTTP 401 with a Bearer challenge; missing authentication configuration or unavailable JWKS returns a sanitized HTTP 503. Token values, claims, and internal verification errors are not logged or returned to callers.
 
 PyJWT's JWKS client caches keys for five minutes and refreshes the key set when a token references a newly rotated `kid`. JWKS requests use a five-second timeout. See [Backend Setup](13-Backend-Setup.md) for local configuration and isolated testing guidance.
+
+## Integration database safety
+
+Ordinary PostgreSQL integration tests are opt-in through the PowerShell runner and require the dedicated .env.integration target, exact loopback address/port, role/database, and independently pinned PostgreSQL system identifier. The runner scopes integration variables to test execution and sets destructive opt-in to 0; pytest also requires --run-integration. Migration lifecycle tests are unconditionally skipped and deferred until preflight, recovery, and lock-loss safeguards are complete. No integration path falls back to DAILY_CHALLENGE_DATABASE_URL. Test fixtures use rollback-only transactions; tests that commit create a unique synthetic Auth identity and remove only that identity in finally cleanup.

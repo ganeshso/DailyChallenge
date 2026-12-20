@@ -8,6 +8,7 @@ from alembic import context
 from app.core.config import get_settings
 from app.core.database import get_database_engine, get_database_url
 from app.db import model_registry
+from app.db.alembic_filters import make_include_name
 
 config = context.config
 
@@ -15,6 +16,7 @@ if config.config_file_name is not None:
     fileConfig(config.config_file_name)
 
 target_metadata = model_registry.metadata
+include_name = make_include_name(target_metadata)
 
 
 def run_migrations_offline() -> None:
@@ -26,6 +28,8 @@ def run_migrations_offline() -> None:
         literal_binds=True,
         dialect_opts={"paramstyle": "named"},
         compare_type=True,
+        include_schemas=True,
+        include_name=include_name,
     )
 
     with context.begin_transaction():
@@ -38,6 +42,8 @@ def _run_migrations_on_connection(connection: Connection) -> None:
         connection=connection,
         target_metadata=target_metadata,
         compare_type=True,
+        include_schemas=True,
+        include_name=include_name,
     )
 
     with context.begin_transaction():

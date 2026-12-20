@@ -3618,13 +3618,23 @@ z
      <use xlink:href="#DejaVuSans-63" transform="translate(7192.533203 0)"/>
      <use xlink:href="#DejaVuSans-74" transform="translate(7247.513672 0)"/>
      <use xlink:href="#DejaVuSans-2e" transform="translate(7286.722656 0)"/>
-    </g>
-   </g>
-  </g>
+ </g>
+ </g>
+ </g>
  </g>
  <defs>
   <clipPath id="p3beffd81fa">
    <rect x="7.2" y="7.2" width="1227.6" height="720.72"/>
   </clipPath>
  </defs>
+
+<g id="dc42-user-profile-roles" font-family="DejaVu Sans, sans-serif">
+  <path d="M315 242 L315 276" fill="none" stroke="#0f766e" stroke-width="2"/>
+  <text x="322" y="268" font-size="10" fill="#334155">0..2 assignments</text>
+  <rect x="225" y="280" width="180" height="86" rx="6" fill="#f8fafc" stroke="#334155" stroke-width="1.5"/>
+  <path d="M225 306 H405 V286 Q405 280 399 280 H231 Q225 280 225 286 Z" fill="#dceafe"/>
+  <text x="315" y="298" text-anchor="middle" font-size="12" font-weight="bold" fill="#102a43">USER_PROFILE_ROLES</text>
+  <text x="237" y="328" font-size="10" fill="#102a43">profile_id  PK, FK</text>
+  <text x="237" y="348" font-size="10" fill="#102a43">role  PK (admin / teacher)</text>
+</g>
 </svg>

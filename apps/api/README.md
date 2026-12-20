@@ -47,21 +47,40 @@ API modules and shared settings live under `app/`. Versioned HTTP routes are col
 
 ## SQLAlchemy models and migrations
 
-`app.db.Base` is the shared SQLAlchemy declarative base. Feature-owned model modules should subclass it and be imported from `app/db/model_registry.py`; model modules should import `Base` directly rather than the registry. Alembic reads this registry's metadata. The initial baseline revision is intentionally empty because no domain models are in scope yet.
+Feature models subclass `app.db.base.Base`. Alembic discovers them through `app/db/model_registry.py`. Models use the default-schema representation for the configured `public` schema. Alembic autogeneration compares registered application tables only, ignoring Supabase schemas and unmanaged objects inside `public`; explicit external FK targets such as `auth.users` remain intact. Revision `0002_user_profiles` follows the empty baseline. It creates profiles keyed by verified Supabase subject and separate, explicit `admin` and `teacher` assignments. Authentication creates neither. Profile APIs and authorization are pending DC-43.
 
-Run migration commands from `apps/api`. On a new development database, apply the checked-in empty baseline first. After adding model classes, generate and review a revision before applying it:
+From `apps/api`, confirm `DAILY_CHALLENGE_DATABASE_URL` targets a **disposable local Supabase** instance before running online commands. Verify that `auth.users(id uuid PRIMARY KEY)`, `anon` and `authenticated` exist. The migration principal needs schema usage, REFERENCES on the Auth key, public schema creation rights and PL/pgSQL. Never create Auth objects with Alembic. The runtime API principal is a trusted server-side role, separate from browser roles; it must have profile/role SELECT privileges and table-owner or deliberate `BYPASSRLS` behavior because no RLS policies are defined. Do not weaken RLS or browser restrictions to make runtime queries work. Run the read-only diagnostics in [Backend Setup](../../docs/13-Backend-Setup.md#profile-database-access-diagnostics).
 
 ```bash
-# Initialize a new development database with the empty baseline.
-uv run alembic upgrade head
-
-# After adding model classes, generate and inspect a migration.
-uv run alembic revision --autogenerate -m "describe schema change"
-
-# Apply the new migration.
+# Inspect offline, then apply locally.
+uv run alembic upgrade head --sql
 uv run alembic upgrade head
 uv run alembic current
-uv run alembic downgrade -1
+uv run alembic check
 ```
 
+Use a local test account created through Supabase Auth. As table owner, insert a profile using its UUID and a display name. Confirm active status and zero assignments. Check that duplicate and unknown IDs, blank names, invalid statuses, duplicate assignments and unsupported roles fail. Both supported roles should coexist. Update the name in a later transaction and verify only `updated_at` changes among audit fields. Verify browser roles lack access. Delete the test account through Auth and confirm both cascades.
+
+On that disposable instance only, `uv run alembic downgrade 0001_empty_baseline` destroys profile and role data. Confirm the two tables and profile audit function are gone and Auth is intact, then upgrade again. Automated tests use metadata, mocked sessions, offline PostgreSQL SQL and SQLite for the empty baseline only; PostgreSQL constraint and principal checks require the documented opt-in disposable database procedure.
+
 Review every generated revision before applying it. `DAILY_CHALLENGE_DATABASE_URL` comes from the same `.env`/settings as the API; no database URL is stored in `alembic.ini`. `uv run alembic upgrade head --sql` renders offline SQL without connecting. See [Backend Setup](../../docs/13-Backend-Setup.md) for more details.
+
+## Isolated local Supabase for PostgreSQL integration
+
+The repository-root `supabase/` project is reserved for DailyChallenge integration work and uses a separate port range so it can coexist with other local Supabase projects. It requires Docker Desktop/Engine and Supabase CLI v2.117.0 or compatible. Start, inspect status, and stop only this project from the repository root:
+
+```powershell
+supabase start
+supabase status
+supabase stop
+```
+
+The local API is at `http://127.0.0.1:55321`, PostgreSQL at `127.0.0.1:55322`, Studio at `http://127.0.0.1:55323`, and the local email UI at `http://127.0.0.1:55324`. Analytics is disabled and requires a controlled DailyChallenge restart to take effect; do not restart other Supabase projects. Read `supabase status` locally to obtain connection details; never paste its credential-bearing output into tickets, logs, or chat. Do not run `supabase link` for this local project or expose Docker's unauthenticated TCP endpoint.
+
+The supported ordinary PostgreSQL integration command is `./scripts/Invoke-IntegrationTests.ps1`. It loads only `.env.integration`, scopes integration variables to the test execution, validates the dedicated endpoint and pinned cluster identity, and explicitly disables destructive execution. It restores prior process environment values in `finally`. Plain pytest requires `--run-integration` plus its environment opt-in; destructive marked tests are always skipped. Tests use rollback-only transactions or unique synthetic Auth rows with targeted cleanup. Migration lifecycle testing is deferred until schema preflight, recovery, and lock-loss safety are complete. If the default uv cache is inaccessible, set `$env:UV_CACHE_DIR` to `$env:LOCALAPPDATA\uv-dailychallenge-cache`.
+
+Before enabling destructive integration tests, verify Docker container labels, compose working directory and persistent volume, then obtain the PostgreSQL system identifier directly from `supabase_db_DailyChallenge` as documented in Backend Setup. The identifier is not a credential. If lifecycle recovery reports failure, stop test execution and inspect database identity, `alembic current`, profile tables, trigger/function and table contents manually; do not reset the database or retry until the state is understood.
+
+Alembic remains authoritative for DailyChallenge application tables. Supabase CLI migrations and seeds are disabled in `supabase/config.toml`; do not add application schema files under `supabase/migrations`. The local project does not change the existing API `.env`. Integration tests require a separate `DAILY_CHALLENGE_TEST_DATABASE_URL`, explicit opt-in, the exact loopback host/port and a pinned PostgreSQL system identifier. They never fall back to `DAILY_CHALLENGE_DATABASE_URL`. Migration lifecycle tests require a second destructive opt-in. The framework and DC-42 integration tests are implemented; they are skipped by default and do not connect during ordinary pytest runs.
+
+Use `scripts/Invoke-IntegrationTests.ps1` from PowerShell. It reads only `.env.integration`, launches pytest in a child process with an isolated environment, explicitly disables destructive tests by default, and propagates pytest's exit code. Add `-Destructive` only for the migration lifecycle suite. The shared `run_alembic` helper verifies the connection, ends its read-only identity transaction, rejects caller-owned transactions, injects the guarded connection, and cleans up failed or read-only transactions. Unit tests cover this contract; migration persistence still requires a later live PostgreSQL run.

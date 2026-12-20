@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- Hardened DC-42 PostgreSQL integration checks with per-physical-connection identity verification, independent Docker cluster pinning guidance, destructive migration preflight/recovery, SQLSTATE-specific permission assertions and targeted cleanup reporting.
+- Added reusable opt-in PostgreSQL integration fixtures, cluster identity and loopback guards, DC-42 database/security/migration tests, and disabled local Supabase Analytics; ordinary pytest remains database-free.
+- Configured an isolated local Supabase project for DC-42 PostgreSQL integration work with dedicated ports, Alembic-only application migration ownership, disabled CLI seeding, and documented remote-fallback safeguards.
+- DC-42 resolves live Alembic false positives by filtering schema/table ownership and representing `public` application tables as PostgreSQL default-schema metadata; live `alembic check` reports no new operations.
+- DC-42 review follow-up gives the profile audit trigger a migration-owned name, excludes the Supabase Auth schema from Alembic autogeneration, and documents trusted API principal diagnostics plus disposable PostgreSQL validation.
+- DC-42 adds Supabase-linked profiles, explicit Admin and Teacher assignments, verified-subject lookup and the reversible PostgreSQL migration. HTTP behavior is unchanged.
+
 - Designed the nine-entity core domain model, documented PostgreSQL constraints and lifecycle conventions, added the Mermaid ERD, and recorded the decisions in ADR-005.
 - Added authenticated `GET /api/v1/auth/me`, returning only the verified JWT subject as `user_id`, with token-free endpoint tests and local verification guidance.
 - Added environment-driven Supabase ES256 JWT verification through JWKS, separated framework-independent verification from the auth module's FastAPI dependency, sanitized 401/503 responses, and isolated key-rotation and credential-safety tests.
@@ -21,3 +28,5 @@
 - Documented the simplified GitFlow branching, pull request, release, and hotfix workflow.
 - Bootstrapped the initial repository structure and project documentation.
 - Recorded the initial architecture decisions and security principles.
+
+- Restricted DC-42 integration execution to the ordinary PostgreSQL suite through an isolated PowerShell runner; destructive lifecycle tests are disabled pending complete safeguards. Added explicit pytest integration opt-in and documented target identity, transaction handling, cleanup, and deferred limitations.
