@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- DC-58 records the proposed Telegram Bot API adapter, Admin-confirmed group mapping, security controls, and outbox handoff in ADR-010 and integration documentation. Sprint 5 uses Regular Poll mode; Quiz mode remains a possible future standalone practice/assessment feature. Group explanation participation is configurable with a 60% default, using distinct eligible snapshot students with valid current responses and upward rounding. No application behavior or schema changes are included.
 - DC-57 adds the API-owned message outbox in revisions `0009_message_outbox` and `0010_outbox_refs`, including nonblank poll-reference integrity. Atomic challenge publication/closure events use a manually invoked injected-provider dispatcher with `SKIP LOCKED`, after-commit provider calls, retry scheduling, and fail-closed reconciliation for ambiguous outcomes. Threshold generation, automatic scheduling, and live adapters remain deferred.
 - DC-56 adds typed provider-neutral poll/message contracts, an asynchronous messaging protocol, sanitized delivery error categories, and an instance-local deterministic fake. Open poll payloads reject answer-key fields. No live adapter or production wiring is added.
 - DC-55 adds immutable eligible-student challenge snapshots, service-side complete-roster verification under lock, and database checks for nonempty publication and participant immutability. Snapshot staging remains internal and caller-transaction-owned; publication remains fail-closed until DC-57 adds the outbox.
