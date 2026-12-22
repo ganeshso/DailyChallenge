@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- DC-54 adds authenticated challenge management endpoints and validated draft lifecycle operations. Publication and first-time closure fail closed with `503` until their required participant snapshot and outbox transaction components are implemented.
+- DC-54 review follow-up establishes student/group/catalog/question/challenge lock ordering, validates local challenge-day/deadline alignment, and tests timezone-only deadline preservation.
+- Concurrent draft PATCH requests now reject stale validation inputs with `409` after comparing all date/timezone/deadline source fields under the final challenge row lock.
+
 - DC-53 adds the registered Challenge model and revision `0007_challenges`, with restrictive references, group/date uniqueness, timezone-aware lifecycle checks and triggers, explicit delete rejection, RLS/browser-role restrictions, and guarded PostgreSQL coverage. Repeat-close idempotency remains a DC-54 service behavior; participant snapshots and message outbox remain accepted but unimplemented.
 
 - DC-52 accepts the design for challenge lifecycle, Asia/Kolkata application timezone default with per-challenge IANA timezone, mixed-grade eligibility snapshots, idempotent manual closure, immutable published-question references, and transactional provider-independent outbox. Database and runtime implementation remain deferred.

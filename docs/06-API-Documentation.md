@@ -15,6 +15,14 @@ Endpoint groups:
 - Reports: `/reports`
 - Telegram webhook: `/webhooks/telegram`
 
+## Challenge management (DC-54)
+
+The authenticated Admin and Teacher endpoints support challenge listing, draft creation, detail retrieval, draft updates, publication, and closure under `/api/v1/challenges`. Teachers see and manage challenges only for groups they own; Admins can manage all groups. Creation and updates validate active groups, currently published questions, active catalog references, class compatibility, IANA timezone and close-time validity. `challenge_date` and `closes_at` must fall on the same calendar day in the declared timezone. Manual publication is allowed only on that local date. A timezone-only draft update keeps the existing absolute deadline instant and is rejected if the deadline would fall on a different local date after the timezone change. The creator is always taken from the authenticated profile. Responses contain challenge metadata and question IDs, but no question text, options, or answer keys.
+
+Draft PATCH operations validate against an initial read, acquire context locks in the documented order, then lock the challenge row last. They compare group, question, date, timezone, and deadline with the initial values after locking. If another update changed any of those fields, the request returns `409` and must be retried against the current representation.
+
+Publication performs readiness checks, including an eligible active-student count. It returns `422` when no eligible students exist. When eligible students exist it currently returns `503` without changing the challenge, because participant snapshot creation and transactional outbox insertion are not implemented yet. First-time closure likewise returns `503` without changing state until the transactional outbox is available. Repeating closure for an already closed challenge returns its current representation. These temporary fail-closed responses preserve the approved atomic lifecycle design.
+
 The live FastAPI OpenAPI document describes implemented endpoints. The endpoint contracts below summarize supported authentication and behavior.
 
 ## Authentication dependency
