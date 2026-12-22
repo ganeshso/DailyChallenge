@@ -1,0 +1,222 @@
+"""Unit tests for Telegram-specific outbox claim ordering and context handoff."""
+
+from datetime import UTC, datetime, timedelta
+from types import SimpleNamespace
+from uuid import uuid4
+
+import pytest
+
+from app.core.config import Settings
+from app.modules.messaging.contracts import (
+    PollOption,
+    PublishPollRequest,
+    PublishPollResult,
+)
+from app.modules.messaging.dispatcher import (
+    _claim_telegram_publication,
+    _ClaimedEvent,
+    _ClaimedTelegramPublication,
+    _PublicationCandidate,
+    dispatch_telegram_outbox_events,
+)
+from app.modules.messaging.errors import MessagingErrorCode, MessagingProviderError
+from app.modules.messaging.providers.telegram import TelegramDispatchContext
+from app.modules.messaging.telegram_dispatch import main
+
+
+def _request() -> PublishPollRequest:
+    return PublishPollRequest(
+        challenge_id=uuid4(),
+        learning_group_id=uuid4(),
+        question_id=uuid4(),
+        question_text="Prompt",
+        options=(
+            PollOption(option_id=uuid4(), text="A", display_order=1),
+            PollOption(option_id=uuid4(), text="B", display_order=2),
+        ),
+        idempotency_key="challenge-published:test",
+    )
+
+
+def test_publication_claim_locks_group_mapping_then_outbox(monkeypatch) -> None:
+    request = _request()
+    event = SimpleNamespace(
+        id=uuid4(),
+        challenge_id=request.challenge_id,
+        event_type="challenge_published",
+        delivery_status="pending",
+        available_at=datetime.now(UTC) - timedelta(seconds=1),
+        attempt_count=0,
+        claimed_at=None,
+        sent_at=None,
+        payload=request.model_dump(mode="json"),
+        idempotency_key=request.idempotency_key,
+    )
+    group = SimpleNamespace(id=request.learning_group_id, status="active")
+    mapping = SimpleNamespace(telegram_chat_id=-10055, registration_status="active")
+    challenge = SimpleNamespace(
+        id=request.challenge_id,
+        learning_group_id=request.learning_group_id,
+        question_id=request.question_id,
+        status="published",
+        closes_at=datetime.now(UTC) + timedelta(hours=1),
+    )
+    steps: list[str] = []
+
+    class Session:
+        scalar_count = 0
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return None
+
+        def scalar(self, _statement):
+            self.scalar_count += 1
+            steps.append("challenge-read" if self.scalar_count == 1 else "outbox-lock")
+            return challenge if self.scalar_count == 1 else event
+
+        def commit(self):
+            steps.append("commit")
+
+        def rollback(self):
+            steps.append("rollback")
+
+    class Sessions:
+        def __call__(self):
+            return Session()
+
+    monkeypatch.setattr(
+        "app.modules.messaging.dispatcher.group_repository.get_group",
+        lambda *_args, **_kwargs: steps.append("group-lock") or group,
+    )
+    monkeypatch.setattr(
+        "app.modules.messaging.dispatcher.telegram_group_repository.get_mapping",
+        lambda *_args, **_kwargs: steps.append("mapping-lock") or mapping,
+    )
+
+    claimed, terminal = _claim_telegram_publication(
+        Sessions(),
+        _PublicationCandidate(event.id, challenge.id, group.id),
+    )
+
+    assert terminal is False
+    assert claimed is not None
+    assert steps == [
+        "group-lock",
+        "mapping-lock",
+        "challenge-read",
+        "outbox-lock",
+        "commit",
+    ]
+    assert claimed.dispatch_context.chat_id == mapping.telegram_chat_id
+    assert event.delivery_status == "processing"
+    assert event.attempt_count == 1
+
+
+def test_dispatch_passes_context_only_after_claim_commit(monkeypatch) -> None:
+    request = _request()
+    context = TelegramDispatchContext(
+        request.challenge_id, request.learning_group_id, -10055
+    )
+    event = _ClaimedEvent(
+        uuid4(),
+        request.challenge_id,
+        "challenge_published",
+        request.idempotency_key,
+        request.model_dump(mode="json"),
+        None,
+    )
+    claimed = _ClaimedTelegramPublication(event, request, context)
+    committed = False
+    delivered: list[object] = []
+
+    class Provider:
+        requires_locked_publication_dispatch = True
+
+        async def publish_poll(self, actual_request, *, dispatch_context):
+            assert committed is True
+            assert actual_request == request
+            assert dispatch_context == context
+            delivered.append(dispatch_context)
+            return PublishPollResult(poll_reference="telegram-poll:v1:valid")
+
+    def claim(*_args, **_kwargs):
+        nonlocal committed
+        committed = True
+        return claimed, False
+
+    monkeypatch.setattr(
+        "app.modules.messaging.dispatcher._publication_candidates",
+        lambda *_args, **_kwargs: [
+            _PublicationCandidate(
+                event.id, request.challenge_id, request.learning_group_id
+            )
+        ],
+    )
+    monkeypatch.setattr(
+        "app.modules.messaging.dispatcher._claim_telegram_publication", claim
+    )
+    monkeypatch.setattr(
+        "app.modules.messaging.dispatcher._record_success",
+        lambda *_args, **_kwargs: delivered.append("recorded"),
+    )
+
+    assert dispatch_telegram_outbox_events(lambda: None, Provider(), limit=1) == 1
+    assert delivered == [context, "recorded"]
+
+
+@pytest.mark.parametrize(
+    "settings",
+    [
+        Settings(_env_file=None, telegram_enabled=False),
+        Settings(_env_file=None, telegram_enabled=True, telegram_bot_token=None),
+        Settings(
+            _env_file=None,
+            telegram_enabled=True,
+            telegram_bot_token="not-a-token",
+        ),
+    ],
+)
+def test_manual_command_rejects_invalid_configuration_before_database_or_http(
+    monkeypatch, capsys, settings
+) -> None:
+    monkeypatch.setattr(
+        "app.modules.messaging.telegram_dispatch.get_settings", lambda: settings
+    )
+
+    def database_must_not_be_initialized(*_args, **_kwargs):
+        raise AssertionError("database must not be initialized for invalid config")
+
+    monkeypatch.setattr(
+        "app.modules.messaging.telegram_dispatch.get_session_factory",
+        database_must_not_be_initialized,
+    )
+
+    assert main([]) == 1
+    output = capsys.readouterr()
+    assert output.out == ""
+    assert "Telegram dispatch failed: configuration_error." in output.err
+
+
+def test_dispatch_configuration_preflight_runs_before_event_discovery(
+    monkeypatch,
+) -> None:
+    class Provider:
+        requires_locked_publication_dispatch = True
+
+        def ensure_dispatch_configuration(self):
+            raise MessagingProviderError(MessagingErrorCode.CONFIGURATION_ERROR)
+
+    def event_discovery_must_not_run(*_args, **_kwargs):
+        raise AssertionError("outbox event discovery must not run")
+
+    monkeypatch.setattr(
+        "app.modules.messaging.dispatcher._publication_candidates",
+        event_discovery_must_not_run,
+    )
+
+    with pytest.raises(MessagingProviderError) as failure:
+        dispatch_telegram_outbox_events(lambda: None, Provider())
+    assert failure.value.code is MessagingErrorCode.CONFIGURATION_ERROR

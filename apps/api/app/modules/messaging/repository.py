@@ -28,7 +28,9 @@ def add_event(
     return event
 
 
-def due_event_statement(*, limit: int) -> Select[tuple[MessageOutbox]]:
+def due_event_statement(
+    *, limit: int, exclude_event_types: tuple[str, ...] = ()
+) -> Select[tuple[MessageOutbox]]:
     published = MessageOutbox.__table__.alias("published_outbox")
     publication_ready = exists(
         select(published.c.id).where(
@@ -38,7 +40,7 @@ def due_event_statement(*, limit: int) -> Select[tuple[MessageOutbox]]:
             published.c.provider_reference.is_not(None),
         )
     )
-    return (
+    statement = (
         select(MessageOutbox)
         .where(
             MessageOutbox.delivery_status == "pending",
@@ -49,12 +51,26 @@ def due_event_statement(*, limit: int) -> Select[tuple[MessageOutbox]]:
         .limit(limit)
         .with_for_update(skip_locked=True)
     )
+    if exclude_event_types:
+        statement = statement.where(
+            MessageOutbox.event_type.not_in(exclude_event_types)
+        )
+    return statement
 
 
-def claim_due_events(session: Session, *, limit: int) -> list[MessageOutbox]:
+def claim_due_events(
+    session: Session,
+    *,
+    limit: int,
+    exclude_event_types: tuple[str, ...] = (),
+) -> list[MessageOutbox]:
     if limit < 1:
         return []
-    events = list(session.scalars(due_event_statement(limit=limit)).all())
+    events = list(
+        session.scalars(
+            due_event_statement(limit=limit, exclude_event_types=exclude_event_types)
+        ).all()
+    )
     claimed_at = datetime.now(UTC)
     for event in events:
         event.delivery_status = "processing"

@@ -1,6 +1,6 @@
 # ADR-010: Telegram Integration and External Identity Mapping
 
-- Status: Accepted; bot connectivity, Admin-confirmed group mapping, and the Telegram messaging provider are implemented by DC-59, DC-60, and DC-61. DC-62 dispatch wiring remains pending.
+- Status: Accepted; bot connectivity, Admin-confirmed group mapping, Telegram messaging provider, and manually invoked locked outbox dispatch are implemented by DC-59 through DC-62.
 - Date: 2026-12-22
 - Depends on: [ADR-002](ADR-002-messaging-abstraction.md), [ADR-009](ADR-009-challenge-lifecycle-and-outbox.md), DC-56 provider contracts, and DC-57 transactional outbox.
 
@@ -8,7 +8,7 @@
 
 Daily Challenge has a provider-independent poll/message contract and a manually invoked transactional outbox dispatcher. Telegram is the proposed first real messaging provider for outbound poll publication and closure. The challenge domain must not acquire Telegram identifiers or transport behavior, and a PostgreSQL transaction cannot atomically commit a Telegram side effect.
 
-DC-58 recorded the adapter, bot configuration, mapping, delivery rules, and security limits. DC-59 implements disabled-by-default bot settings and explicit `getMe` connectivity. DC-60 adds Admin-confirmed group mapping and registration verification in revision `0011_telegram_group_mappings`. DC-61 implements poll publication, poll closure, and approved group messages behind the existing provider contract. DC-62 remains responsible for atomic dispatch and passing its captured destination context.
+DC-58 recorded the adapter, bot configuration, mapping, delivery rules, and security limits. DC-59 implements disabled-by-default bot settings and explicit `getMe` connectivity. DC-60 adds Admin-confirmed group mapping and registration verification in revision `0011_telegram_group_mappings`. DC-61 implements poll publication, poll closure, and approved group messages behind the existing provider contract. DC-62 implements one-shot manual dispatch with group-first destination capture and the existing DC-57 outbox transaction boundaries.
 
 ## Decisions
 
@@ -39,6 +39,7 @@ DC-58 recorded the adapter, bot configuration, mapping, delivery rules, and secu
 - Reuse nullable `message_outbox.provider_reference`. Proposed reference is versioned/provider-discriminated and carries original bot identity, chat ID, message ID, poll ID, and challenge ID. It contains no credential and is opaque to the provider-neutral interface. Validate its challenge and bot association before closure.
 - Telegram `stopPoll` uses the stored original chat and message IDs. Do not resolve the current group mapping when closing a historical poll. A separate poll-delivery table is not needed while a challenge has one publish event, one close event, and one durable reference.
 - Preserve DC-57 transaction boundaries: publication plus snapshot plus event are atomic; closure plus event are atomic; claim commits before provider I/O; results save in a separate transaction. No Telegram call occurs inside a lifecycle transaction.
+- Before any outbox discovery or claim, Telegram dispatch validates the enabled flag and token presence/format locally. Invalid configuration exits with a sanitized error without opening a session or changing event status or attempt counts. Before claiming closure, validate the durable reference discriminator, encoding, required identifiers, and challenge association with the DC-61 decoder. Invalid or missing references leave closure pending for operator resolution; no placeholder reference or remote lookup is used.
 - Preflight a queued publication against current challenge state, deadline, and active mapping. Do not publish a challenge known to be closed or expired; treat that publication as stale/terminally unsuccessful. Preserve DC-57's gate: a close event is claimable only after successful publication with a valid persisted provider reference. If publication is terminally unsuccessful or stale, keep closure blocked for explicit operator resolution. Do not automatically treat closure as a no-op or bypass this gate. Concurrent closure during a Telegram call leaves closure queued until publication is reconciled and the reference is persisted.
 - An external Telegram side effect cannot be made atomic with PostgreSQL and Telegram does not accept the outbox idempotency key for `sendPoll`; do not claim exactly-once delivery. Unknown outcomes, unexpected exceptions, and database failure after Telegram success must not be blindly retried. Never fabricate a provider reference to release closure.
 
@@ -54,7 +55,7 @@ DC-58 recorded the adapter, bot configuration, mapping, delivery rules, and secu
 - The proposed mapping protects recipient authorization and makes destination changes explicit. The persisted provider reference preserves closure even after the current mapping changes.
 - Non-anonymous group polls have inherent identity and visibility exposure; product consent and restricted test groups are required.
 - There is no exactly-once remote-delivery guarantee. Processing events may need operator reconciliation after uncertain outcomes.
-- Quiz mode, poll publication/closure, full provider wiring, webhooks, response processing, scoring, threshold implementation, explanation delivery, schedulers, and worker services remain future implementation work. Automated DC-60 checks use synthetic identifiers and mocked Telegram responses; no live group registration is performed by tests.
+- Quiz mode, webhooks, response processing, scoring, threshold implementation, explanation delivery, schedulers, and worker services remain future implementation work. The dispatcher is explicitly invoked once per command; no background process is configured. Automated checks use synthetic identifiers and mocked Telegram responses; no live Telegram calls are performed by tests.
 
 ## Official API reference
 

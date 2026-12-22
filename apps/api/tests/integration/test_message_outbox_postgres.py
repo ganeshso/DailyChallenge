@@ -7,14 +7,31 @@ from threading import Event
 from uuid import UUID, uuid4
 
 import pytest
+from fastapi import HTTPException
 from sqlalchemy import Engine, text
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import Session, sessionmaker
 
+from app.core.config import Settings
 from app.modules.messaging.contracts import PollOption, PublishPollRequest
-from app.modules.messaging.dispatcher import dispatch_outbox_events
-from app.modules.messaging.errors import MessagingErrorCode
+from app.modules.messaging.dispatcher import (
+    dispatch_outbox_events,
+    dispatch_telegram_outbox_events,
+)
+from app.modules.messaging.errors import MessagingErrorCode, MessagingProviderError
 from app.modules.messaging.providers.fake import FakeMessagingProvider, FakeOperation
+from app.modules.messaging.providers.telegram import (
+    TelegramMessagingProvider,
+    _encode_reference,
+    _PollReference,
+)
+from app.modules.messaging.telegram_client import (
+    TelegramBotClient,
+    TelegramHttpResponse,
+)
+from app.modules.telegram_groups import services as telegram_group_services
+from app.modules.users.models import ApplicationRole, UserProfile
+from app.modules.users.services import ActiveUserProfile
 
 pytestmark = pytest.mark.integration
 
@@ -301,14 +318,513 @@ def test_concurrent_dispatchers_cannot_claim_one_event_twice(
         _cleanup_dispatch_rows(migrated_integration_engine, challenge_id)
 
 
-def _create_dispatch_rows(engine: Engine) -> tuple[UUID, UUID]:
+def test_telegram_dispatch_persists_reference_and_closes_original_poll(
+    migrated_integration_engine: Engine,
+) -> None:
+    challenge_id, publication_id = _create_dispatch_rows(
+        migrated_integration_engine,
+        fixture_name=f"DC-62 Telegram success fixture {uuid4()}",
+    )
+    chat_id = _prepare_telegram_fixture(migrated_integration_engine, challenge_id)
+    sessions = sessionmaker(migrated_integration_engine, expire_on_commit=False)
+    transport = _MockTelegramTransport()
+    provider = _telegram_provider(sessions, transport)
+
+    try:
+        assert dispatch_outbox_events(sessions, provider) >= 2
+
+        publication = _read_event(migrated_integration_engine, publication_id)
+        closure = _read_event_by_type(
+            migrated_integration_engine, challenge_id, "challenge_closed"
+        )
+        assert publication.delivery_status == "sent"
+        assert publication.provider_reference.startswith("telegram-poll:v1:")
+        assert closure.delivery_status == "sent"
+        assert [method for method, _body in transport.calls] == [
+            "getMe",
+            "sendPoll",
+            "getMe",
+            "stopPoll",
+        ]
+        assert transport.calls[1][1]["chat_id"] == chat_id
+        assert transport.calls[3][1] == {"chat_id": chat_id, "message_id": 701}
+    finally:
+        _cleanup_dispatch_rows(migrated_integration_engine, challenge_id)
+
+
+@pytest.mark.parametrize("mapping_status", [None, "inactive"])
+def test_telegram_publication_fails_closed_without_active_mapping(
+    migrated_integration_engine: Engine, mapping_status: str | None
+) -> None:
+    fixture_name = f"DC-62 mapping {mapping_status} fixture {uuid4()}"
+    challenge_id, publication_id = _create_dispatch_rows(
+        migrated_integration_engine, fixture_name=fixture_name
+    )
+    _prepare_telegram_fixture(
+        migrated_integration_engine, challenge_id, mapping_status=mapping_status
+    )
+    sessions = sessionmaker(migrated_integration_engine, expire_on_commit=False)
+    transport = _MockTelegramTransport()
+
+    try:
+        assert (
+            dispatch_outbox_events(sessions, _telegram_provider(sessions, transport))
+            >= 1
+        )
+
+        event = _read_event(migrated_integration_engine, publication_id)
+        assert event.delivery_status == "failed"
+        assert event.last_error == "configuration_error"
+        assert transport.calls == []
+        assert _close_event_pending(migrated_integration_engine, challenge_id)
+    finally:
+        _cleanup_dispatch_rows(migrated_integration_engine, challenge_id)
+
+
+@pytest.mark.parametrize("terminal", ["closed", "expired"])
+def test_closed_or_expired_publication_is_terminal_without_telegram_call(
+    migrated_integration_engine: Engine, terminal: str
+) -> None:
+    challenge_id, publication_id = _create_dispatch_rows(
+        migrated_integration_engine,
+        fixture_name=f"DC-62 {terminal} fixture {uuid4()}",
+    )
+    _prepare_telegram_fixture(
+        migrated_integration_engine,
+        challenge_id,
+        closed=terminal == "closed",
+        expired=terminal == "expired",
+    )
+    sessions = sessionmaker(migrated_integration_engine, expire_on_commit=False)
+    transport = _MockTelegramTransport()
+
+    assert (
+        dispatch_outbox_events(sessions, _telegram_provider(sessions, transport)) >= 1
+    )
+
+    try:
+        event = _read_event(migrated_integration_engine, publication_id)
+        assert event.delivery_status == "failed"
+        assert event.last_error == "stale_publication"
+        assert transport.calls == []
+        assert _close_event_pending(migrated_integration_engine, challenge_id)
+    finally:
+        _cleanup_dispatch_rows(migrated_integration_engine, challenge_id)
+
+
+def test_telegram_dispatch_commits_before_delivery_and_guards_mapping_race(
+    migrated_integration_engine: Engine,
+) -> None:
+    challenge_id, publication_id = _create_dispatch_rows(
+        migrated_integration_engine,
+        fixture_name=f"DC-62 concurrent fixture {uuid4()}",
+    )
+    chat_id = _prepare_telegram_fixture(migrated_integration_engine, challenge_id)
+    sessions = sessionmaker(migrated_integration_engine, expire_on_commit=False)
+    entered = Event()
+    release = Event()
+
+    def observe_claim() -> None:
+        assert _read_event(
+            migrated_integration_engine, publication_id
+        ).delivery_status == ("processing")
+        entered.set()
+        assert release.wait(timeout=10)
+
+    transport = _MockTelegramTransport(on_send_poll=observe_claim)
+    provider = _telegram_provider(sessions, transport)
+    with Session(migrated_integration_engine) as session:
+        group_id, creator_id = session.execute(
+            text(
+                "SELECT learning_group_id,created_by_user_profile_id FROM challenges "
+                "WHERE id=:id"
+            ),
+            {"id": challenge_id},
+        ).one()
+
+    def dispatch() -> int:
+        return dispatch_outbox_events(sessions, provider)
+
+    try:
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            first = executor.submit(dispatch)
+            assert entered.wait(timeout=10)
+            assert _close_event_pending(migrated_integration_engine, challenge_id)
+            assert dispatch_outbox_events(sessions, provider) == 0
+            with Session(migrated_integration_engine) as session:
+                current = ActiveUserProfile(
+                    UserProfile(id=creator_id, display_name="DC-62 Admin"),
+                    frozenset({ApplicationRole.ADMIN}),
+                )
+                with pytest.raises(HTTPException) as blocked:
+                    telegram_group_services.deactivate_mapping(
+                        session, current, group_id
+                    )
+                assert getattr(blocked.value, "status_code", None) == 409
+            release.set()
+            assert first.result(timeout=10) == 2
+        assert transport.calls[1][1]["chat_id"] == chat_id
+        assert [method for method, _body in transport.calls].count("sendPoll") == 1
+        assert _read_event(
+            migrated_integration_engine, publication_id
+        ).delivery_status == ("sent")
+        assert (
+            _read_event_by_type(
+                migrated_integration_engine, challenge_id, "challenge_closed"
+            ).delivery_status
+            == "sent"
+        )
+    finally:
+        release.set()
+        _cleanup_dispatch_rows(migrated_integration_engine, challenge_id)
+
+
+def test_telegram_rate_limit_is_scheduled_and_ambiguous_publication_is_not_retried(
+    migrated_integration_engine: Engine,
+) -> None:
+    challenge_id, publication_id = _create_dispatch_rows(
+        migrated_integration_engine,
+        fixture_name=f"DC-62 retry fixture {uuid4()}",
+    )
+    _prepare_telegram_fixture(migrated_integration_engine, challenge_id)
+    sessions = sessionmaker(migrated_integration_engine, expire_on_commit=False)
+    transport = _MockTelegramTransport(
+        failures={
+            "getMe": [TelegramHttpResponse(500, {}, b'{"ok":false}')],
+            "sendPoll": [
+                TelegramHttpResponse(
+                    429,
+                    {},
+                    b'{"ok":false,"error_code":429,"parameters":{"retry_after":45}}',
+                )
+            ],
+        }
+    )
+    provider = _telegram_provider(sessions, transport)
+
+    try:
+        assert dispatch_outbox_events(sessions, provider) >= 1
+        limited = _read_event(migrated_integration_engine, publication_id)
+        assert limited.attempt_count == 1
+        assert limited.delivery_status == "pending"
+        assert limited.last_error == "temporary_failure"
+        assert limited.available_at >= datetime.now(UTC) + timedelta(seconds=29)
+
+        _make_due(migrated_integration_engine, publication_id)
+        assert dispatch_outbox_events(sessions, provider) >= 1
+        limited = _read_event(migrated_integration_engine, publication_id)
+        assert limited.attempt_count == 2
+        assert limited.delivery_status == "pending"
+        assert limited.last_error == "rate_limited"
+        assert limited.available_at >= datetime.now(UTC) + timedelta(seconds=44)
+
+        _make_due(migrated_integration_engine, publication_id)
+        transport.failures["sendPoll"] = [OSError("simulated uncertain delivery")]
+        assert dispatch_outbox_events(sessions, provider) >= 1
+        ambiguous = _read_event(migrated_integration_engine, publication_id)
+        assert ambiguous.delivery_status == "failed"
+        assert ambiguous.attempt_count == 3
+        assert ambiguous.last_error == "unknown_delivery_outcome"
+        assert dispatch_outbox_events(sessions, provider) == 0
+        assert (
+            len([method for method, _body in transport.calls if method == "sendPoll"])
+            == 2
+        )
+        assert _close_event_pending(migrated_integration_engine, challenge_id)
+    finally:
+        _cleanup_dispatch_rows(migrated_integration_engine, challenge_id)
+
+
+def test_telegram_finalization_failure_leaves_publication_processing(
+    migrated_integration_engine: Engine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    challenge_id, publication_id = _create_dispatch_rows(
+        migrated_integration_engine,
+        fixture_name=f"DC-62 finalization fixture {uuid4()}",
+    )
+    _prepare_telegram_fixture(migrated_integration_engine, challenge_id)
+    sessions = sessionmaker(migrated_integration_engine, expire_on_commit=False)
+    transport = _MockTelegramTransport()
+    provider = _telegram_provider(sessions, transport)
+
+    def fail_finalization(*_args, **_kwargs) -> None:
+        raise SQLAlchemyError("simulated result persistence failure")
+
+    monkeypatch.setattr(
+        "app.modules.messaging.dispatcher._record_success", fail_finalization
+    )
+    try:
+        with pytest.raises(SQLAlchemyError, match="result persistence"):
+            dispatch_outbox_events(sessions, provider)
+        assert [method for method, _body in transport.calls].count("sendPoll") == 1
+        event = _read_event(migrated_integration_engine, publication_id)
+        assert event.delivery_status == "processing"
+        assert event.last_error is None
+        assert _close_event_pending(migrated_integration_engine, challenge_id)
+    finally:
+        _cleanup_dispatch_rows(migrated_integration_engine, challenge_id)
+
+
+@pytest.mark.parametrize(
+    "reference_kind",
+    ["missing", "malformed", "wrong_provider", "mismatched_challenge"],
+)
+def test_telegram_closure_reference_is_validated_before_claim(
+    migrated_integration_engine: Engine, reference_kind: str
+) -> None:
+    challenge_id, publication_id = _create_dispatch_rows(
+        migrated_integration_engine,
+        fixture_name=f"DC-62 closure reference {reference_kind} {uuid4()}",
+    )
+    chat_id = _prepare_telegram_fixture(migrated_integration_engine, challenge_id)
+    closure_id = _read_event_by_type(
+        migrated_integration_engine, challenge_id, "challenge_closed"
+    ).id
+    if reference_kind == "missing":
+        with Session(migrated_integration_engine) as session:
+            session.execute(
+                text(
+                    "UPDATE message_outbox SET delivery_status='failed',"
+                    "last_error='permanent_failure' WHERE id=:id"
+                ),
+                {"id": publication_id},
+            )
+            session.commit()
+    else:
+        reference_challenge_id = (
+            uuid4() if reference_kind == "mismatched_challenge" else challenge_id
+        )
+        reference = _encode_reference(
+            _PollReference(
+                bot_id=123456789,
+                chat_id=chat_id,
+                challenge_id=reference_challenge_id,
+                message_id=701,
+                poll_id="poll-701",
+            )
+        )
+        if reference_kind == "malformed":
+            reference = "telegram-poll:v1:not-valid!"
+        elif reference_kind == "wrong_provider":
+            reference = "another-provider:v1:opaque"
+        with Session(migrated_integration_engine) as session:
+            session.execute(
+                text(
+                    "UPDATE message_outbox SET delivery_status='sent',sent_at=now(),"
+                    "provider_reference=:reference WHERE id=:id"
+                ),
+                {"reference": reference, "id": publication_id},
+            )
+            session.commit()
+
+    sessions = sessionmaker(migrated_integration_engine, expire_on_commit=False)
+    transport = _MockTelegramTransport()
+    provider = _telegram_provider(sessions, transport)
+    try:
+        assert dispatch_telegram_outbox_events(sessions, provider) == 0
+        closure = _read_event(migrated_integration_engine, closure_id)
+        assert closure.delivery_status == "pending"
+        assert closure.attempt_count == 0
+        assert closure.last_error is None
+        assert transport.calls == []
+
+        valid_reference = _encode_reference(
+            _PollReference(
+                bot_id=123456789,
+                chat_id=chat_id,
+                challenge_id=challenge_id,
+                message_id=701,
+                poll_id="poll-701",
+            )
+        )
+        with Session(migrated_integration_engine) as session:
+            session.execute(
+                text(
+                    "UPDATE message_outbox SET delivery_status='sent',sent_at=now(),"
+                    "last_error=NULL,provider_reference=:reference WHERE id=:id"
+                ),
+                {"reference": valid_reference, "id": publication_id},
+            )
+            session.commit()
+        transport._polls[(chat_id, 701)] = "poll-701"
+
+        assert dispatch_telegram_outbox_events(sessions, provider) == 1
+        closure = _read_event(migrated_integration_engine, closure_id)
+        assert closure.delivery_status == "sent"
+        assert closure.attempt_count == 1
+        assert [method for method, _body in transport.calls] == ["getMe", "stopPoll"]
+    finally:
+        _cleanup_dispatch_rows(migrated_integration_engine, challenge_id)
+
+
+def test_blocked_telegram_closures_do_not_starve_later_eligible_event(
+    migrated_integration_engine: Engine,
+) -> None:
+    fixtures: list[tuple[str, UUID, UUID, UUID, int | None]] = []
+    fixture_kinds = (
+        "unsent",
+        "malformed",
+        "wrong_provider",
+        "mismatched_challenge",
+        "eligible",
+    )
+    try:
+        for index, kind in enumerate(fixture_kinds):
+            challenge_id, publication_id = _create_dispatch_rows(
+                migrated_integration_engine,
+                fixture_name=f"DC-62 starvation {kind} {uuid4()}",
+                clean_previous_dc62=index == 0,
+            )
+            chat_id = _prepare_telegram_fixture(
+                migrated_integration_engine, challenge_id
+            )
+            closure_id = _read_event_by_type(
+                migrated_integration_engine, challenge_id, "challenge_closed"
+            ).id
+            fixtures.append((kind, challenge_id, publication_id, closure_id, chat_id))
+            if kind == "unsent":
+                publication_status = "failed"
+                reference = None
+            else:
+                publication_status = "sent"
+                reference_challenge_id = (
+                    uuid4() if kind == "mismatched_challenge" else challenge_id
+                )
+                reference = _encode_reference(
+                    _PollReference(
+                        bot_id=123456789,
+                        chat_id=chat_id,
+                        challenge_id=reference_challenge_id,
+                        message_id=701,
+                        poll_id=f"poll-{kind}",
+                    )
+                )
+                if kind == "malformed":
+                    reference = "telegram-poll:v1:bad!"
+                elif kind == "wrong_provider":
+                    reference = "other-provider:v1:opaque"
+            with Session(migrated_integration_engine) as session:
+                session.execute(
+                    text(
+                        "UPDATE message_outbox SET delivery_status=:status,"
+                        "sent_at=CASE WHEN :status='sent' THEN now() ELSE NULL END,"
+                        "last_error=CASE WHEN :status='failed' "
+                        "THEN 'permanent_failure' ELSE NULL END,"
+                        "provider_reference=:reference WHERE id=:id"
+                    ),
+                    {
+                        "status": publication_status,
+                        "reference": reference,
+                        "id": publication_id,
+                    },
+                )
+                session.execute(
+                    text("UPDATE message_outbox SET created_at=:created WHERE id=:id"),
+                    {
+                        "created": datetime.now(UTC)
+                        - timedelta(minutes=5)
+                        + timedelta(seconds=index),
+                        "id": closure_id,
+                    },
+                )
+                session.commit()
+
+        sessions = sessionmaker(migrated_integration_engine, expire_on_commit=False)
+        transport = _MockTelegramTransport()
+        eligible_chat_id = fixtures[-1][4]
+        assert eligible_chat_id is not None
+        transport._polls[(eligible_chat_id, 701)] = "poll-eligible"
+        provider = _telegram_provider(sessions, transport)
+
+        assert dispatch_telegram_outbox_events(sessions, provider, limit=1) == 1
+        for kind, _challenge_id, _publication_id, closure_id, _chat_id in fixtures:
+            closure = _read_event(migrated_integration_engine, closure_id)
+            if kind == "eligible":
+                assert closure.delivery_status == "sent"
+                assert closure.attempt_count == 1
+            else:
+                assert closure.delivery_status == "pending"
+                assert closure.attempt_count == 0
+                assert closure.last_error is None
+        assert [method for method, _body in transport.calls] == ["getMe", "stopPoll"]
+        assert transport.calls[-1][1] == {
+            "chat_id": eligible_chat_id,
+            "message_id": 701,
+        }
+    finally:
+        for _kind, challenge_id, _publication_id, _closure_id, _chat_id in fixtures:
+            _cleanup_dispatch_rows(migrated_integration_engine, challenge_id)
+
+
+@pytest.mark.parametrize(
+    ("enabled", "token"),
+    [
+        (False, "123456789:abcdefghijklmnopqrstuvwxyzABCDEFGH"),
+        (True, None),
+        (True, "malformed-token"),
+    ],
+)
+def test_invalid_telegram_configuration_leaves_outbox_untouched(
+    migrated_integration_engine: Engine,
+    enabled: bool,
+    token: str | None,
+) -> None:
+    challenge_id, publication_id = _create_dispatch_rows(
+        migrated_integration_engine,
+        fixture_name=f"DC-62 invalid config {uuid4()}",
+    )
+    _prepare_telegram_fixture(migrated_integration_engine, challenge_id)
+    sessions = sessionmaker(migrated_integration_engine, expire_on_commit=False)
+    transport = _MockTelegramTransport()
+    settings = Settings(
+        _env_file=None,
+        telegram_enabled=enabled,
+        telegram_bot_token=token,
+    )
+    provider = TelegramMessagingProvider(
+        settings, sessions, TelegramBotClient(settings, transport)
+    )
+
+    try:
+        with pytest.raises(MessagingProviderError) as failure:
+            dispatch_outbox_events(sessions, provider)
+        assert failure.value.code is MessagingErrorCode.CONFIGURATION_ERROR
+        publication = _read_event(migrated_integration_engine, publication_id)
+        closure = _read_event_by_type(
+            migrated_integration_engine, challenge_id, "challenge_closed"
+        )
+        assert publication.delivery_status == "pending"
+        assert publication.attempt_count == 0
+        assert closure.delivery_status == "pending"
+        assert closure.attempt_count == 0
+        assert transport.calls == []
+    finally:
+        _cleanup_dispatch_rows(migrated_integration_engine, challenge_id)
+
+
+def _create_dispatch_rows(
+    engine: Engine,
+    *,
+    fixture_name: str = "DC-57 outbox dispatch fixture",
+    clean_previous_dc62: bool = True,
+) -> tuple[UUID, UUID]:
+    if clean_previous_dc62:
+        with engine.begin() as connection:
+            connection.execute(
+                text(
+                    "DELETE FROM message_outbox WHERE challenge_id IN ("
+                    "SELECT c.id FROM challenges c JOIN questions q "
+                    "ON q.id=c.question_id WHERE q.question_text LIKE 'DC-62 %')"
+                )
+            )
     with Session(engine) as session:
         fixture = session.execute(
             text(
                 "SELECT c.id AS challenge_id,c.learning_group_id,q.id AS question_id "
                 "FROM challenges c JOIN questions q ON q.id=c.question_id "
-                "WHERE q.question_text='DC-57 outbox dispatch fixture' LIMIT 1"
-            )
+                "WHERE q.question_text=:fixture LIMIT 1"
+            ),
+            {"fixture": fixture_name},
         ).first()
     if fixture is not None:
         challenge_id = fixture.challenge_id
@@ -365,12 +881,13 @@ def _create_dispatch_rows(engine: Engine) -> tuple[UUID, UUID]:
                 text(
                     "INSERT INTO questions(id,topic_id,academic_class_id,question_text,"
                     "difficulty,created_by_user_profile_id) VALUES (:id,:topic,:class,"
-                    "'DC-57 outbox dispatch fixture','easy',:owner)"
+                    ":prompt,'easy',:owner)"
                 ),
                 {
                     "id": question_id,
                     "topic": topic_id,
                     "class": class_id,
+                    "prompt": fixture_name,
                     "owner": identity,
                 },
             )
@@ -446,6 +963,178 @@ def _create_dispatch_rows(engine: Engine) -> tuple[UUID, UUID]:
     return challenge_id, publication_id
 
 
+def _prepare_telegram_fixture(
+    engine: Engine,
+    challenge_id: UUID,
+    *,
+    mapping_status: str | None = "active",
+    expired: bool = False,
+    closed: bool = False,
+) -> int | None:
+    chat_id = -uuid4().int % 1_000_000_000 - 10_000
+    with engine.begin() as connection:
+        challenge = connection.execute(
+            text(
+                "SELECT learning_group_id,question_id,created_by_user_profile_id,"
+                "status,published_at FROM challenges WHERE id=:id"
+            ),
+            {"id": challenge_id},
+        ).one()
+        if challenge.status == "draft":
+            participant = connection.execute(
+                text(
+                    "SELECT student_id FROM challenge_participants "
+                    "WHERE challenge_id=:id LIMIT 1"
+                ),
+                {"id": challenge_id},
+            ).scalar_one_or_none()
+            if participant is None:
+                student_id = uuid4()
+                connection.execute(
+                    text(
+                        "INSERT INTO students(id,display_name,academic_class_id) "
+                        "SELECT :student,'DC-62 Student',academic_class_id "
+                        "FROM questions WHERE id=:question"
+                    ),
+                    {"student": student_id, "question": challenge.question_id},
+                )
+                connection.execute(
+                    text(
+                        "INSERT INTO challenge_participants("
+                        "challenge_id,student_id,display_name_snapshot,"
+                        "grade_level_snapshot) "
+                        "SELECT :challenge,:student,'DC-62 Student',"
+                        "ac.grade_level FROM questions q JOIN academic_classes ac "
+                        "ON ac.id=q.academic_class_id WHERE q.id=:question"
+                    ),
+                    {
+                        "challenge": challenge_id,
+                        "student": student_id,
+                        "question": challenge.question_id,
+                    },
+                )
+            if expired:
+                connection.execute(
+                    text(
+                        "UPDATE challenges SET status='published',"
+                        "closes_at=now()-interval '1 minute',"
+                        "published_at=now()-interval '2 minutes' WHERE id=:id"
+                    ),
+                    {"id": challenge_id},
+                )
+            else:
+                connection.execute(
+                    text(
+                        "UPDATE challenges SET status='published',published_at=now() "
+                        "WHERE id=:id"
+                    ),
+                    {"id": challenge_id},
+                )
+        if mapping_status is not None:
+            connection.execute(
+                text(
+                    "INSERT INTO telegram_group_mappings("
+                    "learning_group_id,telegram_chat_id,registration_status,"
+                    "registered_by_user_profile_id) "
+                    "VALUES (:group,:chat,:status,:owner) "
+                    "ON CONFLICT (learning_group_id) DO UPDATE SET "
+                    "telegram_chat_id=EXCLUDED.telegram_chat_id,"
+                    "registration_status=EXCLUDED.registration_status"
+                ),
+                {
+                    "group": challenge.learning_group_id,
+                    "chat": chat_id,
+                    "status": mapping_status,
+                    "owner": challenge.created_by_user_profile_id,
+                },
+            )
+    if closed:
+        with engine.begin() as connection:
+            connection.execute(
+                text(
+                    "UPDATE challenges SET status='closed',closed_at=GREATEST("
+                    "now(),published_at+interval '1 second') WHERE id=:id "
+                    "AND status='published'"
+                ),
+                {"id": challenge_id},
+            )
+    return chat_id if mapping_status is not None else None
+
+
+class _MockTelegramTransport:
+    def __init__(self, *, failures=None, on_send_poll=None) -> None:
+        self.failures = failures or {}
+        self.on_send_poll = on_send_poll
+        self.calls: list[tuple[str, dict[str, object]]] = []
+        self._polls: dict[tuple[int, int], str] = {}
+        self._next_message_id = 701
+
+    def post_json(
+        self,
+        url: str,
+        *,
+        timeout_seconds: int,
+        follow_redirects: bool,
+        json_body: dict[str, object] | None = None,
+    ) -> TelegramHttpResponse:
+        assert timeout_seconds == 10
+        assert follow_redirects is False
+        method = url.rsplit("/", maxsplit=1)[-1]
+        body = dict(json_body or {})
+        self.calls.append((method, body))
+        if method == "sendPoll" and self.on_send_poll is not None:
+            self.on_send_poll()
+        pending_failures = self.failures.get(method, [])
+        if pending_failures:
+            failure = pending_failures.pop(0)
+            if isinstance(failure, Exception):
+                raise failure
+            return failure
+        if method == "getMe":
+            response_body = {"ok": True, "result": {"id": 123456789, "is_bot": True}}
+        elif method == "sendPoll":
+            message_id = self._next_message_id
+            self._next_message_id += 1
+            poll_id = f"poll-{message_id}"
+            chat_id = int(body["chat_id"])
+            self._polls[(chat_id, message_id)] = poll_id
+            response_body = {
+                "ok": True,
+                "result": {
+                    "message_id": message_id,
+                    "chat": {"id": chat_id},
+                    "poll": {"id": poll_id},
+                },
+            }
+        elif method == "stopPoll":
+            chat_id = int(body["chat_id"])
+            message_id = int(body["message_id"])
+            response_body = {
+                "ok": True,
+                "result": {
+                    "id": self._polls[(chat_id, message_id)],
+                    "is_closed": True,
+                },
+            }
+        else:
+            response_body = {
+                "ok": True,
+                "result": {"message_id": 702, "chat": {"id": body["chat_id"]}},
+            }
+        return TelegramHttpResponse(200, {}, json.dumps(response_body).encode())
+
+
+def _telegram_provider(sessions, transport: _MockTelegramTransport):
+    settings = Settings(
+        _env_file=None,
+        telegram_enabled=True,
+        telegram_bot_token="123456789:abcdefghijklmnopqrstuvwxyzABCDEFGH",
+    )
+    return TelegramMessagingProvider(
+        settings, sessions, TelegramBotClient(settings, transport)
+    )
+
+
 def _read_event(engine: Engine, event_id: UUID):
     with Session(engine) as session:
         return session.execute(
@@ -479,7 +1168,10 @@ def _close_event_pending(engine: Engine, challenge_id: UUID) -> bool:
 def _make_due(engine: Engine, event_id: UUID) -> None:
     with Session(engine) as session:
         session.execute(
-            text("UPDATE message_outbox SET available_at=now() WHERE id=:id"),
+            text(
+                "UPDATE message_outbox SET available_at=now()-interval '1 second' "
+                "WHERE id=:id"
+            ),
             {"id": event_id},
         )
         session.commit()
