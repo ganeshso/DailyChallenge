@@ -1,6 +1,6 @@
 # ADR-010: Telegram Integration and External Identity Mapping
 
-- Status: Accepted; bot connectivity is implemented by DC-59 and Admin-confirmed group mapping by DC-60. Poll delivery, closure and dispatch wiring remain unimplemented.
+- Status: Accepted; bot connectivity, Admin-confirmed group mapping, and the Telegram messaging provider are implemented by DC-59, DC-60, and DC-61. DC-62 dispatch wiring remains pending.
 - Date: 2026-12-22
 - Depends on: [ADR-002](ADR-002-messaging-abstraction.md), [ADR-009](ADR-009-challenge-lifecycle-and-outbox.md), DC-56 provider contracts, and DC-57 transactional outbox.
 
@@ -8,15 +8,15 @@
 
 Daily Challenge has a provider-independent poll/message contract and a manually invoked transactional outbox dispatcher. Telegram is the proposed first real messaging provider for outbound poll publication and closure. The challenge domain must not acquire Telegram identifiers or transport behavior, and a PostgreSQL transaction cannot atomically commit a Telegram side effect.
 
-DC-58 recorded the adapter, bot configuration, mapping, delivery rules, and security limits. DC-59 implements disabled-by-default bot settings and explicit `getMe` connectivity. DC-60 adds Admin-confirmed group mapping and registration verification in revision `0011_telegram_group_mappings`. DC-61 and DC-62 remain responsible for the provider adapter and dispatch integration.
+DC-58 recorded the adapter, bot configuration, mapping, delivery rules, and security limits. DC-59 implements disabled-by-default bot settings and explicit `getMe` connectivity. DC-60 adds Admin-confirmed group mapping and registration verification in revision `0011_telegram_group_mappings`. DC-61 implements poll publication, poll closure, and approved group messages behind the existing provider contract. DC-62 remains responsible for atomic dispatch and passing its captured destination context.
 
 ## Decisions
 
 ### Provider boundary and bot configuration
 
-- Implement a future `TelegramMessagingProvider` behind the existing provider-independent `MessagingProvider` protocol. Keep Bot API IDs, HTTP requests/responses, and error decoding inside `app.modules.messaging`; challenge services continue to write logical provider-neutral outbox events.
+- `TelegramMessagingProvider` implements the existing provider-independent `MessagingProvider` protocol in `app.modules.messaging.providers.telegram`. Keep Bot API IDs, HTTP requests/responses, and error decoding inside `app.modules.messaging`; challenge services continue to write logical provider-neutral outbox events. Its optional internal `TelegramDispatchContext` does not alter the protocol request or outbox payload. DC-62 supplies this context after capturing the active destination under group → mapping → publication outbox locks; the provider uses the captured chat ID without a second mapping lookup. Direct provider calls resolve an active mapping in a short read session closed before HTTP I/O.
 - Keep the bot disabled by default. DC-59 implements `DAILY_CHALLENGE_TELEGRAM_ENABLED=false`, optional `DAILY_CHALLENGE_TELEGRAM_BOT_TOKEN` as `SecretStr`, and bounded `DAILY_CHALLENGE_TELEGRAM_TIMEOUT_SECONDS` (default 10 seconds, accepted range 1–30 seconds). Token presence and format are checked at the explicit Telegram operation boundary so disabled integration does not block core application startup.
-- DC-59 provides the manual command `uv run python -m app.modules.messaging.telegram_check` from `apps/api`. It accepts no arguments and reports only a numeric bot ID or a sanitized error code. Do not call Telegram at application startup or in ordinary automated tests. Use the official HTTPS host, verify TLS, disable redirects, apply the configured timeout, never automatically retry, and sanitize all errors.
+- DC-59 provides the manual command `uv run python -m app.modules.messaging.telegram_check` from `apps/api`. It accepts no arguments and reports only a numeric bot ID or a sanitized error code. DC-61 uses the same HTTPS host, verified TLS, disabled redirects and configured timeout for `sendPoll`, `stopPoll`, and `sendMessage`. Do not call Telegram at application startup or in ordinary automated tests. Sanitize all errors. Confirmed non-delivery failures may be retried through the outbox policy; timeouts, malformed success responses and uncertain server outcomes are `unknown_delivery_outcome` and must not be blindly retried.
 
 ### Group mapping and approval
 

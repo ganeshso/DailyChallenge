@@ -1,1 +1,1 @@
-"""Optional provider implementations; no provider is registered by default."""
+"""Concrete adapters for provider-independent messaging contracts."""
