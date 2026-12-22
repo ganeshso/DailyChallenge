@@ -24,7 +24,7 @@ The agreed core database model is documented in [Database Design](04-Database-De
 
 ## Messaging boundary
 
-Challenge and scoring services must not call Telegram SDK methods directly. DC-56 implements `app.modules.messaging.provider.MessagingProvider`, a provider-independent asynchronous interface for poll publication/closure and group/private messages. DC-57 implements the outbox and a manually invoked dispatcher; callers inject a provider and provider calls occur after lifecycle commit. The deterministic in-memory fake is not wired in production. DC-58 proposes a Telegram adapter and group mapping only; no Telegram adapter, credentials, registration endpoint, inbound processor, worker, or scheduler is implemented.
+Challenge and scoring services must not call Telegram SDK methods directly. DC-56 implements `app.modules.messaging.provider.MessagingProvider`, a provider-independent asynchronous interface for poll publication/closure and group/private messages. DC-57 implements the outbox and a manually invoked dispatcher; callers inject a provider and provider calls occur after lifecycle commit. The deterministic in-memory fake is not wired in production. DC-58 proposes the Telegram adapter and group mapping. DC-59 implements secure bot settings and a manual `getMe` connectivity check only; no poll adapter, registration endpoint, inbound processor, worker, or scheduler is implemented.
 
 ### Proposed Telegram component flow (DC-58; not implemented)
 

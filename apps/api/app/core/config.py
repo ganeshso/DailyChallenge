@@ -29,6 +29,11 @@ class Settings(BaseSettings):
     supabase_url: AnyHttpUrl | None = None
     supabase_jwt_audience: str = Field(default="authenticated", min_length=1)
 
+    # Telegram connectivity (explicitly invoked; never used during startup)
+    telegram_enabled: bool = False
+    telegram_bot_token: SecretStr | None = None
+    telegram_timeout_seconds: int = Field(default=10, ge=1, le=30)
+
     @field_validator("supabase_url")
     @classmethod
     def validate_supabase_url(cls, value: AnyHttpUrl | None) -> AnyHttpUrl | None:
