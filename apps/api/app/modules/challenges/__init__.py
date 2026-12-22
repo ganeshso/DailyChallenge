@@ -1,0 +1,1 @@
+"""Daily challenge persistence module."""
