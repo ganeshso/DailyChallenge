@@ -2,7 +2,8 @@
 
 ## Unreleased
 
-- DC-56 adds typed provider-neutral poll/message contracts, an asynchronous messaging protocol, sanitized delivery error categories, and an instance-local deterministic fake. Open poll payloads reject answer-key fields. No live adapter or production wiring is added; challenge publication and closure remain fail-closed until DC-57 outbox integration.
+- DC-57 adds the API-owned message outbox, migration `0009_message_outbox`, and atomic challenge publication/closure events. A manually invoked injected-provider dispatcher claims work with `SKIP LOCKED`, delivers after commit, and records sanitized outcomes separately. Provider poll references are stored durably for later closure; threshold generation, automatic scheduling, and live adapters remain deferred.
+- DC-56 adds typed provider-neutral poll/message contracts, an asynchronous messaging protocol, sanitized delivery error categories, and an instance-local deterministic fake. Open poll payloads reject answer-key fields. No live adapter or production wiring is added.
 - DC-55 adds immutable eligible-student challenge snapshots, service-side complete-roster verification under lock, and database checks for nonempty publication and participant immutability. Snapshot staging remains internal and caller-transaction-owned; publication remains fail-closed until DC-57 adds the outbox.
 - DC-54 adds authenticated challenge management endpoints and validated draft lifecycle operations. Publication and first-time closure fail closed with `503` until their required transactional outbox component is implemented.
 - DC-54 review follow-up establishes student/group/catalog/question/challenge lock ordering, validates local challenge-day/deadline alignment, and tests timezone-only deadline preservation.

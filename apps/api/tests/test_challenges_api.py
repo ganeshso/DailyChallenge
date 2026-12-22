@@ -184,7 +184,7 @@ def test_list_challenges_applies_teacher_scope_in_query(
     assert list_rows.call_args.kwargs["owner_id"] is None
 
 
-def test_publication_preflight_fails_closed_without_mutating_challenge(
+def test_publication_atomically_stages_snapshot_and_outbox_event(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     challenge, group = challenge_row()
@@ -208,6 +208,8 @@ def test_publication_preflight_fails_closed_without_mutating_challenge(
         services,
         "_lock_publication_context",
         lambda *args, **kwargs: SimpleNamespace(
+            challenge_group_id=challenge.learning_group_id,
+            challenge_question_id=challenge.question_id,
             group=group,
             question=question,
             eligible_students=[object()],
@@ -218,18 +220,36 @@ def test_publication_preflight_fails_closed_without_mutating_challenge(
         services.question_repository, "get_question", lambda *args, **kwargs: question
     )
     monkeypatch.setattr(services, "_require_compatible_class", lambda *args: None)
+    snapshot = Mock()
+    monkeypatch.setattr(services, "create_participant_snapshot", snapshot)
+    monkeypatch.setattr(
+        services.question_repository,
+        "get_options",
+        lambda *args, **kwargs: [
+            SimpleNamespace(id=uuid4(), option_text="A", display_order=1),
+            SimpleNamespace(id=uuid4(), option_text="B", display_order=2),
+        ],
+    )
+    add_event = Mock()
+    monkeypatch.setattr(services.outbox_repository, "add_event", add_event)
 
-    with pytest.raises(HTTPException) as error:
-        services.publish_challenge(
-            database, profile(ApplicationRole.ADMIN), challenge.id
-        )
-    assert error.value.status_code == 503
-    assert challenge.status == "draft"
-    database.commit.assert_not_called()
-    database.rollback.assert_called_once()
+    result = services.publish_challenge(
+        database, profile(ApplicationRole.ADMIN), challenge.id
+    )
+
+    assert result.status == "published"
+    assert challenge.status == "published"
+    snapshot.assert_called_once()
+    add_event.assert_called_once()
+    assert add_event.call_args.kwargs["event_type"] == "challenge_published"
+    payload = add_event.call_args.kwargs["payload"]
+    assert "explanation" not in payload
+    assert all("is_correct" not in option for option in payload["options"])
+    database.commit.assert_called_once()
+    database.rollback.assert_not_called()
 
 
-def test_publication_rejects_empty_eligibility_before_fail_closed_boundary(
+def test_publication_rejects_empty_eligibility_before_mutating_challenge(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     challenge, group = challenge_row()
@@ -253,6 +273,8 @@ def test_publication_rejects_empty_eligibility_before_fail_closed_boundary(
         services,
         "_lock_publication_context",
         lambda *args, **kwargs: SimpleNamespace(
+            challenge_group_id=challenge.learning_group_id,
+            challenge_question_id=challenge.question_id,
             group=group,
             question=question,
             eligible_students=[],

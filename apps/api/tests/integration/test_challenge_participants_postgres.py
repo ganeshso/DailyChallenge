@@ -252,7 +252,8 @@ def test_deferred_database_guards_require_complete_publication_snapshot(
     integration_session: Session,
 ) -> None:
     # These checks are also asserted by model/migration metadata validation. The
-    # production publisher stays fail-closed until DC-57 supplies the outbox.
+    # Publication orchestration and outbox atomicity are exercised in the
+    # challenge API integration suite.
     constraints = integration_session.execute(
         text("""SELECT tgname, tgdeferrable, tginitdeferred
             FROM pg_trigger WHERE tgrelid='public.challenges'::regclass

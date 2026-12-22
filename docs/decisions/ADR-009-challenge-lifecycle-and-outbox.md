@@ -1,6 +1,6 @@
 # ADR-009: Challenge Lifecycle, Eligibility Snapshot, and Transactional Outbox
 
-- Status: Accepted; challenge persistence implemented by DC-53, participant snapshot persistence by DC-55, outbox persistence deferred to DC-57.
+- Status: Accepted; challenge, participant snapshot, and outbox persistence plus atomic publication/closure transactions implemented by DC-57.
 - Date: 2026-12-21
 - Depends on: [ADR-002](ADR-002-messaging-abstraction.md), [ADR-005](ADR-005-core-domain-data-model.md), DC-50 question persistence.
 
@@ -10,7 +10,7 @@ The product requires one manually published question per group per local day, a 
 
 ## Decision
 
-Approve the DC-52 design of three API-owned PostgreSQL tables: `challenges`, `challenge_participants`, and `message_outbox`. Their columns, named constraints/indexes, lifecycle validation, and ERD are documented in [Database Design](../04-Database-Design.md) and [Database ERD](../05-Database-ERD.md). DC-53 implements the `challenges` SQLAlchemy model and migration `0007_challenges`. DC-55 implements the `challenge_participants` model and migration `0008_challenge_participants`, together with an internal transaction-owned snapshot staging helper and locked roster revalidation. The outbox table, atomic production publication behavior, workers, and delivery remain deferred to DC-57 and later work.
+Approve the DC-52 design of three API-owned PostgreSQL tables: `challenges`, `challenge_participants`, and `message_outbox`. Their columns, named constraints/indexes, lifecycle validation, and ERD are documented in [Database Design](../04-Database-Design.md) and [Database ERD](../05-Database-ERD.md). DC-53 implements the `challenges` SQLAlchemy model and migration `0007_challenges`. DC-55 implements the `challenge_participants` model and migration `0008_challenge_participants`, together with an internal transaction-owned snapshot staging helper and locked roster revalidation. DC-57 implements `message_outbox` in revision `0009_message_outbox`, atomically stages snapshot/publication/event and closure/event changes, and adds a manual dispatcher whose provider I/O occurs after commit.
 
 ### Challenge identity, dates, and lifecycle
 
@@ -52,7 +52,9 @@ Approve the DC-52 design of three API-owned PostgreSQL tables: `challenges`, `ch
 - Challenge publication, complete participant snapshot insertion, and the unique `challenge_published` outbox event commit atomically. Challenge closure and its unique `challenge_closed` event commit atomically. Threshold event creation belongs to the later response transaction.
 - Outbox state is independent: `pending`, `processing`, `sent`, or `failed`. Delivery failure never reopens, cancels, or otherwise changes challenge state.
 - Deterministic unique idempotency keys and unique `(challenge_id, event_type)` rows deduplicate one-shot publish, threshold, and close events. Manual close is itself idempotent.
-- A future worker claims due rows in a short transaction using `FOR UPDATE SKIP LOCKED`, commits before provider I/O, and records success/retry in a separate transaction. Delivery is at-least-once; external exactly-once delivery is not promised.
+- The manually invoked dispatcher claims due rows in a short transaction using `FOR UPDATE SKIP LOCKED`, commits before provider I/O, and records success/retry in a separate transaction. Temporary and rate-limited errors return to pending; permanent, configuration, and unknown outcomes become failed. Delivery is at-least-once where safely retryable; external exactly-once delivery is not promised.
+- A successful `challenge_published` delivery stores its opaque poll reference in nullable `message_outbox.provider_reference`. A close event is claimable only after the publication event is sent with a reference. This column is the minimal durable delivery metadata needed to implement the approved close operation; no provider-specific chat/message IDs are stored.
+- Processing rows left after interruption are not reclaimed automatically because the provider may have accepted delivery before the process stopped. Operators must reconcile delivery before changing those rows. Unknown delivery outcomes are not automatically retried.
 - Payloads are provider-neutral and contain no Telegram IDs, credentials, answer correctness, or unnecessary student data. Adapters resolve logical recipients and provider identifiers.
 
 ### Authorization and security
@@ -63,7 +65,7 @@ Approve the DC-52 design of three API-owned PostgreSQL tables: `challenges`, `ch
 
 ## Consequences
 
-- The approved publication design is one atomic database transaction; the production publisher remains fail-closed until DC-57 adds the outbox. External message delivery occurs after commit and is retried independently.
+- Challenge publication and first-time closure now use the approved atomic database transactions. The API response confirms the lifecycle transaction, not provider delivery. External message delivery occurs after commit and is tracked independently.
 - The eligible snapshot remains authoritative for response eligibility, while provider poll visibility may be broader for group delivery.
-- Challenge persistence is implemented by DC-53 and participant snapshot persistence by DC-55. Outbox persistence and operational publication remain DC-57 work; this ADR does not implement schedulers, Telegram integration, scoring, or frontend behavior.
+- Challenge persistence is implemented by DC-53, participant snapshot persistence by DC-55, and outbox persistence/atomic publication handoff by DC-57. This ADR does not implement schedulers, Telegram integration, scoring, or frontend behavior. Threshold event generation remains future response work.
 - Response, scoring-ledger, provider identity mapping, Telegram updates, and delivery-child designs remain future work.

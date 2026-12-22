@@ -1,0 +1,75 @@
+"""Persistence helpers for challenge message outbox events."""
+
+from datetime import UTC, datetime
+from uuid import UUID
+
+from sqlalchemy import Select, exists, select
+from sqlalchemy.orm import Session
+
+from app.modules.messaging.models import MessageOutbox
+
+
+def add_event(
+    session: Session,
+    *,
+    challenge_id: UUID,
+    event_type: str,
+    idempotency_key: str,
+    payload: dict[str, object],
+) -> MessageOutbox:
+    event = MessageOutbox(
+        challenge_id=challenge_id,
+        event_type=event_type,
+        idempotency_key=idempotency_key,
+        payload=payload,
+    )
+    session.add(event)
+    session.flush()
+    return event
+
+
+def due_event_statement(*, limit: int) -> Select[tuple[MessageOutbox]]:
+    published = MessageOutbox.__table__.alias("published_outbox")
+    publication_ready = exists(
+        select(published.c.id).where(
+            published.c.challenge_id == MessageOutbox.challenge_id,
+            published.c.event_type == "challenge_published",
+            published.c.delivery_status == "sent",
+            published.c.provider_reference.is_not(None),
+        )
+    )
+    return (
+        select(MessageOutbox)
+        .where(
+            MessageOutbox.delivery_status == "pending",
+            MessageOutbox.available_at <= datetime.now(UTC),
+            ((MessageOutbox.event_type != "challenge_closed") | publication_ready),
+        )
+        .order_by(MessageOutbox.created_at, MessageOutbox.id)
+        .limit(limit)
+        .with_for_update(skip_locked=True)
+    )
+
+
+def claim_due_events(session: Session, *, limit: int) -> list[MessageOutbox]:
+    if limit < 1:
+        return []
+    events = list(session.scalars(due_event_statement(limit=limit)).all())
+    claimed_at = datetime.now(UTC)
+    for event in events:
+        event.delivery_status = "processing"
+        event.attempt_count += 1
+        event.claimed_at = claimed_at
+        event.sent_at = None
+    return events
+
+
+def poll_reference_for_closure(session: Session, event: MessageOutbox) -> str | None:
+    return session.scalar(
+        select(MessageOutbox.provider_reference).where(
+            MessageOutbox.challenge_id == event.challenge_id,
+            MessageOutbox.event_type == "challenge_published",
+            MessageOutbox.delivery_status == "sent",
+            MessageOutbox.provider_reference.is_not(None),
+        )
+    )
