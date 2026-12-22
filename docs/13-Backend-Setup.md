@@ -342,3 +342,5 @@ Tests use fakes and do not require a live database, Supabase credentials, or ext
 Revision `0006_questions_and_options` adds Question and QuestionOption persistence, historical class classification, lifecycle/immutability triggers, parent-row locking, deferred answer-set checks, partial uniqueness, RLS, and browser-role denial.
 
 DC-51 adds staff-authenticated question-bank routes through `app.modules.questions`. The module uses the shared request-scoped SQLAlchemy session and stored Admin/Teacher dependencies. Catalog eligibility locks subject, topic, and class before question writes; option replacement commits atomically. Student-safe response schemas are isolated from staff answer-key responses. No migration or new dependency is required.
+
+Revision `0007_challenges` implements the SQLAlchemy `Challenge` model and database-owned lifecycle rules, restrictive group/question/creator FKs, one challenge per group/date, RLS, and browser-role denial. Challenge APIs remain DC-54 scope. Participant snapshots and the transactional outbox remain accepted but unimplemented designs.

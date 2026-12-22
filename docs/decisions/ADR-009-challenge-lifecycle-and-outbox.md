@@ -1,6 +1,6 @@
 # ADR-009: Challenge Lifecycle, Eligibility Snapshot, and Transactional Outbox
 
-- Status: Accepted (DC-52 design; not implemented in the database or application).
+- Status: Accepted (DC-52 design); challenge persistence implemented by DC-53, participant/outbox persistence and application behavior deferred.
 - Date: 2026-12-21
 - Depends on: [ADR-002](ADR-002-messaging-abstraction.md), [ADR-005](ADR-005-core-domain-data-model.md), DC-50 question persistence.
 
@@ -10,7 +10,7 @@ The product requires one manually published question per group per local day, a 
 
 ## Decision
 
-Approve the DC-52 design of three API-owned PostgreSQL tables: `challenges`, `challenge_participants`, and `message_outbox`. Their proposed columns, named constraints/indexes, lifecycle validation, and ERD are documented in [Database Design](../04-Database-Design.md) and [Database ERD](../05-Database-ERD.md). This ADR accepts the design only: no SQLAlchemy models, migrations, tables, APIs, workers, or delivery behavior have been implemented.
+Approve the DC-52 design of three API-owned PostgreSQL tables: `challenges`, `challenge_participants`, and `message_outbox`. Their proposed columns, named constraints/indexes, lifecycle validation, and ERD are documented in [Database Design](../04-Database-Design.md) and [Database ERD](../05-Database-ERD.md). This ADR originally accepted the design only. DC-53 implements the `challenges` SQLAlchemy model and migration `0007_challenges`; participant/outbox tables, APIs, workers, and delivery behavior remain unimplemented.
 
 ### Challenge identity, dates, and lifecycle
 
@@ -19,7 +19,7 @@ Approve the DC-52 design of three API-owned PostgreSQL tables: `challenges`, `ch
 - `Asia/Kolkata` is the application default timezone for the POC. The application writes an explicit IANA timezone on each challenge. The database has no timezone default; offsets are not hard-coded.
 - `challenge_date` is interpreted in that stored timezone and is not recomputed from UTC. `published_at` and `closed_at` are timezone-aware instants. `published_at` is the actual manual publish instant. `closes_at` is the configured deadline and must be after publication. `closed_at` records the actual close instant and cannot precede publication.
 - Lifecycle is `draft → published → closed`, with `draft → cancelled`. Closed and cancelled are terminal. There is no scheduled lifecycle state.
-- Authorized staff may close a published challenge before `closes_at`. Close is idempotent: repeated close requests leave status, `closed_at`, deadline, and participant snapshot unchanged and do not enqueue a second close event.
+- Authorized staff may close a published challenge before `closes_at`. DC-54 implements repeat-close idempotency at the service boundary: a repeated request returns the existing closed challenge without issuing an update, preserving status, `closed_at`, deadline, and participant snapshot and avoiding a second close event. The database trigger rejects updates to terminal rows.
 - Published challenge content and references are immutable except for the close transition and database-maintained `updated_at`.
 
 ### Question and group compatibility
@@ -63,5 +63,5 @@ Approve the DC-52 design of three API-owned PostgreSQL tables: `challenges`, `ch
 
 - Challenge publish is an atomic database operation; external message delivery occurs after commit and is retried independently.
 - The eligible snapshot remains authoritative for response eligibility, while provider poll visibility may be broader for group delivery.
-- The schema and behavior remain proposed until later persistence/API stories implement them through reviewed changes. This accepted ADR creates no tables, models, services, scheduler, Telegram integration, scoring, or frontend behavior.
+- Challenge persistence is implemented by DC-53. Participant/outbox persistence and all runtime behavior require later reviewed stories; this ADR does not implement services, schedulers, Telegram integration, scoring, or frontend behavior.
 - Response, scoring-ledger, provider identity mapping, Telegram updates, and delivery-child designs remain future work.

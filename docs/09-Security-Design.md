@@ -62,3 +62,9 @@ The POC application timezone default is `Asia/Kolkata`; every challenge stores a
 ## Integration database safety
 
 Ordinary PostgreSQL integration tests are opt-in through the PowerShell runner and require the dedicated .env.integration target, exact loopback address/port, role/database, and independently pinned PostgreSQL system identifier. The runner scopes integration variables to test execution and sets destructive opt-in to 0; pytest also requires --run-integration. Migration lifecycle tests are unconditionally skipped and deferred until preflight, recovery, and lock-loss safeguards are complete. No integration path falls back to DAILY_CHALLENGE_DATABASE_URL. Test fixtures use rollback-only transactions; tests that commit create a unique synthetic Auth identity and remove only that identity in finally cleanup.
+
+## Daily challenge persistence
+
+DC-53 implements the API-owned `challenges` table with RLS enabled, no browser policies, and direct `PUBLIC`, `anon`, and `authenticated` privileges revoked. Group, question, and creator profile references are restrictive. Database checks and `trg_challenges_lifecycle_guard` enforce lifecycle timestamps, valid transitions, immutable creator identity, published content/deadline immutability, and terminal closed/cancelled states. Drafts can be cancelled; published challenges can be closed early. The challenge keeps its historical question reference if that question is later archived.
+
+Every challenge stores an explicit timezone identifier; Asia/Kolkata is the POC application default. The database does not provide a timezone default or validate full IANA identifiers. Service/API validation and publication authorization are deferred to DC-54. Participant snapshots and outbox remain accepted, unimplemented designs; no publication service or browser access is introduced by DC-53.

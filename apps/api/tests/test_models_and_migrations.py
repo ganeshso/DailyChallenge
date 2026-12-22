@@ -70,7 +70,7 @@ def test_alembic_configuration_has_no_database_url() -> None:
     baseline = script.get_revision("0001_empty_baseline")
     assert baseline is not None
     assert baseline.down_revision is None
-    assert script.get_heads() == ["0006_questions_and_options"]
+    assert script.get_heads() == ["0007_challenges"]
     assert script.get_revision("0002_user_profiles").down_revision == baseline.revision
     assert (
         script.get_revision("0003_students_and_classes").down_revision
@@ -88,6 +88,38 @@ def test_alembic_configuration_has_no_database_url() -> None:
         script.get_revision("0006_questions_and_options").down_revision
         == "0005_subjects_and_topics"
     )
+    assert (
+        script.get_revision("0007_challenges").down_revision
+        == "0006_questions_and_options"
+    )
+
+
+def test_challenge_model_is_registered_with_approved_constraints() -> None:
+    table = model_registry.metadata.tables["challenges"]
+    assert set(table.c.keys()) == {
+        "id",
+        "learning_group_id",
+        "question_id",
+        "created_by_user_profile_id",
+        "challenge_date",
+        "time_zone",
+        "status",
+        "closes_at",
+        "published_at",
+        "closed_at",
+        "created_at",
+        "updated_at",
+    }
+    assert {constraint.name for constraint in table.constraints} >= {
+        "pk_challenges",
+        "uq_challenges_group_date",
+        "fk_challenges_group",
+        "fk_challenges_question",
+        "fk_challenges_creator",
+        "ck_challenges_status",
+        "ck_challenges_timezone_nonblank",
+        "ck_challenges_lifecycle_timestamps",
+    }
 
 
 def test_schema_filter_allows_only_registered_default_schema_tables() -> None:
@@ -241,8 +273,11 @@ def test_offline_upgrade_and_downgrade_use_application_settings(
         assert "dc_validate_question_option_set" in upgrade_sql
         assert "Question identity and creation time are immutable" in upgrade_sql
         assert "An option cannot change its question" in upgrade_sql
-        assert upgrade_sql.count("ENABLE ROW LEVEL SECURITY") == 11
-        assert upgrade_sql.count("FROM PUBLIC, anon, authenticated") == 5
+        assert "CREATE TABLE public.challenges" in upgrade_sql
+        assert "uq_challenges_group_date" in upgrade_sql
+        assert "trg_challenges_lifecycle_guard" in upgrade_sql
+        assert upgrade_sql.count("ENABLE ROW LEVEL SECURITY") == 12
+        assert upgrade_sql.count("FROM PUBLIC, anon, authenticated") == 6
         assert "FROM PUBLIC, anon, authenticated" in upgrade_sql
         assert "CREATE TABLE auth." not in upgrade_sql
         assert "DROP TABLE auth." not in upgrade_sql
@@ -274,6 +309,9 @@ def test_offline_upgrade_and_downgrade_use_application_settings(
         assert downgrade_sql.index(
             "DROP TABLE public.question_options"
         ) < downgrade_sql.index("DROP TABLE public.questions")
+        assert downgrade_sql.index(
+            "DROP TRIGGER trg_challenges_lifecycle_guard"
+        ) < downgrade_sql.index("DROP TABLE public.challenges")
         assert downgrade_sql.index(
             "DROP TRIGGER trg_question_options_set_check"
         ) < downgrade_sql.index("DROP TABLE public.question_options")

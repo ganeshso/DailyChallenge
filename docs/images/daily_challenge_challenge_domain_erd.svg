@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="1440" height="850" viewBox="0 0 1440 850" role="img" aria-labelledby="title description">
   <title id="title">DC-52 accepted challenge domain design ERD</title>
-  <desc id="description">Implemented reference tables are shown in gray. Accepted but unimplemented DC-52 challenge, participant snapshot, and message outbox designs are shown in blue. Relationships show a group and question referenced by a challenge, student eligibility snapshots, verified staff authorship, and provider-independent outbox events.</desc>
+  <desc id="description">Implemented tables are shown in gray. Accepted but unimplemented participant snapshot and message outbox designs are shown in blue. Relationships show a group and question referenced by a challenge, student eligibility snapshots, verified staff authorship, and provider-independent outbox events.</desc>
   <defs>
     <marker id="arrow" markerWidth="10" markerHeight="8" refX="9" refY="4" orient="auto">
       <path d="M0,0 L10,4 L0,8 z" fill="#536273"/>
@@ -58,7 +58,7 @@
   </g>
 
   <g transform="translate(500 225)">
-    <rect class="proposed" width="425" height="330" rx="10"/>
+    <rect class="implemented" width="425" height="330" rx="10"/>
     <text x="18" y="30" class="box-title">challenges · accepted design</text>
     <text x="18" y="62" class="field">id uuid PK</text>
     <text x="18" y="84" class="field">learning_group_id, question_id uuid FK</text>
