@@ -1,6 +1,6 @@
 # Core Domain Database ERD
 
-This diagram shows implemented application tables, including DC-53 challenges, alongside the accepted but unimplemented participant snapshot and outbox designs. DC-42 implements profiles and role assignments; DC-44 implements students and academic classes; DC-46 implements learning groups and memberships; DC-48 implements subjects, topics, and grade applicability; DC-50 implements questions and options. `CHALLENGES` is implemented in revision `0007_challenges`; `DESIGN_CHALLENGE_PARTICIPANTS` and `DESIGN_MESSAGE_OUTBOX` remain accepted design entities and do not exist in the database. `auth_users` represents the externally managed Supabase `auth.users` table. Column types and constraints are detailed in [Database Design](04-Database-Design.md).
+This diagram shows implemented application tables, including DC-53 challenges and DC-55 participant snapshots, alongside the accepted but unimplemented outbox design. `CHALLENGES` is implemented in revision `0007_challenges`; `CHALLENGE_PARTICIPANTS` is implemented in `0008_challenge_participants`; `MESSAGE_OUTBOX` remains an accepted design entity. `auth_users` represents the externally managed Supabase `auth.users` table. Column types and constraints are detailed in [Database Design](04-Database-Design.md).
 
 ```mermaid
 erDiagram
@@ -22,8 +22,8 @@ erDiagram
     LEARNING_GROUPS ||--o{ CHALLENGES : "one per local date"
     QUESTIONS ||--o{ CHALLENGES : "immutable approved reference"
     USER_PROFILES ||--o{ CHALLENGES : "created by verified staff"
-    CHALLENGES ||--o{ DESIGN_CHALLENGE_PARTICIPANTS : "snapshots on publish"
-    STUDENTS ||--o{ DESIGN_CHALLENGE_PARTICIPANTS : "eligible student snapshot"
+    CHALLENGES ||--o{ CHALLENGE_PARTICIPANTS : "snapshots on publish"
+    STUDENTS ||--o{ CHALLENGE_PARTICIPANTS : "eligible student snapshot"
     CHALLENGES ||--o{ DESIGN_MESSAGE_OUTBOX : "queues provider-neutral event"
 
     AUTH_USERS {
@@ -133,7 +133,7 @@ erDiagram
         timestamptz created_at
         timestamptz updated_at
     }
-    DESIGN_CHALLENGE_PARTICIPANTS {
+    CHALLENGE_PARTICIPANTS {
         uuid challenge_id PK, FK
         uuid student_id PK, FK
         varchar display_name_snapshot
@@ -165,11 +165,11 @@ erDiagram
 - `GROUP_MEMBERSHIPS` is an entity because each row represents a distinct membership period. A partial unique index on active memberships prevents duplicate current group/student links while preserving prior periods.
 - The unique key labels on subject/topic names represent functional unique indexes on normalized lowercase values; for topics, the subject ID is part of the index. The `QUESTION_OPTIONS.display_order` unique key is composite with `question_id`.
 - The diagram shows the question-option relationship, but draft questions may temporarily have no options. Option writes and status changes lock their question row; a deferred database constraint trigger requires at least two options and exactly one correct option before an in-review/published question transaction commits. `is_correct` is never included in student response schemas.
-- `CHALLENGES` is implemented by DC-53. `DESIGN_CHALLENGE_PARTICIPANTS` and `DESIGN_MESSAGE_OUTBOX` remain accepted design only and are not implemented tables. The composite participant key makes each student's publication-time eligibility unique. Outbox delivery state is independent from challenge lifecycle state. For mixed-grade groups, the selected question's grade limits eligibility to matching active students; snapshots control response eligibility but cannot guarantee provider-level poll visibility restriction.
+- `CHALLENGES` is implemented by DC-53 and `CHALLENGE_PARTICIPANTS` by DC-55. `DESIGN_MESSAGE_OUTBOX` remains accepted design only. The composite participant key makes each student's publication-time eligibility unique. The database requires at least one participant row for publication and prevents participant mutation; the service compares the staged IDs with the full eligible roster. Outbox delivery state is independent from challenge lifecycle state. For mixed-grade groups, the selected question's grade limits eligibility to matching active students; snapshots control response eligibility but cannot guarantee provider-level poll visibility restriction.
 
 ## Visual ERD
 
-![DC-53 challenge persistence with accepted participant and outbox designs](images/daily_challenge_challenge_domain_erd.svg)
+![DC-55 challenge and participant persistence with accepted outbox design](images/daily_challenge_challenge_domain_erd.svg)
 
 [View scalable challenge domain ERD](images/daily_challenge_challenge_domain_erd.svg)
 

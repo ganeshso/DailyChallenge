@@ -1,6 +1,7 @@
 """Database-free challenge schema, API routing, authorization, and safeguards."""
 
 from datetime import UTC, date, datetime, timedelta
+from types import SimpleNamespace
 from unittest.mock import Mock
 from uuid import uuid4
 from zoneinfo import ZoneInfo
@@ -206,16 +207,17 @@ def test_publication_preflight_fails_closed_without_mutating_challenge(
     monkeypatch.setattr(
         services,
         "_lock_publication_context",
-        lambda *args, **kwargs: (group, question),
+        lambda *args, **kwargs: SimpleNamespace(
+            group=group,
+            question=question,
+            eligible_students=[object()],
+            academic_class=object(),
+        ),
     )
     monkeypatch.setattr(
         services.question_repository, "get_question", lambda *args, **kwargs: question
     )
-    monkeypatch.setattr(
-        repository, "lock_eligible_students", lambda *args, **kwargs: []
-    )
     monkeypatch.setattr(services, "_require_compatible_class", lambda *args: None)
-    monkeypatch.setattr(repository, "eligible_student_count", lambda *args, **kwargs: 2)
 
     with pytest.raises(HTTPException) as error:
         services.publish_challenge(
@@ -250,16 +252,17 @@ def test_publication_rejects_empty_eligibility_before_fail_closed_boundary(
     monkeypatch.setattr(
         services,
         "_lock_publication_context",
-        lambda *args, **kwargs: (group, question),
+        lambda *args, **kwargs: SimpleNamespace(
+            group=group,
+            question=question,
+            eligible_students=[],
+            academic_class=object(),
+        ),
     )
     monkeypatch.setattr(
         services.question_repository, "get_question", lambda *args, **kwargs: question
     )
-    monkeypatch.setattr(
-        repository, "lock_eligible_students", lambda *args, **kwargs: []
-    )
     monkeypatch.setattr(services, "_require_compatible_class", lambda *args: None)
-    monkeypatch.setattr(repository, "eligible_student_count", lambda *args, **kwargs: 0)
 
     with pytest.raises(HTTPException) as error:
         services.publish_challenge(

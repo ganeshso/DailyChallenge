@@ -108,7 +108,7 @@ def test_dc50_migration_persists_and_alembic_check_is_clean(
         MigrationContext.configure(
             integration_session.connection()
         ).get_current_revision()
-        == "0007_challenges"
+        == "0008_challenge_participants"
     )
     verify_integration_lock(integration_lock)
     with migrated_integration_engine.connect() as connection:
