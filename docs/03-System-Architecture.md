@@ -24,7 +24,7 @@ The agreed core database model is documented in [Database Design](04-Database-De
 
 ## Messaging boundary
 
-Challenge and scoring services must not call Telegram SDK methods directly. They should depend on a messaging-provider interface so another provider can be added without changing core business logic.
+Challenge and scoring services must not call Telegram SDK methods directly. DC-56 adds `app.modules.messaging.provider.MessagingProvider`, a provider-independent asynchronous interface for poll publication/closure and group/private messages. Pydantic request/result contracts carry logical application IDs and opaque provider references. The poll contract explicitly permits student-visible content and rejects additional top-level or option fields, including answer-key metadata. A deterministic, in-memory fake supports unit tests; it is not wired as a production provider. Controlled errors distinguish safe transient/rate-limit retries from permanent/configuration failures and ambiguous delivery outcomes. DC-57 will provide explicit wiring and transactional outbox integration; no live adapter, worker, or retry scheduler is included here.
 
 ## Background work
 
