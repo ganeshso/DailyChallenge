@@ -14,6 +14,7 @@ class MessagingErrorCode(StrEnum):
     UNKNOWN_POLL_REFERENCE = "unknown_poll_reference"
     POLL_CHALLENGE_MISMATCH = "poll_challenge_mismatch"
     INVALID_OUTBOX_PAYLOAD = "invalid_outbox_payload"
+    STALE_PUBLICATION = "stale_publication"
 
 
 _SAFE_MESSAGES = {
@@ -37,6 +38,9 @@ _SAFE_MESSAGES = {
     ),
     MessagingErrorCode.INVALID_OUTBOX_PAYLOAD: (
         "Persisted messaging event payload is invalid."
+    ),
+    MessagingErrorCode.STALE_PUBLICATION: (
+        "Challenge publication is no longer eligible for delivery."
     ),
 }
 

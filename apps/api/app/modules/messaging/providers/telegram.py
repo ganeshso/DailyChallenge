@@ -50,6 +50,8 @@ class _PollReference:
 class TelegramMessagingProvider:
     """Send polls and messages using an approved Telegram destination."""
 
+    requires_locked_publication_dispatch = True
+
     def __init__(
         self,
         settings: Settings,
@@ -117,10 +119,18 @@ class TelegramMessagingProvider:
         )
         return ClosePollResult(poll_reference=request.poll_reference)
 
-    async def send_group_message(self, request: GroupMessageRequest) -> MessageResult:
+    async def send_group_message(
+        self,
+        request: GroupMessageRequest,
+        *,
+        dispatch_context: TelegramDispatchContext | None = None,
+    ) -> MessageResult:
         await asyncio.to_thread(self._client.ensure_configured)
         chat_id = await asyncio.to_thread(
-            self._destination, request.learning_group_id, request.challenge_id, None
+            self._destination,
+            request.learning_group_id,
+            request.challenge_id,
+            dispatch_context,
         )
         if len(request.text) > 4096:
             raise MessagingProviderError(MessagingErrorCode.PERMANENT_FAILURE)
