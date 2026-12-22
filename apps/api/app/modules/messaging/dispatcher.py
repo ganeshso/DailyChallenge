@@ -5,6 +5,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 from uuid import UUID
 
+from pydantic import ValidationError
 from sqlalchemy import select
 from sqlalchemy.orm import Session, sessionmaker
 
@@ -71,7 +72,16 @@ def dispatch_outbox_events(
 
     for event in claimed:
         try:
-            result = _deliver(provider, event)
+            operation, request = _prepare_delivery(event)
+        except (ValidationError, ValueError):
+            _record_failure(
+                session_factory,
+                event.id,
+                MessagingProviderError(MessagingErrorCode.INVALID_OUTBOX_PAYLOAD),
+            )
+            continue
+        try:
+            result = _deliver(provider, operation, request)
         except MessagingProviderError as error:
             _record_failure(session_factory, event.id, error)
         else:
@@ -79,15 +89,13 @@ def dispatch_outbox_events(
     return len(claimed)
 
 
-def _deliver(
-    provider: MessagingProvider, event: _ClaimedEvent
-) -> PublishPollResult | MessageResult | None:
+def _prepare_delivery(
+    event: _ClaimedEvent,
+) -> tuple[str, PublishPollRequest | GroupMessageRequest | ClosePollRequest]:
     if event.event_type == "challenge_published":
-        request = PublishPollRequest.model_validate(event.payload)
-        return _run_provider(provider.publish_poll(request))
+        return "publish_poll", PublishPollRequest.model_validate(event.payload)
     if event.event_type == "threshold_reached":
-        request = GroupMessageRequest.model_validate(event.payload)
-        return _run_provider(provider.send_group_message(request))
+        return "send_group_message", GroupMessageRequest.model_validate(event.payload)
     if event.event_type == "challenge_closed":
         if event.poll_reference is None:
             raise MessagingProviderError(MessagingErrorCode.UNKNOWN_POLL_REFERENCE)
@@ -96,9 +104,21 @@ def _deliver(
             poll_reference=event.poll_reference,
             idempotency_key=event.idempotency_key,
         )
-        _run_provider(provider.close_poll(request))
-        return None
+        return "close_poll", request
     raise ValueError("Unsupported outbox event type.")
+
+
+def _deliver(
+    provider: MessagingProvider,
+    operation: str,
+    request: PublishPollRequest | GroupMessageRequest | ClosePollRequest,
+) -> PublishPollResult | MessageResult | None:
+    if operation == "publish_poll":
+        return _run_provider(provider.publish_poll(request))  # type: ignore[arg-type]
+    if operation == "send_group_message":
+        return _run_provider(provider.send_group_message(request))  # type: ignore[arg-type]
+    _run_provider(provider.close_poll(request))  # type: ignore[arg-type]
+    return None
 
 
 def _run_provider(awaitable: Any) -> Any:

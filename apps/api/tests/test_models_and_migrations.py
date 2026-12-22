@@ -70,7 +70,7 @@ def test_alembic_configuration_has_no_database_url() -> None:
     baseline = script.get_revision("0001_empty_baseline")
     assert baseline is not None
     assert baseline.down_revision is None
-    assert script.get_heads() == ["0009_message_outbox"]
+    assert script.get_heads() == ["0010_outbox_refs"]
     assert script.get_revision("0002_user_profiles").down_revision == baseline.revision
     assert (
         script.get_revision("0003_students_and_classes").down_revision
@@ -99,6 +99,9 @@ def test_alembic_configuration_has_no_database_url() -> None:
     assert (
         script.get_revision("0009_message_outbox").down_revision
         == "0008_challenge_participants"
+    )
+    assert (
+        script.get_revision("0010_outbox_refs").down_revision == "0009_message_outbox"
     )
 
 
@@ -130,6 +133,8 @@ def test_message_outbox_model_has_approved_identity_and_delivery_fields() -> Non
         "ck_message_outbox_attempt_count",
         "ck_message_outbox_payload_object",
         "ck_message_outbox_timestamps",
+        "ck_message_outbox_provider_reference_nonblank",
+        "ck_message_outbox_published_sent_reference",
     }
 
 

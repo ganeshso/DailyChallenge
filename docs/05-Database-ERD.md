@@ -1,6 +1,6 @@
 # Core Domain Database ERD
 
-This diagram shows implemented application tables, including DC-53 challenges, DC-55 participant snapshots, and the DC-57 outbox. `CHALLENGES` is implemented in revision `0007_challenges`; `CHALLENGE_PARTICIPANTS` is implemented in `0008_challenge_participants`; `MESSAGE_OUTBOX` is implemented in `0009_message_outbox`. `auth_users` represents the externally managed Supabase `auth.users` table. Column types and constraints are detailed in [Database Design](04-Database-Design.md).
+This diagram shows implemented application tables, including DC-53 challenges, DC-55 participant snapshots, and the DC-57 outbox. `CHALLENGES` is implemented in revision `0007_challenges`; `CHALLENGE_PARTICIPANTS` is implemented in `0008_challenge_participants`; `MESSAGE_OUTBOX` is implemented in `0009_message_outbox` and its provider-reference checks are added in `0010_outbox_refs`. `auth_users` represents the externally managed Supabase `auth.users` table. Column types and constraints are detailed in [Database Design](04-Database-Design.md).
 
 ```mermaid
 erDiagram

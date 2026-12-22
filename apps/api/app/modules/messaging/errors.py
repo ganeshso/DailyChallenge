@@ -13,6 +13,7 @@ class MessagingErrorCode(StrEnum):
     IDEMPOTENCY_CONFLICT = "idempotency_conflict"
     UNKNOWN_POLL_REFERENCE = "unknown_poll_reference"
     POLL_CHALLENGE_MISMATCH = "poll_challenge_mismatch"
+    INVALID_OUTBOX_PAYLOAD = "invalid_outbox_payload"
 
 
 _SAFE_MESSAGES = {
@@ -33,6 +34,9 @@ _SAFE_MESSAGES = {
     ),
     MessagingErrorCode.POLL_CHALLENGE_MISMATCH: (
         "Poll reference does not belong to this challenge."
+    ),
+    MessagingErrorCode.INVALID_OUTBOX_PAYLOAD: (
+        "Persisted messaging event payload is invalid."
     ),
 }
 

@@ -52,6 +52,16 @@ class MessageOutbox(Base):
             "(delivery_status = 'sent') = (sent_at IS NOT NULL)",
             name="ck_message_outbox_timestamps",
         ),
+        CheckConstraint(
+            "provider_reference IS NULL OR length(btrim(provider_reference)) > 0",
+            name="ck_message_outbox_provider_reference_nonblank",
+        ),
+        CheckConstraint(
+            "event_type <> 'challenge_published' OR delivery_status <> 'sent' OR "
+            "(provider_reference IS NOT NULL AND "
+            "length(btrim(provider_reference)) > 0)",
+            name="ck_message_outbox_published_sent_reference",
+        ),
         Index(
             "ix_message_outbox_due",
             "delivery_status",
