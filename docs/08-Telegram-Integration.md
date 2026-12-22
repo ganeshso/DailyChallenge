@@ -2,7 +2,7 @@
 
 ## Status and scope
 
-DC-56 implements the provider-independent `MessagingProvider` contracts. DC-57 implements the transactional outbox and manually invoked dispatcher. DC-58 proposes the Telegram adapter, secure configuration, and Admin-approved group mapping. DC-59 implements disabled-by-default bot settings and an explicitly invoked `getMe` connectivity check with a minimal HTTPS transport. Poll/group delivery, group mapping, webhook, scheduler, and full provider remain unimplemented.
+DC-56 implements the provider-independent `MessagingProvider` contracts. DC-57 implements the transactional outbox and manually invoked dispatcher. DC-58 records Telegram adapter and mapping decisions. DC-59 implements disabled-by-default bot settings and `getMe`; DC-60 implements Admin-approved group mapping and `getChat`/`getChatMember` verification. Poll delivery, closure, webhook, scheduler, and full provider remain unimplemented.
 
 Regular Poll mode is the only challenge poll mode for Sprint 5. Telegram Quiz mode is a possible future enhancement for standalone practice and assessments, with a separate product and privacy review. Do not send correctness identifiers or explanations to Telegram for Sprint 5 challenges.
 
@@ -30,7 +30,7 @@ graph LR
     Dispatcher -->|claim and commit first| Provider[MessagingProvider]
     Provider --> Adapter[TelegramMessagingProvider - proposed]
     Adapter --> MappingRepo[Telegram mapping repository - proposed]
-    MappingRepo --> Mapping[(telegram_group_mappings - proposed)]
+    MappingRepo --> Mapping[(telegram_group_mappings - implemented DC-60)]
     Adapter -->|HTTPS with Bot API token| BotAPI[Telegram Bot API]
     BotAPI -->|Message and poll identifiers| Adapter
     Adapter -->|versioned opaque reference| Dispatcher
@@ -83,9 +83,11 @@ Connectivity validation is the explicit `uv run python -m app.modules.messaging.
 
 Admins can confirm, deactivate, and change mappings. Teachers can view mapping status only for owned learning groups; they cannot approve or redirect one. Students and unauthenticated callers cannot manage or read mappings. Every route must use a verified Supabase JWT, active profile, stored role, and resource-level authorization.
 
-### Proposed schema
+### Implemented schema and management API
 
-The complete proposed table and ERD are in [Database Design](04-Database-Design.md) and [Database ERD](05-Database-ERD.md). The table is messaging-owned and includes a UUID primary key, restrictive FK to `learning_groups`, unique internal group and Telegram chat IDs, signed 64-bit Telegram chat ID, active/inactive status, confirming Admin profile FK, and created/updated audit timestamps. Enable RLS, add no browser policies, and revoke direct `PUBLIC`, `anon`, and `authenticated` privileges. DC-58 does not create a SQLAlchemy model or migration.
+The implemented mapping table and ERD are in [Database Design](04-Database-Design.md) and [Database ERD](05-Database-ERD.md). Revision `0011_telegram_group_mappings` stores a UUID, restrictive group and registering-profile FKs, unique internal group and Telegram chat IDs, signed 64-bit chat ID, active/inactive status and audit timestamps. It enables RLS, adds no browser policies, revokes direct browser-role grants, and applies the audit trigger.
+
+DC-60 exposes Admin-only PUT/DELETE and Admin or owner-Teacher GET at `/api/v1/groups/{group_id}/telegram-mapping`. The PUT body accepts only `telegram_chat_id`; the API rejects zero, booleans and values outside signed BIGINT before calling Telegram. It verifies the bot identity, returned chat ID, group/supergroup type, bot membership and effective poll permission. Administrator/creator membership is accepted; ordinary members require chat-level poll permission; restricted members must still be present and have poll permission. Unknown states fail closed. Network calls complete before the database write transaction; the service then locks group, mapping, publication rows and rejects stale source state or unresolved publication work. A bot's membership does not prove Teacher ownership. Telegram permissions can change later; a future dispatcher must check current sendPoll permission again.
 
 ### Mapping changes and event routing
 

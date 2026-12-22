@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="1440" height="1020" viewBox="0 0 1440 1020" role="img" aria-labelledby="title description">
   <title id="title">DC-57 and DC-58 challenge domain ERD</title>
-  <desc id="description">Implemented challenge, participant snapshot, and message outbox tables are shown in gray. The proposed Telegram group mapping is shown in blue.</desc>
+  <desc id="description">Implemented challenge, participant snapshot, message outbox, and Telegram mapping tables are shown in gray.</desc>
   <defs>
     <marker id="arrow" markerWidth="10" markerHeight="8" refX="9" refY="4" orient="auto">
       <path d="M0,0 L10,4 L0,8 z" fill="#536273"/>
@@ -19,7 +19,7 @@
   </defs>
   <rect width="1440" height="1020" fill="#ffffff"/>
   <text x="48" y="48" class="title">Challenge domain ERD — DC-57 implementation, DC-58 design</text>
-  <text x="48" y="76" class="subtitle">Gray = implemented tables · Blue = proposed Telegram mapping (no model or migration)</text>
+  <text x="48" y="76" class="subtitle">Gray = implemented application tables, including DC-60 Telegram mapping</text>
 
   <!-- Relationships are routed behind the table boxes. -->
   <path class="rel" d="M365 235 C420 235 445 315 500 315"/>
@@ -119,13 +119,13 @@
     <text x="18" y="116" class="note">API derives challenge creator from verified profile.</text>
   </g>
   <g transform="translate(1045 800)">
-    <rect class="proposed" width="350" height="190" rx="10"/>
+    <rect class="implemented" width="350" height="190" rx="10"/>
     <text x="18" y="30" class="box-title">telegram_group_mappings</text>
     <text x="18" y="62" class="field">id uuid PK</text>
     <text x="18" y="84" class="field">learning_group_id uuid FK UNIQUE</text>
     <text x="18" y="106" class="field">telegram_chat_id bigint UNIQUE</text>
     <text x="18" y="128" class="field">registration_status text</text>
     <text x="18" y="150" class="field">registered_by_user_profile_id uuid FK</text>
-    <text x="18" y="176" class="note">DC-58 proposal; no migration.</text>
+    <text x="18" y="176" class="note">DC-60 · revision 0011</text>
   </g>
 </svg>

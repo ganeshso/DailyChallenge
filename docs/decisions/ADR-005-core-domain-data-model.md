@@ -74,7 +74,7 @@ Revision `0006_questions_and_options` implements the approved question-bank tabl
 
 ### DC-52 accepted challenge-domain design
 
-[ADR-009](ADR-009-challenge-lifecycle-and-outbox.md) records the implemented challenge, publication-time participant snapshot, and provider-independent outbox tables without modifying this ADR's implemented entity list. DC-58's Telegram group mapping remains a proposed messaging-owned table, not an implemented core entity. For a mixed-grade group, one grade-specific question is eligible only for active students at that grade; eligibility is recalculated at publication and snapshotted. The snapshot constrains future responses but cannot guarantee that a group messaging provider restricts poll visibility.
+[ADR-009](ADR-009-challenge-lifecycle-and-outbox.md) records the implemented challenge, publication-time participant snapshot, and provider-independent outbox tables without modifying this ADR's implemented core entity list. DC-60 implements the Telegram group mapping as a messaging-owned table, outside the core domain model. For a mixed-grade group, one grade-specific question is eligible only for active students at that grade; eligibility is recalculated at publication and snapshotted. The snapshot constrains future responses but cannot guarantee that a group messaging provider restricts poll visibility.
 
 ## Security and privacy implications
 

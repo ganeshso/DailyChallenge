@@ -36,7 +36,7 @@ graph LR
     Dispatcher -->|claim, commit, then call| Contract[MessagingProvider]
     Contract --> TelegramAdapter[TelegramMessagingProvider]
     TelegramAdapter --> MappingRepo[Telegram group mapping repository]
-    MappingRepo --> MappingDB[(telegram_group_mappings - proposed)]
+    MappingRepo --> MappingDB[(telegram_group_mappings - DC-60)]
     TelegramAdapter -->|HTTPS Bot API| Telegram[Telegram Bot API]
     Telegram -->|Message and poll identifiers| TelegramAdapter
     TelegramAdapter -->|opaque provider reference| Dispatcher

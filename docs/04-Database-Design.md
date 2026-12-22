@@ -44,7 +44,7 @@ Rows involving `challenges`, `challenge_participants`, and `message_outbox` desc
 | `challenges` → `challenge_participants` | 1 → many | Publication snapshots each eligible student once; snapshots are retained. |
 | `students` → `challenge_participants` | 1 → many | Student identity is retained by a restrictive FK and minimal display/grade snapshots. |
 | **Implemented DC-57:** `challenges` → `message_outbox` | 1 → many | Lifecycle events enqueue provider-independent deliveries in the same transaction. |
-| **Proposed DC-58:** `learning_groups` → `telegram_group_mappings` | 1 → 0..1 | An Admin-confirmed destination maps one internal group to one Telegram chat; no model or migration exists yet. |
+| **Implemented DC-60:** `learning_groups` → `telegram_group_mappings` | 1 → 0..1 | An Admin-confirmed destination maps one internal group to one Telegram chat. |
 
 ## Table definitions
 
@@ -348,7 +348,7 @@ For mixed-grade groups, the one question's grade determines eligibility: only ac
 
 DC-34 defined the original nine entities above. DC-52 accepted the design for `challenges`, `challenge_participants`, and `message_outbox`; DC-53, DC-55, and DC-57 implement those tables. Challenge responses, badges, student badges, point transactions, provider identity mappings, Telegram updates, and an auditable scoring ledger remain deferred. The participant composite key is the eligibility boundary for future responses; scoring must use an auditable ledger in its own story.
 
-### Proposed `telegram_group_mappings` (DC-58 design only; no migration)
+### `telegram_group_mappings` (DC-60)
 
 One administrator-approved mapping connects one internal learning group to one Telegram group or supergroup. Telegram identifiers stay in this messaging-owned table and in the provider-specific opaque poll reference; they do not enter challenge services or the provider-neutral publication payload.
 
@@ -362,7 +362,7 @@ One administrator-approved mapping connects one internal learning group to one T
 | `created_at` | `timestamptz` | No | `now()` | Audit timestamp |
 | `updated_at` | `timestamptz` | No | `now()` | Shared update trigger |
 
-Proposed named constraints are `pk_telegram_group_mappings`, `fk_telegram_group_mappings_group`, `fk_telegram_group_mappings_registered_by`, `uq_telegram_group_mappings_learning_group`, `uq_telegram_group_mappings_telegram_chat`, and `ck_telegram_group_mappings_status`. The unique learning-group and chat constraints supply lookup indexes; add `ix_telegram_group_mappings_registered_by` for profile-reference checks. Enable RLS and revoke direct `PUBLIC`, `anon`, and `authenticated` privileges without browser policies. Application services enforce Admin mapping management and Teacher read access only for owned groups.
+Revision `0011_telegram_group_mappings` implements this table with named restrictive FKs, one-to-one unique constraints, status check and registering-profile index. It enables RLS, creates no browser policies, revokes direct `PUBLIC`, `anon`, and `authenticated` privileges, and installs the standard immutable-creation/update-time audit trigger. Application services enforce Admin mapping management and Teacher read access only for owned groups. Mapping changes lock group, mapping, then unresolved publication rows and are rejected while publication is pending, processing, or failed with an unknown delivery outcome. Historical provider references remain unchanged.
 
 Teachers may identify a destination and add the bot, but only an authenticated Admin can independently confirm and manage the mapping. The server verifies the chat is a group/supergroup, calls `getMe` and `getChatMember` to validate the configured bot's identity and membership, and checks that bot permissions allow sending polls. Bot membership alone is not proof that the chat belongs to a Teacher's learning group.
 

@@ -1,5 +1,13 @@
 # API Documentation
 
+## Telegram group mappings (DC-60)
+
+- `GET /api/v1/groups/{group_id}/telegram-mapping`: Admins may read any mapping; Teachers may read only an owned group's mapping. Missing groups/mappings follow the group API's 404 behavior.
+- `PUT /api/v1/groups/{group_id}/telegram-mapping`: Admin only. Body is exactly `{ "telegram_chat_id": <signed int64> }`; the server verifies bot identity, group type, membership and poll permission before storing or reactivating the mapping.
+- `DELETE /api/v1/groups/{group_id}/telegram-mapping`: Admin only; soft-deactivates while preserving the row and historical references.
+
+Mapping writes return 409 for stale concurrent state, duplicate destinations or unresolved publication work. Telegram verification failures return sanitized 422 responses. This API does not publish or close polls.
+
 API version prefix: `/api/v1`
 
 Endpoint groups:

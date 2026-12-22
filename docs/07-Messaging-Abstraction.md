@@ -20,4 +20,4 @@ The dispatcher claims due rows with `FOR UPDATE SKIP LOCKED`, commits claims bef
 
 ## Deferred work
 
-The full Telegram adapter, approved group mappings, poll delivery/closure, inbound vote processing, threshold evaluation, and explanation delivery remain unimplemented. DC-59 adds disabled-by-default bot configuration and an explicit connectivity check but does not wire Telegram as a messaging provider. Quiz-mode polls are a possible future standalone practice/assessment feature; Sprint 5 uses regular polls. See [Telegram Integration](08-Telegram-Integration.md).
+DC-60 implements approved Telegram group mappings. The full Telegram adapter, poll delivery/closure, inbound vote processing, threshold evaluation, and explanation delivery remain unimplemented. DC-59 adds disabled-by-default bot configuration and an explicit connectivity check; DC-60 adds destination verification but does not wire Telegram as a messaging provider. Quiz-mode polls are a possible future standalone practice/assessment feature; Sprint 5 uses regular polls. See [Telegram Integration](08-Telegram-Integration.md).
