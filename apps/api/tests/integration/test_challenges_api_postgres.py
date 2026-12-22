@@ -2,7 +2,7 @@
 
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
-from threading import Barrier
+from threading import Barrier, Event
 from uuid import uuid4
 from zoneinfo import ZoneInfo
 
@@ -12,8 +12,9 @@ from sqlalchemy import text
 from sqlalchemy.orm import Session
 
 from app.modules.challenges import services
+from app.modules.challenges.models import Challenge
 from app.modules.challenges.schemas import ChallengeCreate, ChallengeUpdate
-from app.modules.groups.services import remove_member
+from app.modules.groups.services import add_member, remove_member
 from app.modules.questions.models import Question
 from app.modules.users.models import ApplicationRole, UserProfile
 from app.modules.users.services import ActiveUserProfile
@@ -268,12 +269,12 @@ def test_publication_roster_locks_follow_membership_order_concurrently(
         start.wait(timeout=3)
         with Session(migrated_integration_engine) as session:
             try:
-                group, _, students, locked_class = services._lock_publication_context(
+                context = services._lock_publication_context(
                     session, current, group_id=group_id, question_id=question.id
                 )
-                assert group.id == group_id
-                assert len(students) <= 1
-                assert locked_class.id == class_id
+                assert context.group.id == group_id
+                assert len(context.eligible_students) <= 1
+                assert context.academic_class.id == class_id
             except HTTPException as error:
                 assert error.status_code == 409
 
@@ -291,6 +292,112 @@ def test_publication_roster_locks_follow_membership_order_concurrently(
     finally:
         _cleanup_roster_context(
             migrated_integration_engine, identity, group_id, student_id
+        )
+
+
+def test_concurrent_membership_addition_rejects_stale_publication_roster(
+    integration_session: Session,
+    migrated_integration_engine,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An add between candidate read and group lock returns 409 without a snapshot."""
+    identity, group_id, class_id, existing_student_id = _committed_roster_context(
+        migrated_integration_engine
+    )
+    with migrated_integration_engine.begin() as connection:
+        added_student_id = connection.execute(
+            text(
+                "INSERT INTO students(display_name,academic_class_id) "
+                "VALUES ('DC-55 concurrently added',:class) RETURNING id"
+            ),
+            {"class": class_id},
+        ).scalar_one()
+
+    current = ActiveUserProfile(
+        profile=UserProfile(
+            id=identity, display_name="DC-55 membership race", account_status="active"
+        ),
+        roles=frozenset({ApplicationRole.TEACHER}),
+    )
+    question = Question(
+        id=uuid4(),
+        topic_id=uuid4(),
+        academic_class_id=class_id,
+        question_text="DC-55 concurrent roster question",
+        difficulty="easy",
+        status="published",
+    )
+    monkeypatch.setattr(
+        services.question_repository,
+        "get_question",
+        lambda *args, **kwargs: question,
+    )
+    monkeypatch.setattr(
+        services,
+        "_require_published_question",
+        lambda *args, **kwargs: question,
+    )
+    local_now = datetime.now(ZoneInfo("Asia/Kolkata"))
+    challenge = Challenge(
+        id=uuid4(),
+        learning_group_id=group_id,
+        question_id=question.id,
+        created_by_user_profile_id=identity,
+        challenge_date=local_now.date(),
+        time_zone="Asia/Kolkata",
+        closes_at=local_now.replace(hour=23, minute=59, second=59, microsecond=0),
+    )
+    monkeypatch.setattr(
+        services.repository,
+        "get_challenge",
+        lambda *args, **kwargs: challenge,
+    )
+
+    candidate_read = Event()
+    membership_added = Event()
+    lock_candidate_students = services.repository.lock_students_by_ids
+
+    def pause_after_candidate_read(session, candidate_ids):
+        assert candidate_ids == [existing_student_id]
+        candidate_read.set()
+        assert membership_added.wait(timeout=8)
+        return lock_candidate_students(session, candidate_ids)
+
+    monkeypatch.setattr(
+        services.repository, "lock_students_by_ids", pause_after_candidate_read
+    )
+
+    def add_member_concurrently() -> None:
+        assert candidate_read.wait(timeout=8)
+        try:
+            with Session(migrated_integration_engine) as membership_session:
+                add_member(membership_session, current, group_id, added_student_id)
+        finally:
+            membership_added.set()
+
+    try:
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            membership_update = executor.submit(add_member_concurrently)
+            with pytest.raises(HTTPException) as stale_roster:
+                services.publish_challenge(integration_session, current, challenge.id)
+            membership_update.result(timeout=8)
+        assert stale_roster.value.status_code == 409
+        with Session(migrated_integration_engine) as verify_session:
+            persisted_count = verify_session.execute(
+                text(
+                    "SELECT count(*) FROM challenge_participants "
+                    "WHERE challenge_id=:challenge"
+                ),
+                {"challenge": challenge.id},
+            ).scalar_one()
+        assert persisted_count == 0
+    finally:
+        _cleanup_roster_context(
+            migrated_integration_engine,
+            identity,
+            group_id,
+            existing_student_id,
+            extra_student_ids=[added_student_id],
         )
 
 
@@ -344,15 +451,19 @@ def _committed_roster_context(engine):
     return identity, group_id, class_id, student_id
 
 
-def _cleanup_roster_context(engine, identity, group_id, student_id) -> None:
+def _cleanup_roster_context(
+    engine, identity, group_id, student_id, *, extra_student_ids=()
+) -> None:
     with engine.begin() as connection:
         connection.execute(
-            text("DELETE FROM group_memberships WHERE student_id=:id"),
-            {"id": student_id},
+            text("DELETE FROM group_memberships WHERE learning_group_id=:group"),
+            {"group": group_id},
         )
-        connection.execute(
-            text("DELETE FROM students WHERE id=:id"), {"id": student_id}
-        )
+        for cleanup_student_id in (student_id, *extra_student_ids):
+            connection.execute(
+                text("DELETE FROM students WHERE id=:id"),
+                {"id": cleanup_student_id},
+            )
         connection.execute(
             text("DELETE FROM learning_groups WHERE id=:id"), {"id": group_id}
         )

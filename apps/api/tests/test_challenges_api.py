@@ -1,6 +1,7 @@
 """Database-free challenge schema, API routing, authorization, and safeguards."""
 
 from datetime import UTC, date, datetime, timedelta
+from types import SimpleNamespace
 from unittest.mock import Mock
 from uuid import uuid4
 from zoneinfo import ZoneInfo
@@ -206,7 +207,12 @@ def test_publication_preflight_fails_closed_without_mutating_challenge(
     monkeypatch.setattr(
         services,
         "_lock_publication_context",
-        lambda *args, **kwargs: (group, question, [object()], object()),
+        lambda *args, **kwargs: SimpleNamespace(
+            group=group,
+            question=question,
+            eligible_students=[object()],
+            academic_class=object(),
+        ),
     )
     monkeypatch.setattr(
         services.question_repository, "get_question", lambda *args, **kwargs: question
@@ -246,7 +252,12 @@ def test_publication_rejects_empty_eligibility_before_fail_closed_boundary(
     monkeypatch.setattr(
         services,
         "_lock_publication_context",
-        lambda *args, **kwargs: (group, question, [], object()),
+        lambda *args, **kwargs: SimpleNamespace(
+            group=group,
+            question=question,
+            eligible_students=[],
+            academic_class=object(),
+        ),
     )
     monkeypatch.setattr(
         services.question_repository, "get_question", lambda *args, **kwargs: question

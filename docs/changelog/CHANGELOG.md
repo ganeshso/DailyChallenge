@@ -2,14 +2,14 @@
 
 ## Unreleased
 
-- DC-55 adds immutable eligible-student challenge snapshots, deferred database checks that require a complete snapshot for publication, and under-lock roster revalidation. Snapshot staging remains internal and caller-transaction-owned; publication remains fail-closed until DC-57 adds the outbox.
-- DC-54 adds authenticated challenge management endpoints and validated draft lifecycle operations. Publication and first-time closure fail closed with `503` until their required participant snapshot and outbox transaction components are implemented.
+- DC-55 adds immutable eligible-student challenge snapshots, service-side complete-roster verification under lock, and database checks for nonempty publication and participant immutability. Snapshot staging remains internal and caller-transaction-owned; publication remains fail-closed until DC-57 adds the outbox.
+- DC-54 adds authenticated challenge management endpoints and validated draft lifecycle operations. Publication and first-time closure fail closed with `503` until their required transactional outbox component is implemented.
 - DC-54 review follow-up establishes student/group/catalog/question/challenge lock ordering, validates local challenge-day/deadline alignment, and tests timezone-only deadline preservation.
 - Concurrent draft PATCH requests now reject stale validation inputs with `409` after comparing all date/timezone/deadline source fields under the final challenge row lock.
 
-- DC-53 adds the registered Challenge model and revision `0007_challenges`, with restrictive references, group/date uniqueness, timezone-aware lifecycle checks and triggers, explicit delete rejection, RLS/browser-role restrictions, and guarded PostgreSQL coverage. Repeat-close idempotency remains a DC-54 service behavior; participant snapshots and message outbox remain accepted but unimplemented.
+- DC-53 adds the registered Challenge model and revision `0007_challenges`, with restrictive references, group/date uniqueness, timezone-aware lifecycle checks and triggers, explicit delete rejection, RLS/browser-role restrictions, and guarded PostgreSQL coverage. Repeat-close idempotency remains a DC-54 service behavior; message outbox persistence remains unimplemented.
 
-- DC-52 accepts the design for challenge lifecycle, Asia/Kolkata application timezone default with per-challenge IANA timezone, mixed-grade eligibility snapshots, idempotent manual closure, immutable published-question references, and transactional provider-independent outbox. Database and runtime implementation remain deferred.
+- DC-52 accepts the challenge lifecycle, timezone, mixed-grade eligibility snapshot, idempotent closure, immutable question reference, and provider-independent outbox design. DC-53 and DC-55 implement challenge and snapshot persistence; outbox and operational publication remain deferred to DC-57.
 - DC-51 adds staff-only question-bank listing, author-scoped editing, lifecycle review/publication, active topic/class eligibility, atomic option replacement, and explicit answer-key-safe response schemas with API and PostgreSQL coverage.
 - DC-50 adds registered Question and QuestionOption models with revision `0006_questions_and_options`, class-specific indexes, restrictive references, RLS/browser-role denial, immutable lifecycle triggers, and deferred transaction-level answer-option integrity.
 

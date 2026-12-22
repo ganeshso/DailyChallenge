@@ -11,6 +11,8 @@ from sqlalchemy.orm import Session
 
 from app.modules.challenges import repository, services
 from app.modules.challenges.models import Challenge
+from app.modules.users.models import ApplicationRole, UserProfile
+from app.modules.users.services import ActiveUserProfile
 
 pytestmark = pytest.mark.integration
 
@@ -135,29 +137,36 @@ def test_participant_snapshot_is_complete_atomic_and_immutable(
         integration_session, group_id=group_id, academic_class_id=class_id
     )
     assert set(initial_ids) == set(student_ids)
-    locked = repository.lock_students_by_ids(integration_session, initial_ids)
-    grade = repository.get_academic_class(
-        integration_session, class_id, for_update=True
+    current = ActiveUserProfile(
+        profile=UserProfile(
+            id=identity, display_name="DC-55 teacher", account_status="active"
+        ),
+        roles=frozenset({ApplicationRole.TEACHER}),
     )
-    assert grade is not None
+    context = services._lock_publication_context(
+        integration_session, current, group_id=group_id, question_id=question_id
+    )
+    assert context.group.id == group_id
+    assert context.question.id == question_id
+    assert {student.id for student in context.eligible_students} == set(student_ids)
     snapshot_at = datetime.now(UTC)
     with pytest.raises(DBAPIError) as unsealed:
         with integration_session.begin_nested():
             services.create_participant_snapshot(
                 integration_session,
                 challenge=challenge,
-                eligible_students=locked,
-                academic_class=grade,
+                publication_context=context,
                 snapshot_at=snapshot_at,
             )
             integration_session.execute(text("SET CONSTRAINTS ALL IMMEDIATE"))
     assert getattr(unsealed.value.orig, "sqlstate", None) == "P0001"
-    assert "requires publication" in str(unsealed.value.orig)
+    assert unsealed.value.orig.diag.message_primary == (
+        "Challenge participant snapshot requires publication"
+    )
     participants = services.create_participant_snapshot(
         integration_session,
         challenge=challenge,
-        eligible_students=locked,
-        academic_class=grade,
+        publication_context=context,
         snapshot_at=snapshot_at,
     )
     assert {row.student_id for row in participants} == set(student_ids)
@@ -176,8 +185,7 @@ def test_participant_snapshot_is_complete_atomic_and_immutable(
         services.create_participant_snapshot(
             integration_session,
             challenge=challenge,
-            eligible_students=locked,
-            academic_class=grade,
+            publication_context=context,
         )
     assert repeat_snapshot.value.status_code == 409
     assert "already exists" in repeat_snapshot.value.detail
@@ -191,7 +199,9 @@ def test_participant_snapshot_is_complete_atomic_and_immutable(
                 {"id": challenge.id},
             )
     assert getattr(update_error.value.orig, "sqlstate", None) == "P0001"
-    assert "immutable" in str(update_error.value.orig)
+    assert update_error.value.orig.diag.message_primary == (
+        "Challenge participant snapshots are immutable"
+    )
     with pytest.raises(DBAPIError) as delete_error:
         with integration_session.begin_nested():
             integration_session.execute(
@@ -199,7 +209,9 @@ def test_participant_snapshot_is_complete_atomic_and_immutable(
                 {"id": challenge.id},
             )
     assert getattr(delete_error.value.orig, "sqlstate", None) == "P0001"
-    assert "immutable" in str(delete_error.value.orig)
+    assert delete_error.value.orig.diag.message_primary == (
+        "Challenge participant snapshots are immutable"
+    )
     rls_enabled, anon_select, authenticated_select = integration_session.execute(
         text("""SELECT c.relrowsecurity,
                    has_table_privilege('anon', c.oid, 'SELECT'),
@@ -231,7 +243,9 @@ def test_participant_snapshot_is_complete_atomic_and_immutable(
             )
             integration_session.execute(text("SET CONSTRAINTS ALL IMMEDIATE"))
     assert getattr(empty_publication.value.orig, "sqlstate", None) == "P0001"
-    assert "require a participant snapshot" in str(empty_publication.value.orig)
+    assert empty_publication.value.orig.diag.message_primary == (
+        "Published challenges require a participant snapshot"
+    )
 
 
 def test_deferred_database_guards_require_complete_publication_snapshot(
