@@ -657,6 +657,105 @@ def test_telegram_closure_reference_is_validated_before_claim(
         _cleanup_dispatch_rows(migrated_integration_engine, challenge_id)
 
 
+def test_blocked_telegram_closures_do_not_starve_later_eligible_event(
+    migrated_integration_engine: Engine,
+) -> None:
+    fixtures: list[tuple[str, UUID, UUID, UUID, int | None]] = []
+    fixture_kinds = (
+        "unsent",
+        "malformed",
+        "wrong_provider",
+        "mismatched_challenge",
+        "eligible",
+    )
+    try:
+        for index, kind in enumerate(fixture_kinds):
+            challenge_id, publication_id = _create_dispatch_rows(
+                migrated_integration_engine,
+                fixture_name=f"DC-62 starvation {kind} {uuid4()}",
+                clean_previous_dc62=index == 0,
+            )
+            chat_id = _prepare_telegram_fixture(
+                migrated_integration_engine, challenge_id
+            )
+            closure_id = _read_event_by_type(
+                migrated_integration_engine, challenge_id, "challenge_closed"
+            ).id
+            fixtures.append((kind, challenge_id, publication_id, closure_id, chat_id))
+            if kind == "unsent":
+                publication_status = "failed"
+                reference = None
+            else:
+                publication_status = "sent"
+                reference_challenge_id = (
+                    uuid4() if kind == "mismatched_challenge" else challenge_id
+                )
+                reference = _encode_reference(
+                    _PollReference(
+                        bot_id=123456789,
+                        chat_id=chat_id,
+                        challenge_id=reference_challenge_id,
+                        message_id=701,
+                        poll_id=f"poll-{kind}",
+                    )
+                )
+                if kind == "malformed":
+                    reference = "telegram-poll:v1:bad!"
+                elif kind == "wrong_provider":
+                    reference = "other-provider:v1:opaque"
+            with Session(migrated_integration_engine) as session:
+                session.execute(
+                    text(
+                        "UPDATE message_outbox SET delivery_status=:status,"
+                        "sent_at=CASE WHEN :status='sent' THEN now() ELSE NULL END,"
+                        "last_error=CASE WHEN :status='failed' "
+                        "THEN 'permanent_failure' ELSE NULL END,"
+                        "provider_reference=:reference WHERE id=:id"
+                    ),
+                    {
+                        "status": publication_status,
+                        "reference": reference,
+                        "id": publication_id,
+                    },
+                )
+                session.execute(
+                    text("UPDATE message_outbox SET created_at=:created WHERE id=:id"),
+                    {
+                        "created": datetime.now(UTC)
+                        - timedelta(minutes=5)
+                        + timedelta(seconds=index),
+                        "id": closure_id,
+                    },
+                )
+                session.commit()
+
+        sessions = sessionmaker(migrated_integration_engine, expire_on_commit=False)
+        transport = _MockTelegramTransport()
+        eligible_chat_id = fixtures[-1][4]
+        assert eligible_chat_id is not None
+        transport._polls[(eligible_chat_id, 701)] = "poll-eligible"
+        provider = _telegram_provider(sessions, transport)
+
+        assert dispatch_telegram_outbox_events(sessions, provider, limit=1) == 1
+        for kind, _challenge_id, _publication_id, closure_id, _chat_id in fixtures:
+            closure = _read_event(migrated_integration_engine, closure_id)
+            if kind == "eligible":
+                assert closure.delivery_status == "sent"
+                assert closure.attempt_count == 1
+            else:
+                assert closure.delivery_status == "pending"
+                assert closure.attempt_count == 0
+                assert closure.last_error is None
+        assert [method for method, _body in transport.calls] == ["getMe", "stopPoll"]
+        assert transport.calls[-1][1] == {
+            "chat_id": eligible_chat_id,
+            "message_id": 701,
+        }
+    finally:
+        for _kind, challenge_id, _publication_id, _closure_id, _chat_id in fixtures:
+            _cleanup_dispatch_rows(migrated_integration_engine, challenge_id)
+
+
 @pytest.mark.parametrize(
     ("enabled", "token"),
     [
@@ -707,15 +806,17 @@ def _create_dispatch_rows(
     engine: Engine,
     *,
     fixture_name: str = "DC-57 outbox dispatch fixture",
+    clean_previous_dc62: bool = True,
 ) -> tuple[UUID, UUID]:
-    with engine.begin() as connection:
-        connection.execute(
-            text(
-                "DELETE FROM message_outbox WHERE challenge_id IN ("
-                "SELECT c.id FROM challenges c JOIN questions q "
-                "ON q.id=c.question_id WHERE q.question_text LIKE 'DC-62 %')"
+    if clean_previous_dc62:
+        with engine.begin() as connection:
+            connection.execute(
+                text(
+                    "DELETE FROM message_outbox WHERE challenge_id IN ("
+                    "SELECT c.id FROM challenges c JOIN questions q "
+                    "ON q.id=c.question_id WHERE q.question_text LIKE 'DC-62 %')"
+                )
             )
-        )
     with Session(engine) as session:
         fixture = session.execute(
             text(

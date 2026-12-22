@@ -6,7 +6,7 @@ from typing import Any
 from uuid import UUID
 
 from pydantic import ValidationError
-from sqlalchemy import select
+from sqlalchemy import and_, or_, select
 from sqlalchemy.orm import Session, sessionmaker
 
 from app.modules.challenges.models import Challenge
@@ -221,18 +221,69 @@ def _publication_candidates(
 def _closure_candidates(
     session_factory: sessionmaker[Session], *, limit: int
 ) -> list[tuple[UUID, UUID]]:
+    """Find the first valid, ready closures without letting blocked rows starve.
+
+    Read pages in deterministic outbox order and validate references before
+    returning candidates. Only the later claim transaction can move a row to
+    processing; this read-only scan may continue past invalid references.
+    """
+    publication = MessageOutbox.__table__.alias("sent_publication")
+    candidates: list[tuple[UUID, UUID]] = []
+    after: tuple[datetime, UUID] | None = None
+    page_size = min(max(limit * 2, 32), 128)
     with session_factory() as session:
-        rows = session.execute(
-            select(MessageOutbox.id, MessageOutbox.challenge_id)
-            .where(
-                MessageOutbox.event_type == "challenge_closed",
-                MessageOutbox.delivery_status == "pending",
-                MessageOutbox.available_at <= datetime.now(UTC),
+        while len(candidates) < limit:
+            statement = (
+                select(
+                    MessageOutbox.id,
+                    MessageOutbox.challenge_id,
+                    MessageOutbox.created_at,
+                    publication.c.provider_reference,
+                )
+                .join(
+                    publication,
+                    and_(
+                        publication.c.challenge_id == MessageOutbox.challenge_id,
+                        publication.c.event_type == "challenge_published",
+                        publication.c.delivery_status == "sent",
+                        publication.c.provider_reference.is_not(None),
+                    ),
+                )
+                .where(
+                    MessageOutbox.event_type == "challenge_closed",
+                    MessageOutbox.delivery_status == "pending",
+                    MessageOutbox.available_at <= datetime.now(UTC),
+                    publication.c.provider_reference.like("telegram-poll:v1:%"),
+                )
+                .order_by(MessageOutbox.created_at, MessageOutbox.id)
+                .limit(page_size)
             )
-            .order_by(MessageOutbox.created_at, MessageOutbox.id)
-            .limit(limit)
-        ).all()
-    return [(event_id, challenge_id) for event_id, challenge_id in rows]
+            if after is not None:
+                statement = statement.where(
+                    or_(
+                        MessageOutbox.created_at > after[0],
+                        and_(
+                            MessageOutbox.created_at == after[0],
+                            MessageOutbox.id > after[1],
+                        ),
+                    )
+                )
+            rows = session.execute(statement).all()
+            if not rows:
+                break
+            for event_id, challenge_id, _created_at, reference in rows:
+                try:
+                    validate_poll_reference(reference, challenge_id)
+                except MessagingProviderError:
+                    continue
+                candidates.append((event_id, challenge_id))
+                if len(candidates) >= limit:
+                    break
+            last_row = rows[-1]
+            after = (last_row.created_at, last_row.id)
+            if len(rows) < page_size:
+                break
+    return candidates
 
 
 def _claim_telegram_closure(
