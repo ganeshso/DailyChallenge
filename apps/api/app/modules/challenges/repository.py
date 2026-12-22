@@ -86,6 +86,20 @@ def get_group(
     return session.scalar(statement)
 
 
+def lock_groups(session: Session, group_ids: set[UUID]) -> dict[UUID, LearningGroup]:
+    """Lock groups by UUID to match membership workflows' student/group order."""
+    if not group_ids:
+        return {}
+    statement = (
+        select(LearningGroup)
+        .where(LearningGroup.id.in_(group_ids))
+        .order_by(LearningGroup.id)
+        .execution_options(populate_existing=True)
+        .with_for_update()
+    )
+    return {group.id: group for group in session.scalars(statement).all()}
+
+
 def eligible_student_count(
     session: Session, *, group_id: UUID, academic_class_id: UUID
 ) -> int:
@@ -102,3 +116,22 @@ def eligible_student_count(
         )
     )
     return int(session.scalar(statement) or 0)
+
+
+def lock_eligible_students(
+    session: Session, *, group_id: UUID, academic_class_id: UUID
+) -> list[UUID]:
+    """Lock eligible students in identity order before group/membership locks."""
+    statement = (
+        select(Student.id)
+        .join(GroupMembership, GroupMembership.student_id == Student.id)
+        .where(
+            GroupMembership.learning_group_id == group_id,
+            GroupMembership.status == "active",
+            Student.status == "active",
+            Student.academic_class_id == academic_class_id,
+        )
+        .order_by(Student.id)
+        .with_for_update(of=Student)
+    )
+    return list(session.scalars(statement).all())

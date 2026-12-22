@@ -91,6 +91,7 @@ def create_challenge(
         question = _require_published_question(session, data.question_id)
         _require_compatible_class(group, question)
         closes_at = _future_close_time(data.closes_at, data.time_zone)
+        _validate_challenge_day(data.challenge_date, closes_at, data.time_zone)
         challenge = Challenge(
             learning_group_id=group.id,
             question_id=question.id,
@@ -129,27 +130,46 @@ def update_challenge(
 ) -> ChallengeResponse:
     """Patch only draft content, locking and revalidating its dependencies."""
     try:
-        challenge = repository.get_challenge(session, challenge_id, for_update=True)
-        if challenge is None:
+        snapshot = repository.get_challenge(session, challenge_id)
+        if snapshot is None:
             raise _not_found()
-        current_group = repository.get_group(session, challenge.learning_group_id)
-        _require_group_access(current, current_group)
-        if challenge.status != "draft":
-            raise HTTPException(409, "Only draft challenges can be edited.")
-
         changes = data.model_dump(exclude_unset=True)
-        group_id = changes.get("learning_group_id", challenge.learning_group_id)
-        question_id = changes.get("question_id", challenge.question_id)
-        time_zone = changes.get("time_zone", challenge.time_zone)
-        group = _require_active_group(session, current, group_id, for_update=True)
+        group_id = changes.get("learning_group_id", snapshot.learning_group_id)
+        question_id = changes.get("question_id", snapshot.question_id)
+        time_zone = changes.get("time_zone", snapshot.time_zone)
+        date_value = changes.get("challenge_date", snapshot.challenge_date)
+        groups = repository.lock_groups(session, {snapshot.learning_group_id, group_id})
+        current_group = groups.get(snapshot.learning_group_id)
+        _require_group_access(current, current_group)
+        group = groups.get(group_id)
+        _require_group_access(current, group)
+        if group.status != "active":
+            raise HTTPException(422, "An active learning group is required.")
         question = _require_published_question(session, question_id)
         _require_compatible_class(group, question)
         _validate_time_zone(time_zone)
         closes_at = changes.get("closes_at")
         if closes_at is not None:
-            changes["closes_at"] = _future_close_time(closes_at, time_zone)
+            closes_at = _future_close_time(closes_at, time_zone)
         else:
-            _require_future(challenge.closes_at)
+            closes_at = snapshot.closes_at
+            _require_future(closes_at)
+        _validate_challenge_day(date_value, closes_at, time_zone)
+
+        challenge = repository.get_challenge(session, challenge_id, for_update=True)
+        if challenge is None:
+            raise _not_found()
+        if (challenge.learning_group_id, challenge.question_id) != (
+            snapshot.learning_group_id,
+            snapshot.question_id,
+        ):
+            raise HTTPException(
+                409, "Challenge changed during validation. Please retry."
+            )
+        if challenge.status != "draft":
+            raise HTTPException(409, "Only draft challenges can be edited.")
+        if "closes_at" in changes:
+            changes["closes_at"] = closes_at
         for field_name, value in changes.items():
             setattr(challenge, field_name, value)
         session.commit()
@@ -177,19 +197,41 @@ def publish_challenge(
 ) -> ChallengeResponse:
     """Validate readiness and fail closed until atomic dependencies exist."""
     try:
+        snapshot = repository.get_challenge(session, challenge_id)
+        if snapshot is None:
+            raise _not_found()
+        group, question = _lock_publication_context(
+            session,
+            current,
+            group_id=snapshot.learning_group_id,
+            question_id=snapshot.question_id,
+        )
         challenge = repository.get_challenge(session, challenge_id, for_update=True)
         if challenge is None:
             raise _not_found()
-        group = _require_active_group(
-            session, current, challenge.learning_group_id, for_update=True
-        )
+        if (challenge.learning_group_id, challenge.question_id) != (
+            snapshot.learning_group_id,
+            snapshot.question_id,
+        ):
+            raise HTTPException(
+                409, "Challenge changed during validation. Please retry."
+            )
         if challenge.status == "published":
             return _response(challenge)
         if challenge.status != "draft":
             raise HTTPException(409, "Only draft challenges can be published.")
-        question = _require_published_question(session, challenge.question_id)
         _require_compatible_class(group, question)
         _require_future(challenge.closes_at)
+        _validate_challenge_day(
+            challenge.challenge_date, challenge.closes_at, challenge.time_zone
+        )
+        if (
+            datetime.now(ZoneInfo(challenge.time_zone)).date()
+            != challenge.challenge_date
+        ):
+            raise HTTPException(
+                422, "A challenge can only be published on its local challenge_date."
+            )
         eligible_count = repository.eligible_student_count(
             session, group_id=group.id, academic_class_id=question.academic_class_id
         )
@@ -216,11 +258,20 @@ def close_challenge(
 ) -> ChallengeResponse:
     """Return an existing close idempotently; block incomplete new closures."""
     try:
+        snapshot = repository.get_challenge(session, challenge_id)
+        if snapshot is None:
+            raise _not_found()
+        group = repository.get_group(
+            session, snapshot.learning_group_id, for_update=True
+        )
+        _require_group_access(current, group)
         challenge = repository.get_challenge(session, challenge_id, for_update=True)
         if challenge is None:
             raise _not_found()
-        group = repository.get_group(session, challenge.learning_group_id)
-        _require_group_access(current, group)
+        if challenge.learning_group_id != snapshot.learning_group_id:
+            raise HTTPException(
+                409, "Challenge changed during validation. Please retry."
+            )
         if challenge.status == "closed":
             return _response(challenge)
         if challenge.status != "published":
@@ -249,6 +300,32 @@ def _require_active_group(
     if group.status != "active":
         raise HTTPException(422, "An active learning group is required.")
     return group
+
+
+def _lock_publication_context(
+    session: Session,
+    current: ActiveUserProfile,
+    *,
+    group_id: UUID,
+    question_id: UUID,
+) -> tuple[LearningGroup, Question]:
+    """Lock roster, group, catalog, and question in the shared global order."""
+    group_snapshot = repository.get_group(session, group_id)
+    _require_group_access(current, group_snapshot)
+    question_snapshot = question_repository.get_question(session, question_id)
+    if question_snapshot is None:
+        raise HTTPException(422, "The selected question does not exist.")
+    repository.lock_eligible_students(
+        session,
+        group_id=group_id,
+        academic_class_id=question_snapshot.academic_class_id,
+    )
+    group = _require_active_group(session, current, group_id, for_update=True)
+    question = _require_published_question(session, question_id)
+    if question.academic_class_id != question_snapshot.academic_class_id:
+        raise HTTPException(409, "Question classification changed. Please retry.")
+    _require_compatible_class(group, question)
+    return group, question
 
 
 def _require_group_access(
@@ -305,6 +382,20 @@ def _future_close_time(value: datetime, time_zone: str) -> datetime:
 def _require_future(closes_at: datetime) -> None:
     if closes_at <= datetime.now(UTC):
         raise HTTPException(422, "closes_at must be in the future.")
+
+
+def _validate_challenge_day(
+    challenge_date: date, closes_at: datetime, time_zone: str
+) -> None:
+    """Keep the configured close deadline on the challenge's local calendar day."""
+    try:
+        zone = ZoneInfo(time_zone)
+    except (ValueError, ZoneInfoNotFoundError):
+        raise HTTPException(422, "A valid IANA time_zone is required.") from None
+    if closes_at.astimezone(zone).date() != challenge_date:
+        raise HTTPException(
+            422, "closes_at must fall on the challenge_date in the selected time_zone."
+        )
 
 
 def _response(challenge: Challenge) -> ChallengeResponse:

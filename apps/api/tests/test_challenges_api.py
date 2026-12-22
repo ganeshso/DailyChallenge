@@ -3,6 +3,7 @@
 from datetime import UTC, date, datetime, timedelta
 from unittest.mock import Mock
 from uuid import uuid4
+from zoneinfo import ZoneInfo
 
 import pytest
 from fastapi import FastAPI, HTTPException
@@ -37,6 +38,9 @@ def challenge_row(
     *, owner=None, status_value="draft"
 ) -> tuple[Challenge, LearningGroup]:
     now = datetime.now(UTC)
+    zone = ZoneInfo("Asia/Kolkata")
+    local_now = datetime.now(zone)
+    local_close = local_now.replace(hour=23, minute=59, second=59, microsecond=0)
     group = LearningGroup(
         id=uuid4(),
         name="Math group",
@@ -51,10 +55,10 @@ def challenge_row(
         learning_group_id=group.id,
         question_id=uuid4(),
         created_by_user_profile_id=owner or group.owner_user_profile_id,
-        challenge_date=date.today(),
+        challenge_date=local_now.date(),
         time_zone="Asia/Kolkata",
         status=status_value,
-        closes_at=now + timedelta(days=1),
+        closes_at=local_close.astimezone(UTC),
         published_at=now if status_value in {"published", "closed"} else None,
         closed_at=now if status_value == "closed" else None,
         created_at=now,
@@ -134,6 +138,17 @@ def test_timezone_conversion_rejects_bad_ambiguous_and_nonexistent_times() -> No
     assert late - early == timedelta(hours=1)
 
 
+def test_challenge_deadline_must_match_local_date() -> None:
+    zone = "Asia/Kolkata"
+    challenge_day = date(2026, 12, 23)
+    valid_deadline = datetime(2026, 12, 23, 18, 29, tzinfo=UTC)
+    services._validate_challenge_day(challenge_day, valid_deadline, zone)
+    with pytest.raises(HTTPException, match="challenge_date"):
+        services._validate_challenge_day(
+            challenge_day, datetime(2026, 12, 22, 18, 29, tzinfo=UTC), zone
+        )
+
+
 def test_list_challenges_applies_teacher_scope_in_query(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -188,6 +203,17 @@ def test_publication_preflight_fails_closed_without_mutating_challenge(
     monkeypatch.setattr(
         services, "_require_published_question", lambda *args, **kwargs: question
     )
+    monkeypatch.setattr(
+        services,
+        "_lock_publication_context",
+        lambda *args, **kwargs: (group, question),
+    )
+    monkeypatch.setattr(
+        services.question_repository, "get_question", lambda *args, **kwargs: question
+    )
+    monkeypatch.setattr(
+        repository, "lock_eligible_students", lambda *args, **kwargs: []
+    )
     monkeypatch.setattr(services, "_require_compatible_class", lambda *args: None)
     monkeypatch.setattr(repository, "eligible_student_count", lambda *args, **kwargs: 2)
 
@@ -220,6 +246,17 @@ def test_publication_rejects_empty_eligibility_before_fail_closed_boundary(
     )
     monkeypatch.setattr(
         services, "_require_published_question", lambda *args, **kwargs: question
+    )
+    monkeypatch.setattr(
+        services,
+        "_lock_publication_context",
+        lambda *args, **kwargs: (group, question),
+    )
+    monkeypatch.setattr(
+        services.question_repository, "get_question", lambda *args, **kwargs: question
+    )
+    monkeypatch.setattr(
+        repository, "lock_eligible_students", lambda *args, **kwargs: []
     )
     monkeypatch.setattr(services, "_require_compatible_class", lambda *args: None)
     monkeypatch.setattr(repository, "eligible_student_count", lambda *args, **kwargs: 0)

@@ -3,6 +3,7 @@
 ## Unreleased
 
 - DC-54 adds authenticated challenge management endpoints and validated draft lifecycle operations. Publication and first-time closure fail closed with `503` until their required participant snapshot and outbox transaction components are implemented.
+- DC-54 review follow-up establishes student/group/catalog/question/challenge lock ordering, validates local challenge-day/deadline alignment, and tests timezone-only deadline preservation.
 
 - DC-53 adds the registered Challenge model and revision `0007_challenges`, with restrictive references, group/date uniqueness, timezone-aware lifecycle checks and triggers, explicit delete rejection, RLS/browser-role restrictions, and guarded PostgreSQL coverage. Repeat-close idempotency remains a DC-54 service behavior; participant snapshots and message outbox remain accepted but unimplemented.
 
