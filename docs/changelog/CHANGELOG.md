@@ -2,7 +2,8 @@
 
 ## Unreleased
 
-- DC-56 adds typed provider-neutral poll/message contracts, an asynchronous messaging protocol, sanitized delivery error categories, and an instance-local deterministic fake. Open poll payloads reject answer-key fields. No live adapter or production wiring is added; challenge publication and closure remain fail-closed until DC-57 outbox integration.
+- DC-57 adds the API-owned message outbox in revisions `0009_message_outbox` and `0010_outbox_refs`, including nonblank poll-reference integrity. Atomic challenge publication/closure events use a manually invoked injected-provider dispatcher with `SKIP LOCKED`, after-commit provider calls, retry scheduling, and fail-closed reconciliation for ambiguous outcomes. Threshold generation, automatic scheduling, and live adapters remain deferred.
+- DC-56 adds typed provider-neutral poll/message contracts, an asynchronous messaging protocol, sanitized delivery error categories, and an instance-local deterministic fake. Open poll payloads reject answer-key fields. No live adapter or production wiring is added.
 - DC-55 adds immutable eligible-student challenge snapshots, service-side complete-roster verification under lock, and database checks for nonempty publication and participant immutability. Snapshot staging remains internal and caller-transaction-owned; publication remains fail-closed until DC-57 adds the outbox.
 - DC-54 adds authenticated challenge management endpoints and validated draft lifecycle operations. Publication and first-time closure fail closed with `503` until their required transactional outbox component is implemented.
 - DC-54 review follow-up establishes student/group/catalog/question/challenge lock ordering, validates local challenge-day/deadline alignment, and tests timezone-only deadline preservation.
@@ -49,3 +50,4 @@
 - Recorded the initial architecture decisions and security principles.
 
 - Restricted DC-42 integration execution to the ordinary PostgreSQL suite through an isolated PowerShell runner; destructive lifecycle tests are disabled pending complete safeguards. Added explicit pytest integration opt-in and documented target identity, transaction handling, cleanup, and deferred limitations.
+- DC-57: enforce durable poll-reference integrity and cover guarded outbox retry, failure, concurrency, and reconciliation paths.

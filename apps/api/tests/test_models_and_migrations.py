@@ -70,7 +70,7 @@ def test_alembic_configuration_has_no_database_url() -> None:
     baseline = script.get_revision("0001_empty_baseline")
     assert baseline is not None
     assert baseline.down_revision is None
-    assert script.get_heads() == ["0008_challenge_participants"]
+    assert script.get_heads() == ["0010_outbox_refs"]
     assert script.get_revision("0002_user_profiles").down_revision == baseline.revision
     assert (
         script.get_revision("0003_students_and_classes").down_revision
@@ -96,6 +96,46 @@ def test_alembic_configuration_has_no_database_url() -> None:
         script.get_revision("0008_challenge_participants").down_revision
         == "0007_challenges"
     )
+    assert (
+        script.get_revision("0009_message_outbox").down_revision
+        == "0008_challenge_participants"
+    )
+    assert (
+        script.get_revision("0010_outbox_refs").down_revision == "0009_message_outbox"
+    )
+
+
+def test_message_outbox_model_has_approved_identity_and_delivery_fields() -> None:
+    table = model_registry.metadata.tables["message_outbox"]
+    assert set(table.c.keys()) == {
+        "id",
+        "challenge_id",
+        "event_type",
+        "idempotency_key",
+        "payload",
+        "delivery_status",
+        "attempt_count",
+        "available_at",
+        "claimed_at",
+        "sent_at",
+        "provider_reference",
+        "last_error",
+        "created_at",
+        "updated_at",
+    }
+    assert {constraint.name for constraint in table.constraints} >= {
+        "pk_message_outbox",
+        "fk_message_outbox_challenge",
+        "uq_message_outbox_idempotency_key",
+        "uq_message_outbox_challenge_event",
+        "ck_message_outbox_event_type",
+        "ck_message_outbox_delivery_status",
+        "ck_message_outbox_attempt_count",
+        "ck_message_outbox_payload_object",
+        "ck_message_outbox_timestamps",
+        "ck_message_outbox_provider_reference_nonblank",
+        "ck_message_outbox_published_sent_reference",
+    }
 
 
 def test_challenge_model_is_registered_with_approved_constraints() -> None:
@@ -309,8 +349,8 @@ def test_offline_upgrade_and_downgrade_use_application_settings(
         assert "pk_challenge_participants" in upgrade_sql
         assert "trg_challenge_participants_immutable" in upgrade_sql
         assert "trg_challenges_require_participants" in upgrade_sql
-        assert upgrade_sql.count("ENABLE ROW LEVEL SECURITY") == 13
-        assert upgrade_sql.count("FROM PUBLIC, anon, authenticated") == 7
+        assert upgrade_sql.count("ENABLE ROW LEVEL SECURITY") == 14
+        assert upgrade_sql.count("FROM PUBLIC, anon, authenticated") == 8
         assert "FROM PUBLIC, anon, authenticated" in upgrade_sql
         assert "CREATE TABLE auth." not in upgrade_sql
         assert "DROP TABLE auth." not in upgrade_sql

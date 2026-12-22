@@ -19,20 +19,13 @@ from app.modules.challenges.schemas import (
 from app.modules.challenges.timezones import resolve_closes_at
 from app.modules.classes.models import AcademicClass
 from app.modules.groups.models import LearningGroup
+from app.modules.messaging import repository as outbox_repository
+from app.modules.messaging.contracts import PollOption, PublishPollRequest
 from app.modules.questions import repository as question_repository
 from app.modules.questions.models import Question
 from app.modules.students.models import Student
 from app.modules.users.models import ApplicationRole
 from app.modules.users.services import ActiveUserProfile
-
-PUBLICATION_UNAVAILABLE = (
-    "Challenge publication is unavailable until participant snapshots and "
-    "transactional outbox integration are implemented."
-)
-CLOSURE_UNAVAILABLE = (
-    "Challenge closure is unavailable until transactional outbox integration "
-    "is implemented."
-)
 
 
 @dataclass(frozen=True, slots=True)
@@ -41,6 +34,8 @@ class _LockedPublicationContext:
 
     session_identity: int
     transaction_identity: int
+    challenge_group_id: UUID
+    challenge_question_id: UUID
     group: LearningGroup
     question: Question
     eligible_students: tuple[Student, ...]
@@ -221,27 +216,58 @@ def update_challenge(
 def publish_challenge(
     session: Session, current: ActiveUserProfile, challenge_id: UUID
 ) -> ChallengeResponse:
-    """Validate readiness and fail closed until atomic dependencies exist."""
+    """Atomically snapshot eligible students, publish, and enqueue poll work."""
     try:
         snapshot = repository.get_challenge(session, challenge_id)
         if snapshot is None:
             raise _not_found()
-        source_refs = (snapshot.learning_group_id, snapshot.question_id)
+        source_group_id = snapshot.learning_group_id
+        source_question_id = snapshot.question_id
+        source_status = snapshot.status
+        if source_status == "published":
+            group = repository.get_group(session, source_group_id, for_update=True)
+            _require_group_access(current, group)
+            challenge = repository.get_challenge(session, challenge_id, for_update=True)
+            if challenge is None:
+                raise _not_found()
+            if challenge.learning_group_id != source_group_id:
+                raise HTTPException(
+                    409, "Challenge changed during validation. Please retry."
+                )
+            if challenge.status == "published":
+                result = _response(challenge)
+                session.commit()
+                return result
+            raise HTTPException(
+                409, "Challenge changed during validation. Please retry."
+            )
         context = _lock_publication_context(
             session,
             current,
-            group_id=snapshot.learning_group_id,
-            question_id=snapshot.question_id,
+            group_id=source_group_id,
+            question_id=source_question_id,
         )
+        if (
+            context.challenge_group_id != source_group_id
+            or context.challenge_question_id != source_question_id
+            or context.group.id != source_group_id
+            or context.question.id != source_question_id
+        ):
+            raise HTTPException(409, "Publication context changed. Please retry.")
         challenge = repository.get_challenge(session, challenge_id, for_update=True)
         if challenge is None:
             raise _not_found()
-        if (challenge.learning_group_id, challenge.question_id) != source_refs:
+        if (challenge.learning_group_id, challenge.question_id) != (
+            source_group_id,
+            source_question_id,
+        ):
             raise HTTPException(
                 409, "Challenge changed during validation. Please retry."
             )
         if challenge.status == "published":
-            return _response(challenge)
+            result = _response(challenge)
+            session.commit()
+            return result
         if challenge.status != "draft":
             raise HTTPException(409, "Only draft challenges can be published.")
         _require_compatible_class(context.group, context.question)
@@ -260,9 +286,41 @@ def publish_challenge(
             raise HTTPException(
                 422, "At least one eligible active student is required to publish."
             )
-        raise HTTPException(
-            status.HTTP_503_SERVICE_UNAVAILABLE, PUBLICATION_UNAVAILABLE
+        published_at = datetime.now(UTC)
+        create_participant_snapshot(
+            session,
+            challenge=challenge,
+            publication_context=context,
+            snapshot_at=published_at,
         )
+        challenge.status = "published"
+        challenge.published_at = published_at
+        options = question_repository.get_options(session, source_question_id)
+        poll_request = PublishPollRequest(
+            challenge_id=challenge.id,
+            learning_group_id=source_group_id,
+            question_id=source_question_id,
+            question_text=context.question.question_text,
+            options=tuple(
+                PollOption(
+                    option_id=option.id,
+                    text=option.option_text,
+                    display_order=option.display_order,
+                )
+                for option in options
+            ),
+            idempotency_key=f"challenge-published:{challenge.id}",
+        )
+        outbox_repository.add_event(
+            session,
+            challenge_id=challenge.id,
+            event_type="challenge_published",
+            idempotency_key=poll_request.idempotency_key,
+            payload=poll_request.model_dump(mode="json"),
+        )
+        session.commit()
+        session.refresh(challenge)
+        return _response(challenge)
     except HTTPException:
         session.rollback()
         raise
@@ -272,12 +330,15 @@ def publish_challenge(
     except SQLAlchemyError:
         session.rollback()
         raise _unavailable() from None
+    except Exception:
+        session.rollback()
+        raise
 
 
 def close_challenge(
     session: Session, current: ActiveUserProfile, challenge_id: UUID
 ) -> ChallengeResponse:
-    """Return an existing close idempotently; block incomplete new closures."""
+    """Atomically close a published challenge and enqueue its close event."""
     try:
         snapshot = repository.get_challenge(session, challenge_id)
         if snapshot is None:
@@ -296,7 +357,22 @@ def close_challenge(
             return _response(challenge)
         if challenge.status != "published":
             raise HTTPException(409, "Only published challenges can be closed.")
-        raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, CLOSURE_UNAVAILABLE)
+        closed_at = datetime.now(UTC)
+        challenge.status = "closed"
+        challenge.closed_at = closed_at
+        outbox_repository.add_event(
+            session,
+            challenge_id=challenge.id,
+            event_type="challenge_closed",
+            idempotency_key=f"challenge-closed:{challenge.id}",
+            payload={
+                "challenge_id": str(challenge.id),
+                "learning_group_id": str(source_group_id),
+            },
+        )
+        session.commit()
+        session.refresh(challenge)
+        return _response(challenge)
     except HTTPException:
         session.rollback()
         raise
@@ -306,6 +382,9 @@ def close_challenge(
     except SQLAlchemyError:
         session.rollback()
         raise _unavailable() from None
+    except Exception:
+        session.rollback()
+        raise
 
 
 def _require_active_group(
@@ -365,6 +444,8 @@ def _lock_publication_context(
     return _LockedPublicationContext(
         session_identity=id(session),
         transaction_identity=id(session.get_transaction()),
+        challenge_group_id=group_id,
+        challenge_question_id=question_id,
         group=group,
         question=question,
         eligible_students=tuple(locked_students),
@@ -404,7 +485,10 @@ def create_participant_snapshot(
     if (
         locked_challenge.learning_group_id,
         locked_challenge.question_id,
-    ) != (challenge.learning_group_id, challenge.question_id):
+    ) != (
+        publication_context.challenge_group_id,
+        publication_context.challenge_question_id,
+    ):
         raise HTTPException(
             409, "Challenge changed during snapshot preparation. Retry."
         )

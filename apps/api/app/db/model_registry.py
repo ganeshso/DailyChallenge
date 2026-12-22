@@ -9,6 +9,7 @@ from app.db.base import Base
 from app.modules.challenges import models as challenges_models  # noqa: F401
 from app.modules.classes import models as classes_models  # noqa: F401
 from app.modules.groups import models as groups_models  # noqa: F401
+from app.modules.messaging import models as messaging_models  # noqa: F401
 from app.modules.questions import models as questions_models  # noqa: F401
 from app.modules.students import models as students_models  # noqa: F401
 from app.modules.subjects import models as subjects_models  # noqa: F401

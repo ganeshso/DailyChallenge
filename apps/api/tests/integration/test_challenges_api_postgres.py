@@ -9,12 +9,15 @@ from zoneinfo import ZoneInfo
 import pytest
 from fastapi import HTTPException
 from sqlalchemy import text
-from sqlalchemy.orm import Session
+from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.orm import Session, sessionmaker
 
 from app.modules.challenges import services
 from app.modules.challenges.models import Challenge
 from app.modules.challenges.schemas import ChallengeCreate, ChallengeUpdate
 from app.modules.groups.services import add_member, remove_member
+from app.modules.messaging.dispatcher import dispatch_outbox_events
+from app.modules.messaging.providers.fake import FakeMessagingProvider
 from app.modules.questions.models import Question
 from app.modules.users.models import ApplicationRole, UserProfile
 from app.modules.users.services import ActiveUserProfile
@@ -203,29 +206,41 @@ def test_challenge_create_persists_draft_and_maps_duplicate_conflict(
         )
         service_session.commit()
 
-        with pytest.raises(HTTPException) as publication:
+        add_event = services.outbox_repository.add_event
+
+        def fail_outbox_insert(*args, **kwargs):
+            raise SQLAlchemyError("simulated outbox insert failure")
+
+        monkeypatch.setattr(services.outbox_repository, "add_event", fail_outbox_insert)
+        with pytest.raises(HTTPException) as publication_rollback:
             services.publish_challenge(service_session, current, created.id)
-        assert publication.value.status_code == 503
+        assert publication_rollback.value.status_code == 503
         assert (
             service_session.execute(
-                text("SELECT status FROM challenges WHERE id=:id"),
-                {"id": created.id},
+                text("SELECT status FROM challenges WHERE id=:id"), {"id": created.id}
             ).scalar_one()
             == "draft"
         )
-
-        service_session.execute(
-            text(
-                "UPDATE challenges SET status='published',"
-                "published_at=clock_timestamp() "
-                "WHERE id=:id"
-            ),
-            {"id": created.id},
+        assert (
+            service_session.execute(
+                text(
+                    "SELECT count(*) FROM challenge_participants WHERE challenge_id=:id"
+                ),
+                {"id": created.id},
+            ).scalar_one()
+            == 0
         )
-        service_session.commit()
-        with pytest.raises(HTTPException) as closure:
-            services.close_challenge(service_session, current, created.id)
-        assert closure.value.status_code == 503
+        assert (
+            service_session.execute(
+                text("SELECT count(*) FROM message_outbox WHERE challenge_id=:id"),
+                {"id": created.id},
+            ).scalar_one()
+            == 0
+        )
+        monkeypatch.setattr(services.outbox_repository, "add_event", add_event)
+
+        published = services.publish_challenge(service_session, current, created.id)
+        assert published.status == "published"
         assert (
             service_session.execute(
                 text("SELECT status FROM challenges WHERE id=:id"),
@@ -233,6 +248,119 @@ def test_challenge_create_persists_draft_and_maps_duplicate_conflict(
             ).scalar_one()
             == "published"
         )
+        assert (
+            service_session.execute(
+                text(
+                    "SELECT count(*) FROM challenge_participants WHERE challenge_id=:id"
+                ),
+                {"id": created.id},
+            ).scalar_one()
+            == 1
+        )
+        assert (
+            service_session.execute(
+                text(
+                    "SELECT count(*) FROM message_outbox "
+                    "WHERE challenge_id=:id AND event_type='challenge_published'"
+                ),
+                {"id": created.id},
+            ).scalar_one()
+            == 1
+        )
+
+        service_session.execute(
+            text(
+                "UPDATE group_memberships SET status='inactive', deactivated_at=now() "
+                "WHERE learning_group_id=:group AND student_id=:student"
+            ),
+            {"group": group_id, "student": student_id},
+        )
+        repeated_publication = services.publish_challenge(
+            service_session, current, created.id
+        )
+        assert repeated_publication.status == "published"
+        assert (
+            service_session.execute(
+                text(
+                    "SELECT count(*) FROM challenge_participants WHERE challenge_id=:id"
+                ),
+                {"id": created.id},
+            ).scalar_one()
+            == 1
+        )
+        assert (
+            service_session.execute(
+                text("SELECT count(*) FROM message_outbox WHERE challenge_id=:id"),
+                {"id": created.id},
+            ).scalar_one()
+            == 1
+        )
+
+        monkeypatch.setattr(services.outbox_repository, "add_event", fail_outbox_insert)
+        with pytest.raises(HTTPException) as closure_rollback:
+            services.close_challenge(service_session, current, created.id)
+        assert closure_rollback.value.status_code == 503
+        assert (
+            service_session.execute(
+                text("SELECT status FROM challenges WHERE id=:id"), {"id": created.id}
+            ).scalar_one()
+            == "published"
+        )
+        assert (
+            service_session.execute(
+                text(
+                    "SELECT count(*) FROM message_outbox "
+                    "WHERE challenge_id=:id AND event_type='challenge_closed'"
+                ),
+                {"id": created.id},
+            ).scalar_one()
+            == 0
+        )
+        monkeypatch.setattr(services.outbox_repository, "add_event", add_event)
+
+        closed = services.close_challenge(service_session, current, created.id)
+        assert closed.status == "closed"
+        first_closed_at = closed.closed_at
+        repeated_close = services.close_challenge(service_session, current, created.id)
+        assert repeated_close.closed_at == first_closed_at
+        assert (
+            service_session.execute(
+                text("SELECT status FROM challenges WHERE id=:id"),
+                {"id": created.id},
+            ).scalar_one()
+            == "closed"
+        )
+        assert (
+            service_session.execute(
+                text(
+                    "SELECT count(*) FROM message_outbox "
+                    "WHERE challenge_id=:id AND event_type='challenge_closed'"
+                ),
+                {"id": created.id},
+            ).scalar_one()
+            == 1
+        )
+
+        fake_provider = FakeMessagingProvider()
+        dispatch_sessions = sessionmaker(
+            bind=service_session.connection(),
+            join_transaction_mode="create_savepoint",
+            expire_on_commit=False,
+        )
+        assert dispatch_outbox_events(dispatch_sessions, fake_provider) == 1
+        publication_event = service_session.execute(
+            text(
+                "SELECT delivery_status,provider_reference FROM message_outbox "
+                "WHERE challenge_id=:id AND event_type='challenge_published'"
+            ),
+            {"id": created.id},
+        ).one()
+        assert publication_event.delivery_status == "sent"
+        assert publication_event.provider_reference
+        assert all(call.operation.value != "close_poll" for call in fake_provider.calls)
+        assert dispatch_outbox_events(dispatch_sessions, fake_provider) == 1
+        assert fake_provider.calls[-1].operation.value == "close_poll"
+        assert fake_provider.calls[-1].outcome.value == "accepted"
 
 
 def test_publication_roster_locks_follow_membership_order_concurrently(
