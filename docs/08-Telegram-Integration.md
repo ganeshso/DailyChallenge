@@ -28,7 +28,7 @@ graph LR
     ChallengeService -->|atomic transaction| Outbox[(message_outbox)]
     Operator[Explicit manual operator] --> Dispatcher[Outbox dispatcher]
     Dispatcher -->|claim and commit first| Provider[MessagingProvider]
-    Provider --> Adapter[TelegramMessagingProvider - proposed]
+    Provider --> Adapter[TelegramMessagingProvider - DC-61]
     Adapter --> MappingRepo[Telegram mapping repository - proposed]
     MappingRepo --> Mapping[(telegram_group_mappings - implemented DC-60)]
     Adapter -->|HTTPS with Bot API token| BotAPI[Telegram Bot API]
@@ -44,7 +44,7 @@ app/modules/messaging/
   provider.py                 # existing provider-independent Protocol
   contracts.py                # existing logical requests/results
   dispatcher.py               # existing manual outbox dispatcher
-  providers/telegram.py       # proposed TelegramMessagingProvider
+  providers/telegram.py       # TelegramMessagingProvider (DC-61)
   telegram_client.py          # proposed bounded HTTPS Bot API client
   telegram_references.py      # proposed versioned reference codec/validator
 app/modules/telegram_groups/
@@ -67,7 +67,7 @@ DC-59 implements these Pydantic settings in `app.core.config`:
 | `DAILY_CHALLENGE_TELEGRAM_BOT_TOKEN` | Optional `SecretStr`; required and format-checked only when an operation is invoked while enabled |
 | `DAILY_CHALLENGE_TELEGRAM_TIMEOUT_SECONDS` | Default `10`, validated within `1..30` seconds |
 
-DC-59's minimal client supports only `getMe`: it sends a JSON POST to the fixed `https://api.telegram.org` host, uses verified TLS, a bounded timeout, and disabled redirects. It has no automatic retry and does not accept an API base URL. Telegram's token is part of the request URL format, so never log the complete URL, request details, or raw exception. Do not put the token in source control, frontend configuration, database rows, poll references, command arguments, or user-visible errors.
+The client supports `getMe`, registration verification, `sendPoll`, `stopPoll`, and `sendMessage` through JSON POSTs to the fixed `https://api.telegram.org` host, verified TLS, a bounded timeout, and disabled redirects. It does not accept an API base URL. Telegram's token is part of the request URL format, so never log the complete URL, request details, or raw exception. Do not put the token in source control, frontend configuration, database rows, poll references, command arguments, or user-visible errors. Confirmed non-delivery failures are distinguishable from ambiguous outcomes; a timeout or malformed successful response is never safe for automatic retry.
 
 Connectivity validation is the explicit `uv run python -m app.modules.messaging.telegram_check` operator command from `apps/api`. It reports only a sanitized success/failure code and the bot's numeric ID. Do not call Telegram at application startup, in ordinary unit tests, or merely because a setting is present. DC-59 tests inject mocked transport and make no live request.
 
@@ -110,7 +110,7 @@ Map the existing `PublishPollRequest` to `sendPoll` using the following explicit
 | `shuffle_options` | `false` |
 | `allow_adding_options` | `false` |
 
-Sort answer options by the contract's `display_order` and pass them in that order. Telegram documents a question length of 1–300 characters, option text length of 1–100 characters, and 1–12 poll options; the DailyChallenge question-bank rule requires at least two choices, so the proposed adapter accepts 2–12. Validate before HTTP submission and reject invalid content with a controlled permanent failure. Never silently truncate or reorder content. Do not add `correct_option_id`, explanation, quiz fields, or answer-key metadata. The [official `sendPoll` specification](https://core.telegram.org/bots/api#sendpoll) is authoritative for API fields and limits.
+Sort answer options by the contract's `display_order` and pass them in that order as an array of `InputPollOption` objects containing only `text`. Telegram documents a question length of 1–300 characters, option text length of 1–100 characters, and 1–12 poll options; the DailyChallenge question-bank rule requires at least two choices, so the adapter accepts 2–12. Validate before HTTP submission and reject invalid content with a controlled permanent failure. Never silently truncate or reorder content. Do not add `correct_option_id`, explanation, quiz fields, or answer-key metadata. Follow the official [`sendPoll`](https://core.telegram.org/bots/api#sendpoll) and [`InputPollOption`](https://core.telegram.org/bots/api#inputpolloption) specifications.
 
 Keeping option order stable makes the future `PollAnswer.option_ids` indexes map deterministically to the saved `question_options.display_order`. The adapter must not evaluate answers or update response records in DC-58. Telegram can deliver `poll_answer` updates only for non-anonymous polls sent by that bot; webhook authentication, update deduplication, identity association, and response processing remain separate work. See the official [PollAnswer](https://core.telegram.org/bots/api#pollanswer) definition.
 

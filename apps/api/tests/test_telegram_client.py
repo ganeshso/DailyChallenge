@@ -35,6 +35,7 @@ class FakeTransport:
         self.response = response or TelegramHttpResponse(200, {}, BOT_BODY)
         self.error = error
         self.calls: list[tuple[str, int, bool]] = []
+        self.bodies: list[Mapping[str, object] | None] = []
 
     def post_json(
         self,
@@ -45,6 +46,7 @@ class FakeTransport:
         json_body: Mapping[str, object] | None = None,
     ) -> TelegramHttpResponse:
         self.calls.append((url, timeout_seconds, follow_redirects))
+        self.bodies.append(json_body)
         if self.error is not None:
             raise self.error
         return self.response
@@ -418,3 +420,110 @@ def test_registration_calls_send_only_minimal_json_bodies() -> None:
         {"chat_id": -123456789},
         {"chat_id": -123456789, "user_id": 123456789},
     ]
+
+
+def test_poll_message_and_close_use_exact_minimal_regular_poll_fields() -> None:
+    class MutationTransport(FakeTransport):
+        def post_json(
+            self,
+            url: str,
+            *,
+            timeout_seconds: int,
+            follow_redirects: bool,
+            json_body: Mapping[str, object] | None = None,
+        ) -> TelegramHttpResponse:
+            self.calls.append((url, timeout_seconds, follow_redirects))
+            self.bodies.append(json_body)
+            if url.endswith("/sendPoll"):
+                return response(
+                    200,
+                    {
+                        "ok": True,
+                        "result": {
+                            "message_id": 71,
+                            "chat": {"id": -10055},
+                            "poll": {"id": "poll-abc"},
+                        },
+                    },
+                )
+            if url.endswith("/stopPoll"):
+                return response(
+                    200,
+                    {
+                        "ok": True,
+                        "result": {
+                            "id": "poll-abc",
+                            "is_closed": True,
+                        },
+                    },
+                )
+            return response(
+                200,
+                {
+                    "ok": True,
+                    "result": {
+                        "message_id": 72,
+                        "chat": {"id": -10055},
+                    },
+                },
+            )
+
+    transport = MutationTransport()
+    client = TelegramBotClient(settings(), transport)
+    poll = client.send_poll(-10055, "Question?", ("First", "Second"))
+    client.stop_poll(-10055, poll.message_id, poll.poll_id)
+    message = client.send_message(-10055, "Group message")
+
+    assert poll.poll_id == "poll-abc"
+    assert message.message_id == 72
+    assert transport.bodies == [
+        {
+            "chat_id": -10055,
+            "question": "Question?",
+            "options": [{"text": "First"}, {"text": "Second"}],
+            "is_anonymous": False,
+            "type": "regular",
+            "allows_multiple_answers": False,
+            "allows_revoting": True,
+            "shuffle_options": False,
+            "allow_adding_options": False,
+        },
+        {"chat_id": -10055, "message_id": 71},
+        {"chat_id": -10055, "text": "Group message"},
+    ]
+
+
+@pytest.mark.parametrize(
+    "error,expected",
+    [
+        (TimeoutError("private"), MessagingErrorCode.UNKNOWN_DELIVERY_OUTCOME),
+        (OSError("private"), MessagingErrorCode.UNKNOWN_DELIVERY_OUTCOME),
+    ],
+)
+def test_mutating_request_transport_failures_are_ambiguous(
+    error: Exception, expected: MessagingErrorCode
+) -> None:
+    client = TelegramBotClient(settings(), FakeTransport(error=error))
+    with pytest.raises(MessagingProviderError) as caught:
+        client.send_message(-10055, "safe")
+    assert caught.value.code is expected
+
+
+def test_rate_limit_retry_delay_is_finite_and_nonnegative() -> None:
+    client = TelegramBotClient(
+        settings(),
+        FakeTransport(response(429, {"ok": False, "parameters": {"retry_after": 8}})),
+    )
+    with pytest.raises(MessagingProviderError) as caught:
+        client.send_message(-10055, "safe")
+    assert caught.value.code is MessagingErrorCode.RATE_LIMITED
+    assert caught.value.retry_after_seconds == 8
+
+
+def test_malformed_success_after_mutation_is_unknown_outcome() -> None:
+    client = TelegramBotClient(
+        settings(), FakeTransport(TelegramHttpResponse(200, {}, b"not-json"))
+    )
+    with pytest.raises(MessagingProviderError) as caught:
+        client.send_message(-10055, "safe")
+    assert caught.value.code is MessagingErrorCode.UNKNOWN_DELIVERY_OUTCOME

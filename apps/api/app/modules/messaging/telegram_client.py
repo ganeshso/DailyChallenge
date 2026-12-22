@@ -34,6 +34,19 @@ class TelegramConnectivityResult:
 
 
 @dataclass(frozen=True)
+class TelegramPollSent:
+    chat_id: int
+    message_id: int
+    poll_id: str
+
+
+@dataclass(frozen=True)
+class TelegramMessageSent:
+    chat_id: int
+    message_id: int
+
+
+@dataclass(frozen=True)
 class TelegramHttpResponse:
     """Bounded response value after the underlying HTTP resource is closed."""
 
@@ -115,9 +128,17 @@ class TelegramBotClient:
         if not isinstance(result, dict):
             raise MessagingProviderError(MessagingErrorCode.PERMANENT_FAILURE)
         bot_id = result.get("id")
-        if type(bot_id) is not int or bot_id <= 0 or result.get("is_bot") is not True:
+        if (
+            type(bot_id) is not int
+            or not 0 < bot_id <= 2**63 - 1
+            or result.get("is_bot") is not True
+        ):
             raise MessagingProviderError(MessagingErrorCode.PERMANENT_FAILURE)
         return TelegramConnectivityResult(bot_id=bot_id)
+
+    def ensure_configured(self) -> None:
+        """Reject disabled or malformed local configuration before database I/O."""
+        self._validated_token()
 
     def get_chat(self, chat_id: int) -> dict[str, object]:
         """Fetch and return a strictly object-shaped Telegram chat result."""
@@ -129,8 +150,82 @@ class TelegramBotClient:
             "getChatMember", {"chat_id": chat_id, "user_id": user_id}
         )
 
-    def _request(self, method: str, body: Mapping[str, object]) -> object | None:
-        if method not in {"getMe", "getChat", "getChatMember"}:
+    def send_poll(
+        self, chat_id: int, question: str, options: tuple[str, ...]
+    ) -> TelegramPollSent:
+        result = self._result_object(
+            "sendPoll",
+            {
+                "chat_id": chat_id,
+                "question": question,
+                "options": [{"text": option} for option in options],
+                "is_anonymous": False,
+                "type": "regular",
+                "allows_multiple_answers": False,
+                "allows_revoting": True,
+                "shuffle_options": False,
+                "allow_adding_options": False,
+            },
+            ambiguous=True,
+        )
+        chat = result.get("chat")
+        poll = result.get("poll")
+        message_id = result.get("message_id")
+        poll_id = poll.get("id") if isinstance(poll, dict) else None
+        result_chat_id = chat.get("id") if isinstance(chat, dict) else None
+        if (
+            type(message_id) is not int
+            or message_id <= 0
+            or message_id > 2**63 - 1
+            or type(result_chat_id) is not int
+            or result_chat_id != chat_id
+            or not isinstance(poll_id, str)
+            or not poll_id.strip()
+            or len(poll_id) > 256
+        ):
+            raise MessagingProviderError(MessagingErrorCode.UNKNOWN_DELIVERY_OUTCOME)
+        return TelegramPollSent(chat_id, message_id, poll_id)
+
+    def stop_poll(
+        self, chat_id: int, message_id: int, expected_poll_id: str
+    ) -> dict[str, object]:
+        result = self._result_object(
+            "stopPoll",
+            {"chat_id": chat_id, "message_id": message_id},
+            ambiguous=True,
+        )
+        if result.get("id") != expected_poll_id or result.get("is_closed") is not True:
+            raise MessagingProviderError(MessagingErrorCode.UNKNOWN_DELIVERY_OUTCOME)
+        return result
+
+    def send_message(self, chat_id: int, text: str) -> TelegramMessageSent:
+        result = self._result_object(
+            "sendMessage", {"chat_id": chat_id, "text": text}, ambiguous=True
+        )
+        chat = result.get("chat")
+        result_chat_id = chat.get("id") if isinstance(chat, dict) else None
+        message_id = result.get("message_id")
+        if (
+            type(message_id) is not int
+            or message_id <= 0
+            or message_id > 2**63 - 1
+            or type(result_chat_id) is not int
+            or result_chat_id != chat_id
+        ):
+            raise MessagingProviderError(MessagingErrorCode.UNKNOWN_DELIVERY_OUTCOME)
+        return TelegramMessageSent(chat_id, message_id)
+
+    def _request(
+        self, method: str, body: Mapping[str, object], *, ambiguous: bool = False
+    ) -> object | None:
+        if method not in {
+            "getMe",
+            "getChat",
+            "getChatMember",
+            "sendPoll",
+            "stopPoll",
+            "sendMessage",
+        }:
             raise MessagingProviderError(MessagingErrorCode.CONFIGURATION_ERROR)
         token = self._validated_token()
         try:
@@ -141,10 +236,20 @@ class TelegramBotClient:
                 json_body=body,
             )
         except (TimeoutError, URLError, OSError, ValueError):
-            raise MessagingProviderError(MessagingErrorCode.TEMPORARY_FAILURE) from None
+            code = (
+                MessagingErrorCode.UNKNOWN_DELIVERY_OUTCOME
+                if ambiguous
+                else MessagingErrorCode.TEMPORARY_FAILURE
+            )
+            raise MessagingProviderError(code) from None
         except Exception:
             # Transport exceptions may include the token-bearing request URL.
-            raise MessagingProviderError(MessagingErrorCode.TEMPORARY_FAILURE) from None
+            code = (
+                MessagingErrorCode.UNKNOWN_DELIVERY_OUTCOME
+                if ambiguous
+                else MessagingErrorCode.TEMPORARY_FAILURE
+            )
+            raise MessagingProviderError(code) from None
 
         payload = self._decode_response(response)
         if response.status_code == 401:
@@ -154,21 +259,44 @@ class TelegramBotClient:
         if response.status_code == 429:
             raise self._rate_limited_error(payload)
         if response.status_code == 408 or response.status_code >= 500:
-            raise MessagingProviderError(MessagingErrorCode.TEMPORARY_FAILURE)
+            code = (
+                MessagingErrorCode.UNKNOWN_DELIVERY_OUTCOME
+                if ambiguous
+                else MessagingErrorCode.TEMPORARY_FAILURE
+            )
+            raise MessagingProviderError(code)
         if not 200 <= response.status_code < 300:
             raise MessagingProviderError(MessagingErrorCode.PERMANENT_FAILURE)
 
         if not isinstance(payload, dict) or payload.get("ok") is not True:
-            raise self._api_failure(payload)
+            if (
+                ambiguous
+                and 200 <= response.status_code < 300
+                and (not isinstance(payload, dict) or payload.get("ok") is not False)
+            ):
+                raise MessagingProviderError(
+                    MessagingErrorCode.UNKNOWN_DELIVERY_OUTCOME
+                )
+            error = self._api_failure(payload)
+            if ambiguous and error.code is MessagingErrorCode.TEMPORARY_FAILURE:
+                raise MessagingProviderError(
+                    MessagingErrorCode.UNKNOWN_DELIVERY_OUTCOME
+                )
+            raise error
         return payload
 
     def _result_object(
-        self, method: str, body: Mapping[str, object]
+        self, method: str, body: Mapping[str, object], *, ambiguous: bool = False
     ) -> dict[str, object]:
-        payload = self._request(method, body)
+        payload = self._request(method, body, ambiguous=ambiguous)
         result = payload.get("result") if isinstance(payload, dict) else None
         if not isinstance(result, dict):
-            raise MessagingProviderError(MessagingErrorCode.PERMANENT_FAILURE)
+            code = (
+                MessagingErrorCode.UNKNOWN_DELIVERY_OUTCOME
+                if ambiguous
+                else MessagingErrorCode.PERMANENT_FAILURE
+            )
+            raise MessagingProviderError(code)
         return result
 
     def _validated_token(self) -> str:
