@@ -61,9 +61,11 @@ Publication atomically validates the active group and currently published compat
 
 The POC application timezone default is `Asia/Kolkata`; every challenge stores an explicit IANA timezone. Publication and closure are timezone-aware instants. The database must not apply a timezone default or hard-coded IST offset. Only currently published questions may be selected; archival after challenge publication does not invalidate historical references.
 
-## Proposed Telegram integration controls (DC-58; no implementation)
+## Telegram integration controls
 
-- Keep the bot token in server-side secret storage. The proposed `DAILY_CHALLENGE_TELEGRAM_ENABLED` flag defaults to false; require an explicit operator action for `getMe` connectivity checks. Use bounded HTTPS requests to the official Telegram Bot API and never log token-bearing request URLs, headers, response bodies, or raw provider exceptions.
+DC-59 implements only secure bot configuration and an explicit `getMe` connectivity check. It does not implement group mappings, poll delivery, webhooks, or provider wiring.
+
+- Keep the bot token in server-side secret storage. `DAILY_CHALLENGE_TELEGRAM_ENABLED` defaults to false; only an explicit operator command invokes `getMe`. Use bounded HTTPS requests to the fixed official Telegram Bot API destination and never log token-bearing request URLs, headers, response bodies, or raw provider exceptions. Reject malformed token characters before constructing the request URL, disable redirects, and do not automatically retry.
 - An Admin must independently confirm a Teacher-identified destination before it is registered. The backend verifies group/supergroup type, configured bot identity, membership, and poll-send permissions. Bot membership does not prove that the group belongs to the Teacher. Admins manage mappings; Teachers may view only mappings for groups they own; students and unauthenticated users cannot manage or read mappings.
 - Proposed mapping storage is API-owned with RLS enabled and direct `PUBLIC`, `anon`, and `authenticated` privileges revoked. No browser policy is added. Application services enforce stored Admin/Teacher roles and group ownership.
 - Open polls use only question text and ordered option text/IDs. Do not send `is_correct`, correct option IDs, explanations, participant lists, student IDs, or other unnecessary student information. A publication-time participant snapshot controls response eligibility inside DailyChallenge; it cannot limit who can see or vote in the Telegram group.

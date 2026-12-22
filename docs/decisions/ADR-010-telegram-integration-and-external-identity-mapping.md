@@ -1,6 +1,6 @@
 # ADR-010: Telegram Integration and External Identity Mapping
 
-- Status: Proposed by DC-58; design only, no implementation or migration.
+- Status: Accepted design; bot settings and explicit connectivity verification implemented by DC-59. Group mapping and messaging integration remain unimplemented; no database migration.
 - Date: 2026-12-22
 - Depends on: [ADR-002](ADR-002-messaging-abstraction.md), [ADR-009](ADR-009-challenge-lifecycle-and-outbox.md), DC-56 provider contracts, and DC-57 transactional outbox.
 
@@ -8,15 +8,15 @@
 
 Daily Challenge has a provider-independent poll/message contract and a manually invoked transactional outbox dispatcher. Telegram is the proposed first real messaging provider for outbound poll publication and closure. The challenge domain must not acquire Telegram identifiers or transport behavior, and a PostgreSQL transaction cannot atomically commit a Telegram side effect.
 
-DC-58 is documentation-only. It proposes the adapter, bot configuration, mapping, delivery rules, and security limits for subsequent stories. It does not add application settings, code, or database migrations.
+DC-58 recorded the adapter, bot configuration, mapping, delivery rules, and security limits. DC-59 implements the disabled-by-default bot settings and explicit `getMe` connectivity operation only. It adds no group mapping, poll delivery, provider wiring, or database migration.
 
 ## Decisions
 
 ### Provider boundary and bot configuration
 
 - Implement a future `TelegramMessagingProvider` behind the existing provider-independent `MessagingProvider` protocol. Keep Bot API IDs, HTTP requests/responses, and error decoding inside `app.modules.messaging`; challenge services continue to write logical provider-neutral outbox events.
-- Keep the bot disabled by default. Proposed settings are `DAILY_CHALLENGE_TELEGRAM_ENABLED=false`, server-secret `DAILY_CHALLENGE_TELEGRAM_BOT_TOKEN`, and a bounded `DAILY_CHALLENGE_TELEGRAM_TIMEOUT_SECONDS` (proposed default 10 seconds, accepted range 1–30 seconds).
-- Validate connectivity only through an explicit operator `getMe` action. Do not call Telegram at application startup or in ordinary automated tests. Use HTTPS, redact token-bearing URLs and request details, and sanitize all errors.
+- Keep the bot disabled by default. DC-59 implements `DAILY_CHALLENGE_TELEGRAM_ENABLED=false`, optional `DAILY_CHALLENGE_TELEGRAM_BOT_TOKEN` as `SecretStr`, and bounded `DAILY_CHALLENGE_TELEGRAM_TIMEOUT_SECONDS` (default 10 seconds, accepted range 1–30 seconds). Token presence and format are checked at the explicit Telegram operation boundary so disabled integration does not block core application startup.
+- DC-59 provides the manual command `uv run python -m app.modules.messaging.telegram_check` from `apps/api`. It accepts no arguments and reports only a numeric bot ID or a sanitized error code. Do not call Telegram at application startup or in ordinary automated tests. Use the official HTTPS host, verify TLS, disable redirects, apply the configured timeout, never automatically retry, and sanitize all errors.
 
 ### Group mapping and approval
 
@@ -52,7 +52,7 @@ DC-58 is documentation-only. It proposes the adapter, bot configuration, mapping
 - The proposed mapping protects recipient authorization and makes destination changes explicit. The persisted provider reference preserves closure even after the current mapping changes.
 - Non-anonymous group polls have inherent identity and visibility exposure; product consent and restricted test groups are required.
 - There is no exactly-once remote-delivery guarantee. Processing events may need operator reconciliation after uncertain outcomes.
-- Quiz mode, live Telegram calls, bot settings, mapping persistence and endpoints, webhooks, response processing, scoring, threshold implementation, explanation delivery, schedulers, and worker services remain future implementation work.
+- Quiz mode, group mapping persistence and endpoints, poll publication/closure, full provider wiring, webhooks, response processing, scoring, threshold implementation, explanation delivery, schedulers, and worker services remain future implementation work. The DC-59 automated suite uses mock transport only; a live operator check remains manual and was not run as part of this implementation.
 
 ## Official API reference
 

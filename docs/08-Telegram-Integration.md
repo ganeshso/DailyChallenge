@@ -2,9 +2,19 @@
 
 ## Status and scope
 
-DC-56 implements the provider-independent `MessagingProvider` contracts. DC-57 implements the transactional outbox and manually invoked dispatcher. DC-58 proposes the Telegram adapter, secure configuration, and Admin-approved group mapping; it adds documentation only. No Telegram adapter, bot configuration, mapping table, endpoint, migration, webhook, scheduler, or live provider call is implemented.
+DC-56 implements the provider-independent `MessagingProvider` contracts. DC-57 implements the transactional outbox and manually invoked dispatcher. DC-58 proposes the Telegram adapter, secure configuration, and Admin-approved group mapping. DC-59 implements disabled-by-default bot settings and an explicitly invoked `getMe` connectivity check with a minimal HTTPS transport. Poll/group delivery, group mapping, webhook, scheduler, and full provider remain unimplemented.
 
 Regular Poll mode is the only challenge poll mode for Sprint 5. Telegram Quiz mode is a possible future enhancement for standalone practice and assessments, with a separate product and privacy review. Do not send correctness identifiers or explanations to Telegram for Sprint 5 challenges.
+
+### Local bot connectivity check (DC-59)
+
+From `apps/api`, place the token in the private ignored `.env` file and set `DAILY_CHALLENGE_TELEGRAM_ENABLED=true`. Use a synthetic or dedicated test bot; never pass the token as a command-line argument.
+
+```powershell
+uv run python -m app.modules.messaging.telegram_check
+```
+
+Success prints only `Telegram connectivity verified (bot id: 123456789).` A controlled failure prints a sanitized code such as `Telegram connectivity failed: configuration_error.` and exits nonzero. To disable the integration, set `DAILY_CHALLENGE_TELEGRAM_ENABLED=false`; then even a configured token cannot trigger a request. Missing, blank, or malformed credentials fail before network I/O. The command is never run at startup or from ordinary tests. Mocked tests do not contact Telegram; no live validation is claimed for this story.
 
 ## Proposed component boundary
 
@@ -49,17 +59,17 @@ The concrete package names and endpoints belong to implementation stories. Teleg
 
 ## Bot configuration and connectivity
 
-Follow the existing Pydantic settings conventions in `app.core.config`, but add these settings only in a later implementation story:
+DC-59 implements these Pydantic settings in `app.core.config`:
 
-| Proposed setting | Default and rule |
+| Setting | Default and rule |
 | --- | --- |
 | `DAILY_CHALLENGE_TELEGRAM_ENABLED` | `false`; fail closed when disabled |
-| `DAILY_CHALLENGE_TELEGRAM_BOT_TOKEN` | Required only when enabled; server-side secret storage only |
-| `DAILY_CHALLENGE_TELEGRAM_TIMEOUT_SECONDS` | Proposed default `10`, validated within `1..30` seconds |
+| `DAILY_CHALLENGE_TELEGRAM_BOT_TOKEN` | Optional `SecretStr`; required and format-checked only when an operation is invoked while enabled |
+| `DAILY_CHALLENGE_TELEGRAM_TIMEOUT_SECONDS` | Default `10`, validated within `1..30` seconds |
 
-Use Telegram's official HTTPS Bot API endpoint and POST JSON bodies. Telegram's token is part of the request URL format, so redact the complete URL from HTTP client logs, traces, exceptions, and metrics. Disable request/response body logging and avoid redirects that could forward a credential-bearing URL. Do not put the token in source control, frontend configuration, database rows, poll references, or user-visible errors.
+DC-59's minimal client supports only `getMe`: it sends a JSON POST to the fixed `https://api.telegram.org` host, uses verified TLS, a bounded timeout, and disabled redirects. It has no automatic retry and does not accept an API base URL. Telegram's token is part of the request URL format, so never log the complete URL, request details, or raw exception. Do not put the token in source control, frontend configuration, database rows, poll references, command arguments, or user-visible errors.
 
-Connectivity validation is an explicit operator action that calls `getMe` and reports only a sanitized success or failure and the bot's nonsecret numeric identity. Do not call Telegram at application startup, in ordinary unit tests, or merely because a setting is present. Real-provider tests need explicit opt-in and private test groups only.
+Connectivity validation is the explicit `uv run python -m app.modules.messaging.telegram_check` operator command from `apps/api`. It reports only a sanitized success/failure code and the bot's numeric ID. Do not call Telegram at application startup, in ordinary unit tests, or merely because a setting is present. DC-59 tests inject mocked transport and make no live request.
 
 ## Telegram group registration and authorization
 
