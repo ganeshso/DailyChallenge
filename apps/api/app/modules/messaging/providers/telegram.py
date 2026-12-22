@@ -92,6 +92,14 @@ class TelegramMessagingProvider:
                 bot.bot_id, chat_id, request.challenge_id, sent.message_id, sent.poll_id
             )
         )
+        try:
+            _decode_reference(reference)
+        except MessagingProviderError:
+            # Telegram may have created the poll, but the reference cannot be
+            # stored and later used safely. The outcome must be reconciled.
+            raise MessagingProviderError(
+                MessagingErrorCode.UNKNOWN_DELIVERY_OUTCOME
+            ) from None
         return PublishPollResult(poll_reference=reference)
 
     async def close_poll(self, request: ClosePollRequest) -> ClosePollResult:
@@ -187,9 +195,9 @@ def _decode_reference(value: str) -> _PollReference:
         bot_id = payload["bot_id"]
         message_id = payload["message_id"]
         poll_id = payload["poll_id"]
-        if type(bot_id) is not int or bot_id <= 0:
+        if type(bot_id) is not int or not 0 < bot_id <= 2**63 - 1:
             raise ValueError
-        if type(message_id) is not int or message_id <= 0:
+        if type(message_id) is not int or not 0 < message_id <= 2**63 - 1:
             raise ValueError
         if not isinstance(poll_id, str) or not poll_id.strip() or len(poll_id) > 256:
             raise ValueError
@@ -200,9 +208,10 @@ def _decode_reference(value: str) -> _PollReference:
             or not _INTEGER_LIMITS[0] <= chat_id <= _INTEGER_LIMITS[1]
         ):
             raise ValueError
-        return _PollReference(
-            bot_id, chat_id, UUID(payload["challenge_id"]), message_id, poll_id
-        )
+        challenge_id = payload["challenge_id"]
+        if not isinstance(challenge_id, str):
+            raise ValueError
+        return _PollReference(bot_id, chat_id, UUID(challenge_id), message_id, poll_id)
     except (ValueError, TypeError, KeyError, RecursionError, json.JSONDecodeError):
         raise MessagingProviderError(
             MessagingErrorCode.UNKNOWN_POLL_REFERENCE

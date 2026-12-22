@@ -58,4 +58,4 @@ DC-58 recorded the adapter, bot configuration, mapping, delivery rules, and secu
 
 ## Official API reference
 
-The proposed fields, limits, and operation semantics follow Telegram's current [Bot API documentation](https://core.telegram.org/bots/api), including [`sendPoll`](https://core.telegram.org/bots/api#sendpoll), [`stopPoll`](https://core.telegram.org/bots/api#stoppoll), [`getMe`](https://core.telegram.org/bots/api#getme), and [`PollAnswer`](https://core.telegram.org/bots/api#pollanswer).
+The fields, limits, and operation semantics follow Telegram's [Bot API documentation](https://core.telegram.org/bots/api), including [`sendPoll`](https://core.telegram.org/bots/api#sendpoll), whose `options` value is an array of [`InputPollOption`](https://core.telegram.org/bots/api#inputpolloption) objects carrying only `text` for this integration, [`stopPoll`](https://core.telegram.org/bots/api#stoppoll), [`getMe`](https://core.telegram.org/bots/api#getme), and [`PollAnswer`](https://core.telegram.org/bots/api#pollanswer).

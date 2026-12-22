@@ -28,13 +28,14 @@ class _Client:
     def __init__(self) -> None:
         self.calls: list[tuple[object, ...]] = []
         self.poll = TelegramPollSent(-10055, 71, "poll-abc")
+        self.bot_id = 12345
 
     def ensure_configured(self) -> None:
         self.calls.append(("configured",))
 
     def verify_connectivity(self) -> SimpleNamespace:
         self.calls.append(("getMe",))
-        return SimpleNamespace(bot_id=12345)
+        return SimpleNamespace(bot_id=self.bot_id)
 
     def send_poll(self, chat_id: int, question: str, options: tuple[str, ...]):
         self.calls.append(("sendPoll", chat_id, question, options))
@@ -239,6 +240,55 @@ def test_malformed_and_mismatched_references_fail_before_stop_poll() -> None:
         )
     assert caught.value.code is MessagingErrorCode.POLL_CHALLENGE_MISMATCH
     assert len(client.calls) == calls_before_challenge_mismatch
+
+
+@pytest.mark.parametrize("challenge_id", [12, [], {}, None])
+def test_non_string_reference_challenge_ids_are_sanitized(
+    challenge_id: object,
+) -> None:
+    request = _request()
+    payload = {
+        "bot_id": 12345,
+        "chat_id": -10055,
+        "challenge_id": challenge_id,
+        "message_id": 71,
+        "poll_id": "poll-abc",
+    }
+    encoded = (
+        base64.urlsafe_b64encode(json.dumps(payload).encode()).decode().rstrip("=")
+    )
+    with pytest.raises(MessagingProviderError) as caught:
+        asyncio.run(
+            _provider(_Client()).close_poll(
+                ClosePollRequest(
+                    challenge_id=request.challenge_id,
+                    poll_reference=f"telegram-poll:v1:{encoded}",
+                    idempotency_key="close-malformed-reference",
+                )
+            )
+        )
+    assert caught.value.code is MessagingErrorCode.UNKNOWN_POLL_REFERENCE
+
+
+@pytest.mark.parametrize(
+    "message_id,poll_id",
+    [(2**63, "poll-abc"), (71, "p" * 257)],
+)
+def test_unrepresentable_telegram_poll_identifiers_are_ambiguous(
+    message_id: int, poll_id: str
+) -> None:
+    request = _request()
+    client = _Client()
+    client.poll = TelegramPollSent(-10055, message_id, poll_id)
+    context = TelegramDispatchContext(
+        request.challenge_id, request.learning_group_id, -10055
+    )
+
+    with pytest.raises(MessagingProviderError) as caught:
+        asyncio.run(_provider(client).publish_poll(request, dispatch_context=context))
+
+    assert caught.value.code is MessagingErrorCode.UNKNOWN_DELIVERY_OUTCOME
+    assert any(call[0] == "sendPoll" for call in client.calls)
 
 
 def test_group_message_uses_approved_mapping_and_private_message_is_unavailable() -> (

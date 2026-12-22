@@ -480,7 +480,7 @@ def test_poll_message_and_close_use_exact_minimal_regular_poll_fields() -> None:
         {
             "chat_id": -10055,
             "question": "Question?",
-            "options": ["First", "Second"],
+            "options": [{"text": "First"}, {"text": "Second"}],
             "is_anonymous": False,
             "type": "regular",
             "allows_multiple_answers": False,

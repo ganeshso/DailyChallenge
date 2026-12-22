@@ -128,7 +128,11 @@ class TelegramBotClient:
         if not isinstance(result, dict):
             raise MessagingProviderError(MessagingErrorCode.PERMANENT_FAILURE)
         bot_id = result.get("id")
-        if type(bot_id) is not int or bot_id <= 0 or result.get("is_bot") is not True:
+        if (
+            type(bot_id) is not int
+            or not 0 < bot_id <= 2**63 - 1
+            or result.get("is_bot") is not True
+        ):
             raise MessagingProviderError(MessagingErrorCode.PERMANENT_FAILURE)
         return TelegramConnectivityResult(bot_id=bot_id)
 
@@ -154,7 +158,7 @@ class TelegramBotClient:
             {
                 "chat_id": chat_id,
                 "question": question,
-                "options": list(options),
+                "options": [{"text": option} for option in options],
                 "is_anonymous": False,
                 "type": "regular",
                 "allows_multiple_answers": False,
@@ -172,10 +176,12 @@ class TelegramBotClient:
         if (
             type(message_id) is not int
             or message_id <= 0
+            or message_id > 2**63 - 1
             or type(result_chat_id) is not int
             or result_chat_id != chat_id
             or not isinstance(poll_id, str)
             or not poll_id.strip()
+            or len(poll_id) > 256
         ):
             raise MessagingProviderError(MessagingErrorCode.UNKNOWN_DELIVERY_OUTCOME)
         return TelegramPollSent(chat_id, message_id, poll_id)
@@ -202,6 +208,7 @@ class TelegramBotClient:
         if (
             type(message_id) is not int
             or message_id <= 0
+            or message_id > 2**63 - 1
             or type(result_chat_id) is not int
             or result_chat_id != chat_id
         ):
