@@ -1,6 +1,7 @@
 """Sanitized provider-independent delivery failures."""
 
 from enum import StrEnum
+from math import isfinite
 
 
 class MessagingErrorCode(StrEnum):
@@ -11,6 +12,7 @@ class MessagingErrorCode(StrEnum):
     UNKNOWN_DELIVERY_OUTCOME = "unknown_delivery_outcome"
     IDEMPOTENCY_CONFLICT = "idempotency_conflict"
     UNKNOWN_POLL_REFERENCE = "unknown_poll_reference"
+    POLL_CHALLENGE_MISMATCH = "poll_challenge_mismatch"
 
 
 _SAFE_MESSAGES = {
@@ -29,6 +31,9 @@ _SAFE_MESSAGES = {
     MessagingErrorCode.UNKNOWN_POLL_REFERENCE: (
         "Poll reference is not known to this provider instance."
     ),
+    MessagingErrorCode.POLL_CHALLENGE_MISMATCH: (
+        "Poll reference does not belong to this challenge."
+    ),
 }
 
 
@@ -41,10 +46,15 @@ class MessagingProviderError(Exception):
         *,
         retry_after_seconds: float | None = None,
     ) -> None:
-        if retry_after_seconds is not None and (
-            code is not MessagingErrorCode.RATE_LIMITED or retry_after_seconds < 0
+        if (
+            retry_after_seconds is not None
+            and code is not MessagingErrorCode.RATE_LIMITED
         ):
             raise ValueError("Retry delay is valid only for rate-limited failures.")
+        if retry_after_seconds is not None and (
+            not isfinite(retry_after_seconds) or retry_after_seconds < 0
+        ):
+            raise ValueError("Retry delay must be finite and nonnegative.")
         self.code = code
         self.retryable = code in {
             MessagingErrorCode.TEMPORARY_FAILURE,

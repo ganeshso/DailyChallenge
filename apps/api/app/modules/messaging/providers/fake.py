@@ -4,6 +4,7 @@ import json
 from dataclasses import dataclass
 from enum import StrEnum
 from hashlib import sha256
+from uuid import UUID
 
 from app.modules.messaging.contracts import (
     ClosePollRequest,
@@ -53,7 +54,7 @@ class FakeMessagingProvider:
     def __init__(self) -> None:
         self.calls: list[FakeProviderCall] = []
         self._deliveries: dict[str, tuple[str, MessagingResult]] = {}
-        self._polls: dict[str, bool] = {}
+        self._polls: dict[str, tuple[UUID, bool]] = {}
         self._failures: dict[FakeOperation, list[_Failure]] = {}
 
     def fail_next(
@@ -74,7 +75,8 @@ class FakeMessagingProvider:
         return self._execute(FakeOperation.PUBLISH_POLL, request)
 
     async def close_poll(self, request: ClosePollRequest) -> ClosePollResult:
-        if request.poll_reference not in self._polls:
+        poll = self._polls.get(request.poll_reference)
+        if poll is None:
             error = MessagingProviderError(MessagingErrorCode.UNKNOWN_POLL_REFERENCE)
             self.calls.append(
                 FakeProviderCall(
@@ -82,8 +84,16 @@ class FakeMessagingProvider:
                 )
             )
             raise error
+        owner_challenge_id, is_closed = poll
+        if owner_challenge_id != request.challenge_id:
+            self.calls.append(
+                FakeProviderCall(
+                    FakeOperation.CLOSE_POLL, request, FakeCallOutcome.FAILED
+                )
+            )
+            raise MessagingProviderError(MessagingErrorCode.POLL_CHALLENGE_MISMATCH)
         result = self._execute(FakeOperation.CLOSE_POLL, request)
-        self._polls[request.poll_reference] = True
+        self._polls[request.poll_reference] = (owner_challenge_id, True)
         return result
 
     async def send_group_message(self, request: GroupMessageRequest) -> MessageResult:
@@ -127,7 +137,8 @@ class FakeMessagingProvider:
                     result,
                 )
                 if isinstance(result, PublishPollResult):
-                    self._polls[result.poll_reference] = False
+                    assert isinstance(request, PublishPollRequest)
+                    self._polls[result.poll_reference] = (request.challenge_id, False)
                 self.calls.append(
                     FakeProviderCall(
                         operation, request, FakeCallOutcome.UNKNOWN, result
@@ -143,7 +154,8 @@ class FakeMessagingProvider:
 
         result = self._make_result(operation, request)
         if isinstance(result, PublishPollResult):
-            self._polls[result.poll_reference] = False
+            assert isinstance(request, PublishPollRequest)
+            self._polls[result.poll_reference] = (request.challenge_id, False)
         self._deliveries[request.idempotency_key] = (
             f"{operation.value}:{fingerprint}",
             result,

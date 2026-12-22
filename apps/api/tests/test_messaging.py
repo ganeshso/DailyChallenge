@@ -1,6 +1,7 @@
 """Provider-neutral messaging contract and fake provider tests."""
 
 import asyncio
+import math
 from uuid import UUID
 
 import pytest
@@ -189,6 +190,55 @@ def test_repeated_close_is_idempotent() -> None:
     assert repeated.closed is True and repeated.deduplicated is True
 
 
+def test_poll_cannot_be_closed_by_another_challenge() -> None:
+    provider = FakeMessagingProvider()
+    poll = run(provider.publish_poll(poll_request()))
+    wrong_challenge = UUID("77777777-7777-4777-8777-777777777777")
+    wrong_request = ClosePollRequest(
+        challenge_id=wrong_challenge,
+        poll_reference=poll.poll_reference,
+        idempotency_key="foreign-challenge-close",
+    )
+
+    with pytest.raises(MessagingProviderError) as error:
+        run(provider.close_poll(wrong_request))
+
+    assert error.value.code is MessagingErrorCode.POLL_CHALLENGE_MISMATCH
+    assert "does not belong" in str(error.value)
+    assert provider._polls[poll.poll_reference] == (CHALLENGE_ID, False)
+    assert "foreign-challenge-close" not in provider._deliveries
+    assert provider.calls[-1].outcome is FakeCallOutcome.FAILED
+
+    valid_close = ClosePollRequest(
+        challenge_id=CHALLENGE_ID,
+        poll_reference=poll.poll_reference,
+        idempotency_key="valid-challenge-close",
+    )
+    result = run(provider.close_poll(valid_close))
+    assert result.closed is True
+    assert provider._polls[poll.poll_reference] == (CHALLENGE_ID, True)
+
+
+def test_ambiguous_poll_publication_records_challenge_and_deduplicates_retry() -> None:
+    provider = FakeMessagingProvider()
+    request = poll_request(idempotency_key="ambiguous-poll-publication")
+    provider.fail_next(
+        FakeOperation.PUBLISH_POLL, MessagingErrorCode.UNKNOWN_DELIVERY_OUTCOME
+    )
+
+    with pytest.raises(MessagingProviderError) as error:
+        run(provider.publish_poll(request))
+
+    assert error.value.code is MessagingErrorCode.UNKNOWN_DELIVERY_OUTCOME
+    assert error.value.retryable is False
+    uncertain_reference = provider.calls[-1].result.poll_reference
+    assert provider._polls[uncertain_reference] == (CHALLENGE_ID, False)
+    repeated = run(provider.publish_poll(request))
+    assert repeated.poll_reference == uncertain_reference
+    assert repeated.deduplicated is True
+    assert provider._polls[uncertain_reference] == (CHALLENGE_ID, False)
+
+
 @pytest.mark.parametrize(
     ("code", "retryable", "delay"),
     [
@@ -256,3 +306,19 @@ def test_provider_errors_are_sanitized_and_retry_delay_is_rate_limit_only() -> N
         MessagingProviderError(
             MessagingErrorCode.TEMPORARY_FAILURE, retry_after_seconds=1
         )
+
+
+@pytest.mark.parametrize("delay", [math.nan, math.inf, -math.inf, -0.01])
+def test_rate_limit_retry_delay_rejects_nonfinite_or_negative(delay: float) -> None:
+    with pytest.raises(ValueError):
+        MessagingProviderError(
+            MessagingErrorCode.RATE_LIMITED, retry_after_seconds=delay
+        )
+
+
+@pytest.mark.parametrize("delay", [0.0, 2.5])
+def test_rate_limit_retry_delay_accepts_finite_nonnegative_values(delay: float) -> None:
+    error = MessagingProviderError(
+        MessagingErrorCode.RATE_LIMITED, retry_after_seconds=delay
+    )
+    assert error.retry_after_seconds == delay
