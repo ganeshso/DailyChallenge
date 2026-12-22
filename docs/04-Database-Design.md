@@ -43,7 +43,8 @@ Rows involving `challenges`, `challenge_participants`, and `message_outbox` desc
 | `user_profiles` → `challenges` | 1 → many | Creator/owner attribution is stored from the verified active profile. |
 | `challenges` → `challenge_participants` | 1 → many | Publication snapshots each eligible student once; snapshots are retained. |
 | `students` → `challenge_participants` | 1 → many | Student identity is retained by a restrictive FK and minimal display/grade snapshots. |
-| **Proposed DC-52:** `challenges` → `message_outbox` | 1 → many | Lifecycle events enqueue provider-independent deliveries in the same transaction. |
+| **Implemented DC-57:** `challenges` → `message_outbox` | 1 → many | Lifecycle events enqueue provider-independent deliveries in the same transaction. |
+| **Proposed DC-58:** `learning_groups` → `telegram_group_mappings` | 1 → 0..1 | An Admin-confirmed destination maps one internal group to one Telegram chat; no model or migration exists yet. |
 
 ## Table definitions
 
@@ -302,7 +303,7 @@ Immutable eligibility snapshot created atomically with publication. Use composit
 
 Named constraints: `pk_challenge_participants`, `fk_challenge_participants_challenge`, `fk_challenge_participants_student`, `ck_challenge_participants_name_nonblank`, and `ck_challenge_participants_grade_range`. Index `ix_challenge_participants_student_challenge` on `(student_id, challenge_id)` supports a student's challenge history. The insert guard permits inserts only while the parent is a draft; update and delete are rejected. Deferred database constraints require each inserted participant row to belong to a published challenge at commit and require at least one participant when a challenge transitions to published. These database checks enforce immutability and nonempty publication; they do not determine whether every eligible student was included. The service locks the eligible roster in the established order, compares the candidate IDs with the full current roster, then stages the rows in the caller's transaction. DC-57 stages the snapshot, lifecycle transition, and outbox event in one transaction. The helper acquires the challenge row lock last; the participant INSERT trigger reacquires that same row lock in the same transaction, so it does not add a lock after the challenge row. API routes do not expose direct snapshot mutation. Student display name, current class, or membership changes do not rewrite historical eligibility. Future responses should reference `(challenge_id, student_id)` so a non-snapshot student cannot submit.
 
-The eligible count is `count(*)` over this snapshot, not a live membership query. The participation threshold remains `ceil(snapshot_count * 0.5)` from the functional requirements. Do not persist a redundant count unless later requirements show a measured need.
+The eligible count is the number of rows in this snapshot, not a live membership query. Participation counts distinct snapshot students with a valid current response, not raw votes or updates. The configurable group-explanation threshold defaults to 60%; the required count is `ceil(snapshot_count * configured_threshold)`. Threshold configuration and response evaluation remain unimplemented product decisions; keep the final group explanation at poll closure regardless of whether the participation threshold was reached.
 
 ### `message_outbox` (implemented by DC-57, revisions `0009_message_outbox` and `0010_outbox_refs`)
 
@@ -346,6 +347,26 @@ For mixed-grade groups, the one question's grade determines eligibility: only ac
 ## Future-domain boundaries
 
 DC-34 defined the original nine entities above. DC-52 accepted the design for `challenges`, `challenge_participants`, and `message_outbox`; DC-53, DC-55, and DC-57 implement those tables. Challenge responses, badges, student badges, point transactions, provider identity mappings, Telegram updates, and an auditable scoring ledger remain deferred. The participant composite key is the eligibility boundary for future responses; scoring must use an auditable ledger in its own story.
+
+### Proposed `telegram_group_mappings` (DC-58 design only; no migration)
+
+One administrator-approved mapping connects one internal learning group to one Telegram group or supergroup. Telegram identifiers stay in this messaging-owned table and in the provider-specific opaque poll reference; they do not enter challenge services or the provider-neutral publication payload.
+
+| Column | PostgreSQL type | Nullable | Default | Constraint / reference |
+| --- | --- | --- | --- | --- |
+| `id` | `uuid` | No | `gen_random_uuid()` | PK |
+| `learning_group_id` | `uuid` | No | — | FK → `learning_groups(id)` `ON DELETE RESTRICT ON UPDATE RESTRICT`; unique, one mapping per internal group |
+| `telegram_chat_id` | `bigint` | No | — | Signed 64-bit Telegram group/supergroup ID; unique |
+| `registration_status` | `text` | No | `'active'` | Check: `active`, `inactive`; only admin-confirmed and verified mappings are stored |
+| `registered_by_user_profile_id` | `uuid` | No | — | FK → `user_profiles(id)` `ON DELETE RESTRICT ON UPDATE RESTRICT`; administrator who confirmed registration |
+| `created_at` | `timestamptz` | No | `now()` | Audit timestamp |
+| `updated_at` | `timestamptz` | No | `now()` | Shared update trigger |
+
+Proposed named constraints are `pk_telegram_group_mappings`, `fk_telegram_group_mappings_group`, `fk_telegram_group_mappings_registered_by`, `uq_telegram_group_mappings_learning_group`, `uq_telegram_group_mappings_telegram_chat`, and `ck_telegram_group_mappings_status`. The unique learning-group and chat constraints supply lookup indexes; add `ix_telegram_group_mappings_registered_by` for profile-reference checks. Enable RLS and revoke direct `PUBLIC`, `anon`, and `authenticated` privileges without browser policies. Application services enforce Admin mapping management and Teacher read access only for owned groups.
+
+Teachers may identify a destination and add the bot, but only an authenticated Admin can independently confirm and manage the mapping. The server verifies the chat is a group/supergroup, calls `getMe` and `getChatMember` to validate the configured bot's identity and membership, and checks that bot permissions allow sending polls. Bot membership alone is not proof that the chat belongs to a Teacher's learning group.
+
+Mapping changes take the learning-group lock before the mapping and outbox locks. Reject a chat-ID change or deactivation while that group's publication event is pending, processing, or has an unresolved ambiguous outcome. Dispatcher preflight uses the same group-first ordering and snapshots the mapping before commit. Once a poll is sent, later closure uses the persisted provider reference for the original Telegram chat, never the group's current mapping. Registration status or mapping changes must not rewrite historical poll references.
 
 ## Open questions for later stories
 

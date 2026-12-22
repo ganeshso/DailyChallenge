@@ -24,7 +24,26 @@ The agreed core database model is documented in [Database Design](04-Database-De
 
 ## Messaging boundary
 
-Challenge and scoring services must not call Telegram SDK methods directly. DC-56 adds `app.modules.messaging.provider.MessagingProvider`, a provider-independent asynchronous interface for poll publication/closure and group/private messages. Pydantic request/result contracts carry logical application IDs and opaque provider references. The poll contract explicitly permits student-visible content and rejects additional top-level or option fields, including answer-key metadata. A deterministic, in-memory fake supports unit tests; it is not wired as a production provider. Controlled errors distinguish safe transient/rate-limit retries from permanent/configuration failures and ambiguous delivery outcomes. DC-57 will provide explicit wiring and transactional outbox integration; no live adapter, worker, or retry scheduler is included here.
+Challenge and scoring services must not call Telegram SDK methods directly. DC-56 implements `app.modules.messaging.provider.MessagingProvider`, a provider-independent asynchronous interface for poll publication/closure and group/private messages. DC-57 implements the outbox and a manually invoked dispatcher; callers inject a provider and provider calls occur after lifecycle commit. The deterministic in-memory fake is not wired in production. DC-58 proposes a Telegram adapter and group mapping only; no Telegram adapter, credentials, registration endpoint, inbound processor, worker, or scheduler is implemented.
+
+### Proposed Telegram component flow (DC-58; not implemented)
+
+```mermaid
+graph LR
+    Staff[Admin or Teacher] --> ChallengeService[Challenge service]
+    ChallengeService -->|atomic lifecycle and event transaction| Outbox[(message_outbox)]
+    Operator[Manual operator] --> Dispatcher[Outbox dispatcher]
+    Dispatcher -->|claim, commit, then call| Contract[MessagingProvider]
+    Contract --> TelegramAdapter[TelegramMessagingProvider]
+    TelegramAdapter --> MappingRepo[Telegram group mapping repository]
+    MappingRepo --> MappingDB[(telegram_group_mappings - proposed)]
+    TelegramAdapter -->|HTTPS Bot API| Telegram[Telegram Bot API]
+    Telegram -->|Message and poll identifiers| TelegramAdapter
+    TelegramAdapter -->|opaque provider reference| Dispatcher
+    Dispatcher -->|separate result transaction| Outbox
+```
+
+The adapter owns Telegram IDs, HTTP transport, Bot API response parsing, and the versioned provider reference. The challenge service and provider-neutral event payload retain only logical challenge/group/question IDs and student-visible poll content. DC-62 must lock the learning group, then the approved mapping, before locking/claiming a publication outbox row. It passes the captured destination to the adapter in a call-scoped internal `TelegramDispatchContext` alongside the unchanged `PublishPollRequest`; the adapter cannot re-resolve the mapping after claim commit. A close event is eligible only after publication is sent with a valid provider reference. If publication is terminally unsuccessful, stale, or ambiguous, closure stays blocked for explicit operator resolution. See [Telegram Integration](08-Telegram-Integration.md) for the detailed dispatch and closure rules.
 
 ## Background work
 

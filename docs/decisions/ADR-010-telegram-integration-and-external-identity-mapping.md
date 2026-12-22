@@ -1,0 +1,59 @@
+# ADR-010: Telegram Integration and External Identity Mapping
+
+- Status: Proposed by DC-58; design only, no implementation or migration.
+- Date: 2026-12-22
+- Depends on: [ADR-002](ADR-002-messaging-abstraction.md), [ADR-009](ADR-009-challenge-lifecycle-and-outbox.md), DC-56 provider contracts, and DC-57 transactional outbox.
+
+## Context
+
+Daily Challenge has a provider-independent poll/message contract and a manually invoked transactional outbox dispatcher. Telegram is the proposed first real messaging provider for outbound poll publication and closure. The challenge domain must not acquire Telegram identifiers or transport behavior, and a PostgreSQL transaction cannot atomically commit a Telegram side effect.
+
+DC-58 is documentation-only. It proposes the adapter, bot configuration, mapping, delivery rules, and security limits for subsequent stories. It does not add application settings, code, or database migrations.
+
+## Decisions
+
+### Provider boundary and bot configuration
+
+- Implement a future `TelegramMessagingProvider` behind the existing provider-independent `MessagingProvider` protocol. Keep Bot API IDs, HTTP requests/responses, and error decoding inside `app.modules.messaging`; challenge services continue to write logical provider-neutral outbox events.
+- Keep the bot disabled by default. Proposed settings are `DAILY_CHALLENGE_TELEGRAM_ENABLED=false`, server-secret `DAILY_CHALLENGE_TELEGRAM_BOT_TOKEN`, and a bounded `DAILY_CHALLENGE_TELEGRAM_TIMEOUT_SECONDS` (proposed default 10 seconds, accepted range 1–30 seconds).
+- Validate connectivity only through an explicit operator `getMe` action. Do not call Telegram at application startup or in ordinary automated tests. Use HTTPS, redact token-bearing URLs and request details, and sanitize all errors.
+
+### Group mapping and approval
+
+- Propose one API-owned `telegram_group_mappings` row per internal learning group and one row per Telegram group/supergroup. Store a UUID, restrictive learning-group FK, signed 64-bit Telegram chat ID, active/inactive registration status, confirming Admin profile FK, and created/updated timestamps. Add unique constraints on internal group and Telegram chat, the status check, audit trigger, RLS, and revoked `PUBLIC`, `anon`, and `authenticated` grants. The proposed schema and ERD are in [Database Design](../04-Database-Design.md) and [Database ERD](../05-Database-ERD.md).
+- A Teacher may identify the target and add the bot, but an Admin independently confirms that it is the intended recipient. The backend verifies group/supergroup type, bot identity, current membership, and poll-send permission before persisting an active mapping. Bot membership is not proof of teacher ownership.
+- Admins manage mappings. Teachers may view mappings only for groups they own. Students and unauthenticated users have no mapping access.
+- Serialize destination selection and mapping edits with the order learning group → mapping → publication outbox. DC-62 must acquire the group and mapping locks before it locks and claims the publication outbox row. It captures the approved destination in an internal, call-scoped `TelegramDispatchContext` and passes that context alongside the unchanged provider-neutral `PublishPollRequest`. The destination is not added to the request or persisted event payload. After claim commit, the adapter must use the captured context and must not re-resolve the mapping. Mapping edits are rejected while the group's publication event is pending, processing, or unresolved after an ambiguous outcome. A later closure always uses the original persisted poll reference, never the current mapping.
+
+### Poll type, eligibility, and privacy
+
+- Sprint 5 uses Telegram Regular Poll mode only, with `is_anonymous=false`, `allows_multiple_answers=false`, `allows_revoting=true`, `shuffle_options=false`, and `allow_adding_options=false`. Preserve option order. Validate Telegram limits and reject incompatible content without truncation. Never send answer keys, explanations, student lists, or unnecessary personal information.
+- Non-anonymous polls can expose voter identity and selections to group members. The publication-time participant snapshot constrains future DailyChallenge response eligibility but cannot limit Telegram visibility or voters. Disclose that limitation before connecting a group. Real Sprint 5 testing is explicitly opted in and limited to private test groups, synthetic data, and adults.
+- Telegram Quiz mode is a potential future enhancement for standalone practice and assessments. It is not used for Daily Challenge in Sprint 5 and does not justify transmitting answer keys in the current integration.
+- Group explanation participation is configurable with a 60% default. Future response processing counts distinct eligible students in the frozen publication-time participant snapshot who have a valid current response. Required count rounds upward: `ceil(snapshot_count * configured_threshold)`. This decision changes only the threshold explanation; the final group explanation at poll closure remains required regardless of threshold. Threshold configuration/evaluation and explanation processing are not implemented by DC-58.
+
+### Durable reference and outbox
+
+- Reuse nullable `message_outbox.provider_reference`. Proposed reference is versioned/provider-discriminated and carries original bot identity, chat ID, message ID, poll ID, and challenge ID. It contains no credential and is opaque to the provider-neutral interface. Validate its challenge and bot association before closure.
+- Telegram `stopPoll` uses the stored original chat and message IDs. Do not resolve the current group mapping when closing a historical poll. A separate poll-delivery table is not needed while a challenge has one publish event, one close event, and one durable reference.
+- Preserve DC-57 transaction boundaries: publication plus snapshot plus event are atomic; closure plus event are atomic; claim commits before provider I/O; results save in a separate transaction. No Telegram call occurs inside a lifecycle transaction.
+- Preflight a queued publication against current challenge state, deadline, and active mapping. Do not publish a challenge known to be closed or expired; treat that publication as stale/terminally unsuccessful. Preserve DC-57's gate: a close event is claimable only after successful publication with a valid persisted provider reference. If publication is terminally unsuccessful or stale, keep closure blocked for explicit operator resolution. Do not automatically treat closure as a no-op or bypass this gate. Concurrent closure during a Telegram call leaves closure queued until publication is reconciled and the reference is persisted.
+- An external Telegram side effect cannot be made atomic with PostgreSQL and Telegram does not accept the outbox idempotency key for `sendPoll`; do not claim exactly-once delivery. Unknown outcomes, unexpected exceptions, and database failure after Telegram success must not be blindly retried. Never fabricate a provider reference to release closure.
+
+### Errors and operator reconciliation
+
+- Missing/disabled credentials and confirmed invalid bot identity map to sanitized `CONFIGURATION_ERROR`; invalid chat, permissions, or request rejected by Telegram map to a permanent failure; 429 `retry_after` maps to `RATE_LIMITED` with the validated delay; only confirmed temporary non-delivery may return to pending.
+- A timeout or transport exception after Telegram may have accepted `sendPoll`, an unexpected exception after invocation, or failure to persist a successful response is ambiguous. Leave the event processing or in an explicitly nonretryable unknown state for manual reconciliation. Do not treat uncertainty as confirmed non-delivery.
+- A minimal operator procedure verifies the correct bot, examines the exact intended private test group and time window, then either records the discovered poll reference or requeues the same event only after absence is established. If the outcome remains unknown, leave it unresolved and escalate. A later implementation must provide a narrowly authorized, audited repair operation; DC-58 does not implement one.
+
+## Consequences
+
+- Telegram-specific identity and transport remain behind the messaging boundary while existing provider-neutral challenge/outbox behavior remains intact.
+- The proposed mapping protects recipient authorization and makes destination changes explicit. The persisted provider reference preserves closure even after the current mapping changes.
+- Non-anonymous group polls have inherent identity and visibility exposure; product consent and restricted test groups are required.
+- There is no exactly-once remote-delivery guarantee. Processing events may need operator reconciliation after uncertain outcomes.
+- Quiz mode, live Telegram calls, bot settings, mapping persistence and endpoints, webhooks, response processing, scoring, threshold implementation, explanation delivery, schedulers, and worker services remain future implementation work.
+
+## Official API reference
+
+The proposed fields, limits, and operation semantics follow Telegram's current [Bot API documentation](https://core.telegram.org/bots/api), including [`sendPoll`](https://core.telegram.org/bots/api#sendpoll), [`stopPoll`](https://core.telegram.org/bots/api#stoppoll), [`getMe`](https://core.telegram.org/bots/api#getme), and [`PollAnswer`](https://core.telegram.org/bots/api#pollanswer).

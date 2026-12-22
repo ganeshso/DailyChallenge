@@ -1,6 +1,6 @@
 # Core Domain Database ERD
 
-This diagram shows implemented application tables, including DC-53 challenges, DC-55 participant snapshots, and the DC-57 outbox. `CHALLENGES` is implemented in revision `0007_challenges`; `CHALLENGE_PARTICIPANTS` is implemented in `0008_challenge_participants`; `MESSAGE_OUTBOX` is implemented in `0009_message_outbox` and its provider-reference checks are added in `0010_outbox_refs`. `auth_users` represents the externally managed Supabase `auth.users` table. Column types and constraints are detailed in [Database Design](04-Database-Design.md).
+This diagram shows implemented application tables, including DC-53 challenges, DC-55 participant snapshots, and the DC-57 outbox, alongside the proposed DC-58 Telegram group mapping. `CHALLENGES` is implemented in revision `0007_challenges`; `CHALLENGE_PARTICIPANTS` in `0008_challenge_participants`; `MESSAGE_OUTBOX` in `0009_message_outbox` with provider-reference checks in `0010_outbox_refs`. `TELEGRAM_GROUP_MAPPINGS` is proposed only and has no model or migration. `auth_users` represents the externally managed Supabase `auth.users` table. Column types and constraints are detailed in [Database Design](04-Database-Design.md).
 
 ```mermaid
 erDiagram
@@ -25,6 +25,8 @@ erDiagram
     CHALLENGES ||--o{ CHALLENGE_PARTICIPANTS : "snapshots on publish"
     STUDENTS ||--o{ CHALLENGE_PARTICIPANTS : "eligible student snapshot"
     CHALLENGES ||--o{ MESSAGE_OUTBOX : "queues provider-neutral event"
+    LEARNING_GROUPS ||--o| TELEGRAM_GROUP_MAPPINGS : "proposed external destination"
+    USER_PROFILES ||--o{ TELEGRAM_GROUP_MAPPINGS : "admin confirmed"
 
     AUTH_USERS {
         uuid id PK "Supabase-managed auth.users id"
@@ -155,6 +157,15 @@ erDiagram
         timestamptz created_at
         timestamptz updated_at
     }
+    TELEGRAM_GROUP_MAPPINGS {
+        uuid id PK "proposed; no migration"
+        uuid learning_group_id FK, UK "one per internal group"
+        bigint telegram_chat_id UK "signed 64-bit group/supergroup ID"
+        text registration_status "active or inactive"
+        uuid registered_by_user_profile_id FK "Admin confirmation"
+        timestamptz created_at
+        timestamptz updated_at
+    }
 ```
 
 ## Diagram notes
@@ -166,7 +177,7 @@ erDiagram
 - `GROUP_MEMBERSHIPS` is an entity because each row represents a distinct membership period. A partial unique index on active memberships prevents duplicate current group/student links while preserving prior periods.
 - The unique key labels on subject/topic names represent functional unique indexes on normalized lowercase values; for topics, the subject ID is part of the index. The `QUESTION_OPTIONS.display_order` unique key is composite with `question_id`.
 - The diagram shows the question-option relationship, but draft questions may temporarily have no options. Option writes and status changes lock their question row; a deferred database constraint trigger requires at least two options and exactly one correct option before an in-review/published question transaction commits. `is_correct` is never included in student response schemas.
-- `CHALLENGES` is implemented by DC-53, `CHALLENGE_PARTICIPANTS` by DC-55, and `MESSAGE_OUTBOX` by DC-57. The composite participant key makes each student's publication-time eligibility unique. The database requires at least one participant row for publication and prevents participant mutation; the service compares the staged IDs with the full eligible roster. Outbox delivery state is independent from challenge lifecycle state, and its opaque provider reference supports later poll closure. For mixed-grade groups, the selected question's grade limits eligibility to matching active students; snapshots control response eligibility but cannot guarantee provider-level poll visibility restriction.
+- `CHALLENGES` is implemented by DC-53, `CHALLENGE_PARTICIPANTS` by DC-55, and `MESSAGE_OUTBOX` by DC-57. The composite participant key makes each student's publication-time eligibility unique. The database requires at least one participant row for publication and prevents participant mutation; the service compares the staged IDs with the full eligible roster. Outbox delivery state is independent from challenge lifecycle state, and its opaque provider reference supports later poll closure. `TELEGRAM_GROUP_MAPPINGS` is a proposed DC-58 design only; its foreign keys and uniqueness preserve one-to-one internal/external mapping. For mixed-grade groups, the selected question's grade limits eligibility to matching active students; snapshots control response eligibility but cannot guarantee provider-level poll visibility restriction.
 
 ## Visual ERD
 
@@ -174,6 +185,6 @@ erDiagram
 
 [View scalable challenge domain ERD](images/daily_challenge_challenge_domain_erd.svg)
 
-The [original core-domain SVG](images/daily_challenge_core_domain_erd.svg) predates DC-52 and depicts implemented tables only. The challenge SVG distinguishes implemented challenge persistence from accepted participant and outbox designs.
+The [original core-domain SVG](images/daily_challenge_core_domain_erd.svg) predates DC-52 and depicts implemented tables only. The challenge SVG distinguishes implemented tables from the proposed Telegram mapping.
 
 The Mermaid diagram below provides an editable representation of the same model.

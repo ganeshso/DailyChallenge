@@ -10,10 +10,13 @@
 ## Participation and explanations
 
 - Snapshot the eligible student count when a challenge is published.
-- Participation threshold is `ceil(eligible_student_count * 0.5)`.
-- Count distinct eligible students with a valid current response.
+- The group explanation participation threshold is configurable and defaults to 60%.
+- Count distinct students in the publication-time eligible participant snapshot who have a valid current response. Multiple edits or revotes by one student count once; a retracted or invalid current response does not count.
+- Calculate the required participation count as `ceil(snapshot_count * configured_threshold)`; for example, the default is `ceil(snapshot_count * 0.60)`.
 - Publish the group explanation once the threshold is reached.
 - Publish the final group explanation when the poll closes, regardless of threshold.
+
+Threshold configuration, response evaluation, and explanation processing remain future implementation work. The 60% default is an approved product decision; changing the configuration must not change the existing final-explanation-at-poll-closure behavior.
 
 ## Rewards
 
