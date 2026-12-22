@@ -192,43 +192,76 @@ def test_challenge_constraints_lifecycle_and_access(
         "UPDATE challenges SET question_id=:question WHERE id=:id",
         {"id": challenge, "question": uuid4()},
         sqlstate="P0001",
-        message="Published challenge content is immutable",
+        message="Published challenges can only be closed",
     )
+    close_at = published + timedelta(minutes=1)
     rejected(
         integration_session,
-        "UPDATE challenges SET learning_group_id=:group WHERE id=:id",
-        {"id": challenge, "group": uuid4()},
+        "UPDATE challenges SET status='closed',closed_at=:closed_at,"
+        "question_id=:question WHERE id=:id",
+        {"id": challenge, "closed_at": close_at, "question": uuid4()},
         sqlstate="P0001",
         message="Published challenge content is immutable",
     )
     rejected(
         integration_session,
-        "UPDATE challenges SET challenge_date=challenge_date + 1 WHERE id=:id",
-        {"id": challenge},
+        "UPDATE challenges SET status='closed',closed_at=:closed_at,"
+        "learning_group_id=:group WHERE id=:id",
+        {"id": challenge, "closed_at": close_at, "group": uuid4()},
         sqlstate="P0001",
         message="Published challenge content is immutable",
     )
     rejected(
         integration_session,
-        "UPDATE challenges SET time_zone='Pacific/Auckland' WHERE id=:id",
-        {"id": challenge},
+        "UPDATE challenges SET status='closed',closed_at=:closed_at,"
+        "challenge_date=challenge_date + 1 WHERE id=:id",
+        {"id": challenge, "closed_at": close_at},
         sqlstate="P0001",
         message="Published challenge content is immutable",
     )
     rejected(
         integration_session,
-        "UPDATE challenges SET closes_at=:deadline WHERE id=:id",
-        {"id": challenge, "deadline": now + timedelta(days=2)},
+        "UPDATE challenges SET status='closed',closed_at=:closed_at,"
+        "time_zone='Pacific/Auckland' WHERE id=:id",
+        {"id": challenge, "closed_at": close_at},
         sqlstate="P0001",
         message="Published challenge content is immutable",
     )
     rejected(
         integration_session,
-        "UPDATE challenges SET published_at=published_at + interval '1 minute' "
+        "UPDATE challenges SET status='closed',closed_at=:closed_at,"
+        "closes_at=:deadline WHERE id=:id",
+        {
+            "id": challenge,
+            "closed_at": close_at,
+            "deadline": now + timedelta(days=2),
+        },
+        sqlstate="P0001",
+        message="Published challenge content is immutable",
+    )
+    rejected(
+        integration_session,
+        "UPDATE challenges SET status='closed',closed_at=:closed_at,"
+        "published_at=published_at + interval '1 minute' WHERE id=:id",
+        {"id": challenge, "closed_at": close_at},
+        sqlstate="P0001",
+        message="Published challenge content is immutable",
+    )
+    rejected(
+        integration_session,
+        "UPDATE challenges SET status='closed',closed_at=:closed_at,id=:new_id "
         "WHERE id=:id",
-        {"id": challenge},
+        {"id": challenge, "new_id": uuid4(), "closed_at": close_at},
         sqlstate="P0001",
-        message="Published challenge content is immutable",
+        message="Challenge identity and creator are immutable",
+    )
+    rejected(
+        integration_session,
+        "UPDATE challenges SET status='closed',closed_at=:closed_at,"
+        "created_by_user_profile_id=:creator WHERE id=:id",
+        {"id": challenge, "creator": uuid4(), "closed_at": close_at},
+        sqlstate="P0001",
+        message="Challenge identity and creator are immutable",
     )
     closed = published - timedelta(minutes=1)
     rejected(
@@ -238,10 +271,32 @@ def test_challenge_constraints_lifecycle_and_access(
         sqlstate="23514",
         constraint="ck_challenges_lifecycle_timestamps",
     )
-    closed = published + timedelta(minutes=1)
+    protected_before_close = integration_session.execute(
+        text(
+            "SELECT learning_group_id,question_id,created_by_user_profile_id,"
+            "challenge_date,time_zone,closes_at,published_at "
+            "FROM challenges WHERE id=:id"
+        ),
+        {"id": challenge},
+    ).one()
     integration_session.execute(
-        text("UPDATE challenges SET status='closed',closed_at=:closed WHERE id=:id"),
-        {"id": challenge, "closed": closed},
+        text("UPDATE challenges SET status='closed',closed_at=:closed_at WHERE id=:id"),
+        {"id": challenge, "closed_at": close_at},
+    )
+    protected_after_close = integration_session.execute(
+        text(
+            "SELECT learning_group_id,question_id,created_by_user_profile_id,"
+            "challenge_date,time_zone,closes_at,published_at "
+            "FROM challenges WHERE id=:id"
+        ),
+        {"id": challenge},
+    ).one()
+    assert protected_after_close == protected_before_close
+    assert (
+        integration_session.execute(
+            text("SELECT closed_at FROM challenges WHERE id=:id"), {"id": challenge}
+        ).scalar_one()
+        == close_at
     )
     rejected(
         integration_session,
