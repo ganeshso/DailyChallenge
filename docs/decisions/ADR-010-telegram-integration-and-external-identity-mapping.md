@@ -1,6 +1,6 @@
 # ADR-010: Telegram Integration and External Identity Mapping
 
-- Status: Accepted design; bot settings and explicit connectivity verification implemented by DC-59. Group mapping and messaging integration remain unimplemented; no database migration.
+- Status: Accepted; bot connectivity is implemented by DC-59 and Admin-confirmed group mapping by DC-60. Poll delivery, closure and dispatch wiring remain unimplemented.
 - Date: 2026-12-22
 - Depends on: [ADR-002](ADR-002-messaging-abstraction.md), [ADR-009](ADR-009-challenge-lifecycle-and-outbox.md), DC-56 provider contracts, and DC-57 transactional outbox.
 
@@ -8,7 +8,7 @@
 
 Daily Challenge has a provider-independent poll/message contract and a manually invoked transactional outbox dispatcher. Telegram is the proposed first real messaging provider for outbound poll publication and closure. The challenge domain must not acquire Telegram identifiers or transport behavior, and a PostgreSQL transaction cannot atomically commit a Telegram side effect.
 
-DC-58 recorded the adapter, bot configuration, mapping, delivery rules, and security limits. DC-59 implements the disabled-by-default bot settings and explicit `getMe` connectivity operation only. It adds no group mapping, poll delivery, provider wiring, or database migration.
+DC-58 recorded the adapter, bot configuration, mapping, delivery rules, and security limits. DC-59 implements disabled-by-default bot settings and explicit `getMe` connectivity. DC-60 adds Admin-confirmed group mapping and registration verification in revision `0011_telegram_group_mappings`. DC-61 and DC-62 remain responsible for the provider adapter and dispatch integration.
 
 ## Decisions
 
@@ -20,9 +20,11 @@ DC-58 recorded the adapter, bot configuration, mapping, delivery rules, and secu
 
 ### Group mapping and approval
 
-- Propose one API-owned `telegram_group_mappings` row per internal learning group and one row per Telegram group/supergroup. Store a UUID, restrictive learning-group FK, signed 64-bit Telegram chat ID, active/inactive registration status, confirming Admin profile FK, and created/updated timestamps. Add unique constraints on internal group and Telegram chat, the status check, audit trigger, RLS, and revoked `PUBLIC`, `anon`, and `authenticated` grants. The proposed schema and ERD are in [Database Design](../04-Database-Design.md) and [Database ERD](../05-Database-ERD.md).
+- Implement one API-owned `telegram_group_mappings` row per internal learning group and one row per Telegram group/supergroup in DC-60. Store a UUID, restrictive learning-group FK, signed 64-bit Telegram chat ID, active/inactive registration status, confirming Admin profile FK, and created/updated timestamps. Named unique constraints cover internal group and Telegram chat; the status check, audit trigger, RLS, and revoked `PUBLIC`, `anon`, and `authenticated` grants are in revision `0011_telegram_group_mappings`. See [Database Design](../04-Database-Design.md) and [Database ERD](../05-Database-ERD.md).
 - A Teacher may identify the target and add the bot, but an Admin independently confirms that it is the intended recipient. The backend verifies group/supergroup type, bot identity, current membership, and poll-send permission before persisting an active mapping. Bot membership is not proof of teacher ownership.
 - Admins manage mappings. Teachers may view mappings only for groups they own. Students and unauthenticated users have no mapping access.
+- DC-60 provides `GET`, `PUT`, and `DELETE /api/v1/groups/{group_id}/telegram-mapping`. PUT is Admin-only and verifies getMe, getChat and getChatMember before writing; the registering profile comes from the authenticated active profile. DELETE soft-deactivates. No automated Teacher ownership verification is provided.
+- Mapping writes perform Telegram calls outside a write transaction, then acquire the learning-group, mapping, and publication-outbox locks in that order. They compare pre-verification state and reject stale changes. Pending, processing, and failed `unknown_delivery_outcome` publication rows block mapping changes. Telegram permissions can change after verification; future dispatch must fail closed when sendPoll is no longer permitted.
 - Serialize destination selection and mapping edits with the order learning group → mapping → publication outbox. DC-62 must acquire the group and mapping locks before it locks and claims the publication outbox row. It captures the approved destination in an internal, call-scoped `TelegramDispatchContext` and passes that context alongside the unchanged provider-neutral `PublishPollRequest`. The destination is not added to the request or persisted event payload. After claim commit, the adapter must use the captured context and must not re-resolve the mapping. Mapping edits are rejected while the group's publication event is pending, processing, or unresolved after an ambiguous outcome. A later closure always uses the original persisted poll reference, never the current mapping.
 
 ### Poll type, eligibility, and privacy
@@ -52,7 +54,7 @@ DC-58 recorded the adapter, bot configuration, mapping, delivery rules, and secu
 - The proposed mapping protects recipient authorization and makes destination changes explicit. The persisted provider reference preserves closure even after the current mapping changes.
 - Non-anonymous group polls have inherent identity and visibility exposure; product consent and restricted test groups are required.
 - There is no exactly-once remote-delivery guarantee. Processing events may need operator reconciliation after uncertain outcomes.
-- Quiz mode, group mapping persistence and endpoints, poll publication/closure, full provider wiring, webhooks, response processing, scoring, threshold implementation, explanation delivery, schedulers, and worker services remain future implementation work. The DC-59 automated suite uses mock transport only; a live operator check remains manual and was not run as part of this implementation.
+- Quiz mode, poll publication/closure, full provider wiring, webhooks, response processing, scoring, threshold implementation, explanation delivery, schedulers, and worker services remain future implementation work. Automated DC-60 checks use synthetic identifiers and mocked Telegram responses; no live group registration is performed by tests.
 
 ## Official API reference
 

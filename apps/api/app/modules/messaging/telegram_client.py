@@ -21,7 +21,7 @@ from pydantic import SecretStr
 from app.core.config import Settings
 from app.modules.messaging.errors import MessagingErrorCode, MessagingProviderError
 
-_API_URL = "https://api.telegram.org/bot{token}/getMe"
+_API_URL = "https://api.telegram.org/bot{token}/{method}"
 _TOKEN_PATTERN = re.compile(r"[1-9][0-9]{0,19}:[A-Za-z0-9_-]{20,128}\Z")
 _MAX_RESPONSE_BYTES = 64 * 1024
 
@@ -51,6 +51,7 @@ class TelegramTransport(Protocol):
         *,
         timeout_seconds: int,
         follow_redirects: bool,
+        json_body: Mapping[str, object] | None = None,
     ) -> TelegramHttpResponse: ...
 
 
@@ -73,12 +74,13 @@ class _UrllibTelegramTransport:
         *,
         timeout_seconds: int,
         follow_redirects: bool,
+        json_body: Mapping[str, object] | None = None,
     ) -> TelegramHttpResponse:
         if follow_redirects:
             raise ValueError("Telegram transport redirects must remain disabled.")
         request = Request(
             url,
-            data=b"{}",
+            data=json.dumps(dict(json_body or {}), separators=(",", ":")).encode(),
             headers={"Accept": "application/json", "Content-Type": "application/json"},
             method="POST",
         )
@@ -98,7 +100,7 @@ class _UrllibTelegramTransport:
 
 
 class TelegramBotClient:
-    """Only the official Telegram getMe endpoint is available in DC-59."""
+    """Minimal official Bot API client used for connectivity and registration."""
 
     def __init__(
         self, settings: Settings, transport: TelegramTransport | None = None
@@ -108,12 +110,35 @@ class TelegramBotClient:
 
     def verify_connectivity(self) -> TelegramConnectivityResult:
         """Call getMe after validating opt-in and token safety locally."""
+        payload = self._request("getMe", {})
+        result = payload.get("result") if isinstance(payload, dict) else None
+        if not isinstance(result, dict):
+            raise MessagingProviderError(MessagingErrorCode.PERMANENT_FAILURE)
+        bot_id = result.get("id")
+        if type(bot_id) is not int or bot_id <= 0 or result.get("is_bot") is not True:
+            raise MessagingProviderError(MessagingErrorCode.PERMANENT_FAILURE)
+        return TelegramConnectivityResult(bot_id=bot_id)
+
+    def get_chat(self, chat_id: int) -> dict[str, object]:
+        """Fetch and return a strictly object-shaped Telegram chat result."""
+        return self._result_object("getChat", {"chat_id": chat_id})
+
+    def get_chat_member(self, chat_id: int, user_id: int) -> dict[str, object]:
+        """Fetch one member using the verified bot identity."""
+        return self._result_object(
+            "getChatMember", {"chat_id": chat_id, "user_id": user_id}
+        )
+
+    def _request(self, method: str, body: Mapping[str, object]) -> object | None:
+        if method not in {"getMe", "getChat", "getChatMember"}:
+            raise MessagingProviderError(MessagingErrorCode.CONFIGURATION_ERROR)
         token = self._validated_token()
         try:
             response = self._transport.post_json(
-                _API_URL.format(token=token),
+                _API_URL.format(token=token, method=method),
                 timeout_seconds=self._settings.telegram_timeout_seconds,
                 follow_redirects=False,
+                json_body=body,
             )
         except (TimeoutError, URLError, OSError, ValueError):
             raise MessagingProviderError(MessagingErrorCode.TEMPORARY_FAILURE) from None
@@ -135,13 +160,16 @@ class TelegramBotClient:
 
         if not isinstance(payload, dict) or payload.get("ok") is not True:
             raise self._api_failure(payload)
-        result = payload.get("result")
+        return payload
+
+    def _result_object(
+        self, method: str, body: Mapping[str, object]
+    ) -> dict[str, object]:
+        payload = self._request(method, body)
+        result = payload.get("result") if isinstance(payload, dict) else None
         if not isinstance(result, dict):
             raise MessagingProviderError(MessagingErrorCode.PERMANENT_FAILURE)
-        bot_id = result.get("id")
-        if type(bot_id) is not int or bot_id <= 0 or result.get("is_bot") is not True:
-            raise MessagingProviderError(MessagingErrorCode.PERMANENT_FAILURE)
-        return TelegramConnectivityResult(bot_id=bot_id)
+        return result
 
     def _validated_token(self) -> str:
         token_value: SecretStr | None = self._settings.telegram_bot_token

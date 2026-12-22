@@ -42,6 +42,7 @@ class FakeTransport:
         *,
         timeout_seconds: int,
         follow_redirects: bool,
+        json_body: Mapping[str, object] | None = None,
     ) -> TelegramHttpResponse:
         self.calls.append((url, timeout_seconds, follow_redirects))
         if self.error is not None:
@@ -371,3 +372,49 @@ def test_operator_command_rejects_arguments_without_echoing_them(
     assert TOKEN not in captured.out
     assert TOKEN not in captured.err
     assert captured.err == "This command accepts no arguments.\n"
+
+
+def test_registration_calls_send_only_minimal_json_bodies() -> None:
+    class RecordingTransport(FakeTransport):
+        def __init__(self) -> None:
+            self.requests: list[tuple[str, Mapping[str, object]]] = []
+
+        def post_json(
+            self,
+            url: str,
+            *,
+            timeout_seconds: int,
+            follow_redirects: bool,
+            json_body: Mapping[str, object] | None = None,
+        ) -> TelegramHttpResponse:
+            self.requests.append((url, json_body or {}))
+            if url.endswith("/getMe"):
+                return response(
+                    200, {"ok": True, "result": {"id": 123456789, "is_bot": True}}
+                )
+            if url.endswith("/getChat"):
+                return response(
+                    200, {"ok": True, "result": {"id": -123456789, "type": "group"}}
+                )
+            return response(
+                200,
+                {
+                    "ok": True,
+                    "result": {
+                        "user": {"id": 123456789, "is_bot": True},
+                        "status": "administrator",
+                    },
+                },
+            )
+
+    transport = RecordingTransport()
+    client = TelegramBotClient(settings(), transport)
+
+    assert client.verify_connectivity().bot_id == 123456789
+    assert client.get_chat(-123456789)["id"] == -123456789
+    assert client.get_chat_member(-123456789, 123456789)["status"] == "administrator"
+    assert [body for _, body in transport.requests] == [
+        {},
+        {"chat_id": -123456789},
+        {"chat_id": -123456789, "user_id": 123456789},
+    ]
