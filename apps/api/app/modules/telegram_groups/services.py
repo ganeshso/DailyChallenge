@@ -165,10 +165,12 @@ def _verify_destination(chat_id: int, transport: TelegramTransport | None) -> No
         raise HTTPException(
             422, "Telegram destination could not be verified."
         ) from None
+    chat_type = chat.get("type")
     if (
         type(chat.get("id")) is not int
         or chat.get("id") != chat_id
-        or chat.get("type") not in {"group", "supergroup"}
+        or not isinstance(chat_type, str)
+        or chat_type not in {"group", "supergroup"}
     ):
         raise HTTPException(422, "Telegram destination is not an eligible group.")
     user = member.get("user")
@@ -180,6 +182,8 @@ def _verify_destination(chat_id: int, transport: TelegramTransport | None) -> No
     ):
         raise HTTPException(422, "Telegram bot membership could not be verified.")
     status = member.get("status")
+    if not isinstance(status, str):
+        raise HTTPException(422, "Telegram bot membership could not be verified.")
     if status in {"creator", "administrator"}:
         return
     if (

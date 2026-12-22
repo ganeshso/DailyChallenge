@@ -170,3 +170,77 @@ def test_stale_mapping_state_is_rejected_after_telegram_verification(
     assert error.value.status_code == 409
     session.add.assert_not_called()
     session.commit.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("field", "malformed"),
+    [
+        ("chat_type", []),
+        ("chat_type", {"type": "group"}),
+        ("member_status", []),
+        ("member_status", {"status": "administrator"}),
+    ],
+)
+def test_malformed_telegram_response_returns_sanitized_422_without_persistence(
+    monkeypatch: pytest.MonkeyPatch, field: str, malformed: object
+) -> None:
+    admin_id = uuid4()
+    group_id = uuid4()
+    now = datetime.now(UTC)
+    group = LearningGroup(
+        id=group_id,
+        name="Group",
+        owner_user_profile_id=uuid4(),
+        status="active",
+        created_at=now,
+        updated_at=now,
+    )
+
+    class MalformedResponseClient:
+        def __init__(self, settings, transport=None):
+            pass
+
+        def verify_connectivity(self):
+            return SimpleNamespace(bot_id=7)
+
+        def get_chat(self, chat_id):
+            chat_type = malformed if field == "chat_type" else "group"
+            return {"id": chat_id, "type": chat_type}
+
+        def get_chat_member(self, chat_id, user_id):
+            member_status = malformed if field == "member_status" else "administrator"
+            return {
+                "user": {"id": 7, "is_bot": True},
+                "status": member_status,
+            }
+
+    monkeypatch.setattr(
+        services.group_repository, "get_group", lambda *args, **kwargs: group
+    )
+    monkeypatch.setattr(
+        services.repository, "get_mapping", lambda *args, **kwargs: None
+    )
+    monkeypatch.setattr(services, "TelegramBotClient", MalformedResponseClient)
+    session = Mock()
+    admin = ActiveUserProfile(
+        UserProfile(id=admin_id, display_name="Admin"),
+        frozenset({ApplicationRole.ADMIN}),
+    )
+    app = FastAPI()
+    app.include_router(router, prefix="/api/v1")
+    app.dependency_overrides[get_active_profile] = lambda: admin
+    app.dependency_overrides[get_user_session] = lambda: session
+
+    result = TestClient(app).put(
+        f"/api/v1/groups/{group_id}/telegram-mapping",
+        json={"telegram_chat_id": -123},
+    )
+
+    assert result.status_code == 422
+    assert result.json()["detail"] in {
+        "Telegram destination is not an eligible group.",
+        "Telegram bot membership could not be verified.",
+    }
+    assert "['" not in result.text and "{'" not in result.text
+    session.add.assert_not_called()
+    session.commit.assert_not_called()
