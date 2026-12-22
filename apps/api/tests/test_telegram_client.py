@@ -240,6 +240,26 @@ def test_oversized_response_is_rejected() -> None:
     assert caught.value.code is MessagingErrorCode.PERMANENT_FAILURE
 
 
+@pytest.mark.parametrize(
+    "body",
+    [
+        b'{"ok":true,"result":{"id":' + b"9" * 5000 + b',"is_bot":true}}',
+        b"[" * 2000 + b"0" + b"]" * 2000,
+    ],
+    ids=["large-integer-literal", "deeply-nested-json"],
+)
+def test_decoder_limit_failures_return_sanitized_provider_errors(body: bytes) -> None:
+    client = TelegramBotClient(
+        settings(), FakeTransport(TelegramHttpResponse(200, {}, body))
+    )
+
+    with pytest.raises(MessagingProviderError) as caught:
+        client.verify_connectivity()
+
+    assert caught.value.code is MessagingErrorCode.PERMANENT_FAILURE
+    assert str(caught.value) == "Messaging delivery cannot be completed."
+
+
 class _FakeResponse:
     status = 200
     code = 200

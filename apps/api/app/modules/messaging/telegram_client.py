@@ -158,7 +158,7 @@ class TelegramBotClient:
             return None
         try:
             return json.loads(response.body)
-        except (UnicodeDecodeError, json.JSONDecodeError, TypeError):
+        except (ValueError, RecursionError, TypeError):
             return None
 
     @staticmethod
