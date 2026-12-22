@@ -70,7 +70,7 @@ def test_alembic_configuration_has_no_database_url() -> None:
     baseline = script.get_revision("0001_empty_baseline")
     assert baseline is not None
     assert baseline.down_revision is None
-    assert script.get_heads() == ["0007_challenges"]
+    assert script.get_heads() == ["0008_challenge_participants"]
     assert script.get_revision("0002_user_profiles").down_revision == baseline.revision
     assert (
         script.get_revision("0003_students_and_classes").down_revision
@@ -91,6 +91,10 @@ def test_alembic_configuration_has_no_database_url() -> None:
     assert (
         script.get_revision("0007_challenges").down_revision
         == "0006_questions_and_options"
+    )
+    assert (
+        script.get_revision("0008_challenge_participants").down_revision
+        == "0007_challenges"
     )
 
 
@@ -120,6 +124,31 @@ def test_challenge_model_is_registered_with_approved_constraints() -> None:
         "ck_challenges_timezone_nonblank",
         "ck_challenges_lifecycle_timestamps",
     }
+
+
+def test_challenge_participant_model_has_composite_identity_and_snapshot_fields() -> (
+    None
+):
+    table = model_registry.metadata.tables["challenge_participants"]
+    assert set(table.c.keys()) == {
+        "challenge_id",
+        "student_id",
+        "display_name_snapshot",
+        "grade_level_snapshot",
+        "snapshot_at",
+    }
+    assert {constraint.name for constraint in table.constraints} >= {
+        "pk_challenge_participants",
+        "fk_challenge_participants_challenge",
+        "fk_challenge_participants_student",
+        "ck_challenge_participants_name_nonblank",
+        "ck_challenge_participants_grade_range",
+    }
+    primary_key = table.primary_key
+    assert [column.name for column in primary_key.columns] == [
+        "challenge_id",
+        "student_id",
+    ]
 
 
 def test_schema_filter_allows_only_registered_default_schema_tables() -> None:
@@ -276,8 +305,12 @@ def test_offline_upgrade_and_downgrade_use_application_settings(
         assert "CREATE TABLE public.challenges" in upgrade_sql
         assert "uq_challenges_group_date" in upgrade_sql
         assert "trg_challenges_lifecycle_guard" in upgrade_sql
-        assert upgrade_sql.count("ENABLE ROW LEVEL SECURITY") == 12
-        assert upgrade_sql.count("FROM PUBLIC, anon, authenticated") == 6
+        assert "CREATE TABLE public.challenge_participants" in upgrade_sql
+        assert "pk_challenge_participants" in upgrade_sql
+        assert "trg_challenge_participants_immutable" in upgrade_sql
+        assert "trg_challenges_require_participants" in upgrade_sql
+        assert upgrade_sql.count("ENABLE ROW LEVEL SECURITY") == 13
+        assert upgrade_sql.count("FROM PUBLIC, anon, authenticated") == 7
         assert "FROM PUBLIC, anon, authenticated" in upgrade_sql
         assert "CREATE TABLE auth." not in upgrade_sql
         assert "DROP TABLE auth." not in upgrade_sql

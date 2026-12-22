@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- DC-55 adds immutable eligible-student challenge snapshots, deferred database checks that require a complete snapshot for publication, and under-lock roster revalidation. Snapshot staging remains internal and caller-transaction-owned; publication remains fail-closed until DC-57 adds the outbox.
 - DC-54 adds authenticated challenge management endpoints and validated draft lifecycle operations. Publication and first-time closure fail closed with `503` until their required participant snapshot and outbox transaction components are implemented.
 - DC-54 review follow-up establishes student/group/catalog/question/challenge lock ordering, validates local challenge-day/deadline alignment, and tests timezone-only deadline preservation.
 - Concurrent draft PATCH requests now reject stale validation inputs with `409` after comparing all date/timezone/deadline source fields under the final challenge row lock.

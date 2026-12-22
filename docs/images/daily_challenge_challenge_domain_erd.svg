@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="1440" height="850" viewBox="0 0 1440 850" role="img" aria-labelledby="title description">
-  <title id="title">DC-52 accepted challenge domain design ERD</title>
-  <desc id="description">Implemented tables are shown in gray. Accepted but unimplemented participant snapshot and message outbox designs are shown in blue. Relationships show a group and question referenced by a challenge, student eligibility snapshots, verified staff authorship, and provider-independent outbox events.</desc>
+  <title id="title">DC-55 challenge domain ERD</title>
+  <desc id="description">Implemented tables are shown in gray. Participant snapshots are implemented in gray; the unimplemented message outbox is shown in blue. Relationships show a group and question referenced by a challenge, student eligibility snapshots, verified staff authorship, and provider-independent outbox events.</desc>
   <defs>
     <marker id="arrow" markerWidth="10" markerHeight="8" refX="9" refY="4" orient="auto">
       <path d="M0,0 L10,4 L0,8 z" fill="#536273"/>
@@ -18,8 +18,8 @@
     </style>
   </defs>
   <rect width="1440" height="850" fill="#ffffff"/>
-  <text x="48" y="48" class="title">Challenge domain ERD — DC-52 accepted design</text>
-  <text x="48" y="76" class="subtitle">Gray = implemented reference tables · Blue = accepted design only (no database tables or migration yet)</text>
+  <text x="48" y="48" class="title">Challenge domain ERD — DC-55 implementation</text>
+  <text x="48" y="76" class="subtitle">Gray = implemented tables · Blue = accepted design only (no database table or migration yet)</text>
 
   <!-- Relationships are routed behind the table boxes. -->
   <path class="rel" d="M365 235 C420 235 445 315 500 315"/>
@@ -59,7 +59,7 @@
 
   <g transform="translate(500 225)">
     <rect class="implemented" width="425" height="330" rx="10"/>
-    <text x="18" y="30" class="box-title">challenges · accepted design</text>
+    <text x="18" y="30" class="box-title">challenges · implemented</text>
     <text x="18" y="62" class="field">id uuid PK</text>
     <text x="18" y="84" class="field">learning_group_id, question_id uuid FK</text>
     <text x="18" y="106" class="field">created_by_user_profile_id uuid FK</text>
@@ -75,15 +75,15 @@
   </g>
 
   <g transform="translate(1045 125)">
-    <rect class="proposed" width="350" height="260" rx="10"/>
-    <text x="18" y="30" class="box-title">challenge_participants · accepted design</text>
+    <rect class="implemented" width="350" height="260" rx="10"/>
+    <text x="18" y="30" class="box-title">challenge_participants · implemented</text>
     <text x="18" y="62" class="field">challenge_id uuid PK, FK</text>
     <text x="18" y="84" class="field">student_id uuid PK, FK</text>
     <text x="18" y="106" class="field">display_name_snapshot varchar(120)</text>
     <text x="18" y="128" class="field">grade_level_snapshot smallint</text>
     <text x="18" y="150" class="field">snapshot_at timestamptz</text>
-    <text x="18" y="190" class="note">Inserted once, atomically on publication.</text>
-    <text x="18" y="212" class="note">Immutable eligibility and historical display.</text>
+    <text x="18" y="190" class="note">Staged in the publication transaction.</text>
+    <text x="18" y="212" class="note">Deferred checks require published parent.</text>
     <text x="18" y="234" class="note">Future responses must match this composite key.</text>
   </g>
 

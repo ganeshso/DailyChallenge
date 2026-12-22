@@ -267,10 +267,15 @@ def test_publication_roster_locks_follow_membership_order_concurrently(
     def publication_preflight() -> None:
         start.wait(timeout=3)
         with Session(migrated_integration_engine) as session:
-            group, _ = services._lock_publication_context(
-                session, current, group_id=group_id, question_id=question.id
-            )
-            assert group.id == group_id
+            try:
+                group, _, students, locked_class = services._lock_publication_context(
+                    session, current, group_id=group_id, question_id=question.id
+                )
+                assert group.id == group_id
+                assert len(students) <= 1
+                assert locked_class.id == class_id
+            except HTTPException as error:
+                assert error.status_code == 409
 
     def remove_student() -> None:
         start.wait(timeout=3)

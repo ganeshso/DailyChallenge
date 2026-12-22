@@ -2,7 +2,7 @@
 
 ## Scope and status
 
-This document distinguishes implemented core tables from proposed designs. DC-34 covered the original design only. DC-42 implements profiles and separate role assignments; DC-44 implements academic classes and students in revision `0003_students_and_classes`; DC-46 implements learning groups and memberships in revision `0004_groups_and_memberships`; DC-48 implements subjects, topics, and grade applicability in revision `0005_subjects_and_topics`; DC-50 implements questions and options in revision `0006_questions_and_options`. DC-53 implements `challenges` in revision `0007_challenges`; `challenge_participants` and `message_outbox` remain accepted designs and are not implemented. Future database changes require reviewed Alembic migrations based on the shared SQLAlchemy 2.x `app.db.Base` and explicit `app.db.model_registry` convention. The original empty baseline remains unchanged.
+This document distinguishes implemented core tables from proposed designs. DC-34 covered the original design only. DC-42 implements profiles and separate role assignments; DC-44 implements academic classes and students in revision `0003_students_and_classes`; DC-46 implements learning groups and memberships in revision `0004_groups_and_memberships`; DC-48 implements subjects, topics, and grade applicability in revision `0005_subjects_and_topics`; DC-50 implements questions and options in revision `0006_questions_and_options`; DC-53 implements `challenges` in revision `0007_challenges`; DC-55 implements `challenge_participants` in revision `0008_challenge_participants`. `message_outbox` remains an accepted design and is not implemented. Future database changes require reviewed Alembic migrations based on the shared SQLAlchemy 2.x `app.db.Base` and explicit `app.db.model_registry` convention. The original empty baseline remains unchanged.
 
 The entity relationship diagram is in [Database ERD](05-Database-ERD.md). Table names below use `snake_case` and are intended for the `public` schema, except for the Supabase-managed `auth.users` reference.
 
@@ -20,7 +20,7 @@ The entity relationship diagram is in [Database ERD](05-Database-ERD.md). Table 
 
 ## Entity relationship summary (implemented and proposed DC-52 rows)
 
-Rows involving `challenges`, `challenge_participants`, or `message_outbox` describe the proposed DC-52 model below; they are not existing foreign keys.
+Rows involving `challenges` and `challenge_participants` describe implemented tables. `message_outbox` remains a proposed DC-52 entity.
 
 | Relationship | Cardinality | Rule |
 | --- | --- | --- |
@@ -38,11 +38,11 @@ Rows involving `challenges`, `challenge_participants`, or `message_outbox` descr
 | `topics` → `questions` | 1 → many | Each question belongs to one topic. |
 | `user_profiles` → `questions` | 1 → 0..many | A human-authored question can record its author; system-seeded content may have no profile author. |
 | `questions` → `question_options` | 1 → 0..many | Draft questions may have no options. In-review/published questions require at least two. |
-| **Proposed DC-52:** `learning_groups` → `challenges` | 1 → many | At most one challenge per group and declared local calendar date. |
-| **Proposed DC-52:** `questions` → `challenges` | 1 → many | A challenge references one immutable, published question; the FK preserves the reference after archival. |
-| **Proposed DC-52:** `user_profiles` → `challenges` | 1 → many | Creator/owner attribution is stored from the verified active profile. |
-| **Proposed DC-52:** `challenges` → `challenge_participants` | 1 → many | Publication snapshots each eligible student once; snapshots are retained. |
-| **Proposed DC-52:** `students` → `challenge_participants` | 1 → many | Student identity is retained by a restrictive FK and minimal display/grade snapshots. |
+| `learning_groups` → `challenges` | 1 → many | At most one challenge per group and declared local calendar date. |
+| `questions` → `challenges` | 1 → many | A challenge references one immutable, published question; the FK preserves the reference after archival. |
+| `user_profiles` → `challenges` | 1 → many | Creator/owner attribution is stored from the verified active profile. |
+| `challenges` → `challenge_participants` | 1 → many | Publication snapshots each eligible student once; snapshots are retained. |
+| `students` → `challenge_participants` | 1 → many | Student identity is retained by a restrictive FK and minimal display/grade snapshots. |
 | **Proposed DC-52:** `challenges` → `message_outbox` | 1 → many | Lifecycle events enqueue provider-independent deliveries in the same transaction. |
 
 ## Table definitions
@@ -288,7 +288,7 @@ The date is interpreted only in the stored IANA timezone; timestamps are stored 
 
 `question_id` is the immutable reference to approved content. DC-50 makes published question content/options immutable and keeps archived rows; only a currently `published` question can be selected for a new challenge, and status is revalidated transactionally at publication. Archiving a question after challenge publication does not invalidate the restrictive historical reference. Do not copy option correctness or explanation into participant rows. The future student-facing API must join the referenced question using a safe response projection and must never return `is_correct`.
 
-### `challenge_participants` (accepted design; not implemented)
+### `challenge_participants` (implemented by DC-55, revision `0008_challenge_participants`)
 
 Immutable eligibility snapshot created atomically with publication. Use composite PK `(challenge_id, student_id)` so an eligible student occurs once per challenge.
 
@@ -300,7 +300,7 @@ Immutable eligibility snapshot created atomically with publication. Use composit
 | `grade_level_snapshot` | `smallint` | No | — | Check `BETWEEN 1 AND 12`; copied from the student's class at publication |
 | `snapshot_at` | `timestamptz` | No | `now()` | Publication snapshot instant |
 
-Named constraints: `pk_challenge_participants`, `fk_challenge_participants_challenge`, `fk_challenge_participants_student`, `ck_challenge_participants_name_nonblank`, and `ck_challenge_participants_grade_range`. Index `ix_challenge_participants_student_challenge` on `(student_id, challenge_id)` supports a student's challenge history. Proposed trigger `trg_challenge_participants_immutable` allows insertion only while the parent is draft and rejects update/delete after publication; the service inserts the complete snapshot only inside the publication transaction. API services do not expose direct snapshot mutation. Student deletion is restricted by membership history and this snapshot; student display name, current class, or membership changes do not rewrite historical eligibility. Future responses should reference `(challenge_id, student_id)` so a non-snapshot student cannot submit.
+Named constraints: `pk_challenge_participants`, `fk_challenge_participants_challenge`, `fk_challenge_participants_student`, `ck_challenge_participants_name_nonblank`, and `ck_challenge_participants_grade_range`. Index `ix_challenge_participants_student_challenge` on `(student_id, challenge_id)` supports a student's challenge history. The insert guard permits inserts only while the parent is a draft; update and delete are rejected. Deferred database constraints require each staged participant row to belong to a published challenge at commit and require at least one participant when a challenge transitions to published. This makes snapshot insertion and publication one atomic transaction and rejects both a partial/draft-only snapshot and an empty publication. The internal service helper stages a complete snapshot but does not commit; the caller must hold the established ordered locks and publish the challenge before commit. Production publication remains fail-closed until the transactional outbox is available in DC-57. API routes do not expose direct snapshot mutation. Student display name, current class, or membership changes do not rewrite historical eligibility. Future responses should reference `(challenge_id, student_id)` so a non-snapshot student cannot submit.
 
 The eligible count is `count(*)` over this snapshot, not a live membership query. The participation threshold remains `ceil(snapshot_count * 0.5)` from the functional requirements. Do not persist a redundant count unless later requirements show a measured need.
 
@@ -328,11 +328,11 @@ Named constraints: `fk_message_outbox_challenge`, `uq_message_outbox_idempotency
 
 The outbox stores logical challenge events and rendered provider-neutral content, not Telegram chat/user IDs or provider state. Provider adapters resolve logical recipients and record delivery outcomes. If a future design needs per-recipient delivery tracking, add a delivery child keyed to a challenge participant; do not overload challenge lifecycle state. Initial events are one group-scoped publish, one threshold explanation, and one final close explanation, each at most once per challenge.
 
-### Eligibility, authorization, and transaction boundary (accepted design; not implemented)
+### Eligibility, authorization, and transaction boundary (challenge and snapshot persistence implemented; outbox deferred)
 
 - Challenge create/read/update/publish/close requires a verified Supabase identity, active `user_profiles` row, and database-stored Admin or Teacher role. Admins may manage all groups; Teachers only groups they own. Creator ID is always derived from the active profile. Student access remains a separate safe projection; students cannot write challenges, snapshots, or outbox rows.
 - Draft creation and publication require an active group and a question that is currently published. At publish, revalidate question status, active subject/topic/class applicability, and current group/question compatibility. For a grade-specific group, question and group classes must match. For a mixed-grade group, eligibility is limited to active students whose current academic class matches the question. Show the eligible grade and current eligible count before publication, recalculate transactionally at publication, and reject an empty set. The group/date uniqueness applies regardless of grade.
-- Publish in one DB transaction: lock the challenge, group, selected question, and relevant class/catalog rows using the existing catalog lock order; lock/snapshot active memberships and students consistently with DC-47 lifecycle operations; validate nonempty eligibility and `closes_at > now()`; insert immutable participant snapshots; set `published_at`/status; insert the unique `challenge_published` outbox event; commit. Any failure rolls back all three effects. The snapshot controls future response eligibility but cannot guarantee a messaging provider can restrict poll visibility.
+- A future complete publish transaction locks eligible student rows by UUID, then group rows, subject, topic, academic class, question, and challenge; rechecks the roster under those locks; validates nonempty eligibility and `closes_at > now()`; inserts immutable participant snapshots; sets `published_at`/status; inserts the unique `challenge_published` outbox event; commits. Any failure rolls back all effects. DC-55 implements the snapshot table, locked roster revalidation, and database constraints for complete atomic publication. DC-54's production publisher remains unavailable until DC-57 provides the outbox. The snapshot controls future response eligibility but cannot guarantee a messaging provider can restrict poll visibility.
 - Authorized staff may close a published challenge before or after `closes_at`. DC-54 will make close idempotent at the service boundary: on first close, lock the challenge, set `closed` and actual `closed_at`, and insert the unique close event in one transaction. A repeated request returns the existing closed challenge without issuing another update, preserving the original `closed_at`, participant snapshot, and deadline. A threshold event should be enqueued in the transaction that first records the response crossing the threshold (future response work), guarded by the unique challenge/event key.
 - External provider calls happen only after commit. Workers use a short claim transaction, perform network work outside database locks, and then update delivery state in a separate transaction. A database transaction cannot make external messaging exactly once; event keys and provider idempotency where available provide at-least-once/retry safety.
 - Enable RLS on all three future tables and revoke direct `PUBLIC`, `anon`, and `authenticated` privileges with no browser policies, matching existing API-owned tables. The trusted API session enforces application role and resource authorization. Student response projections omit correctness, explanations until the product release condition, and all internal outbox fields.

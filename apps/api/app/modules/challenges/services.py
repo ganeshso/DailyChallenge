@@ -9,16 +9,18 @@ from sqlalchemy.exc import DBAPIError, IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from app.modules.challenges import repository
-from app.modules.challenges.models import Challenge
+from app.modules.challenges.models import Challenge, ChallengeParticipant
 from app.modules.challenges.schemas import (
     ChallengeCreate,
     ChallengeResponse,
     ChallengeUpdate,
 )
 from app.modules.challenges.timezones import resolve_closes_at
+from app.modules.classes.models import AcademicClass
 from app.modules.groups.models import LearningGroup
 from app.modules.questions import repository as question_repository
 from app.modules.questions.models import Question
+from app.modules.students.models import Student
 from app.modules.users.models import ApplicationRole
 from app.modules.users.services import ActiveUserProfile
 
@@ -212,7 +214,7 @@ def publish_challenge(
         if snapshot is None:
             raise _not_found()
         source_refs = (snapshot.learning_group_id, snapshot.question_id)
-        group, question = _lock_publication_context(
+        group, question, locked_students, _academic_class = _lock_publication_context(
             session,
             current,
             group_id=snapshot.learning_group_id,
@@ -241,10 +243,7 @@ def publish_challenge(
             raise HTTPException(
                 422, "A challenge can only be published on its local challenge_date."
             )
-        eligible_count = repository.eligible_student_count(
-            session, group_id=group.id, academic_class_id=question.academic_class_id
-        )
-        if eligible_count == 0:
+        if not locked_students:
             raise HTTPException(
                 422, "At least one eligible active student is required to publish."
             )
@@ -316,24 +315,96 @@ def _lock_publication_context(
     *,
     group_id: UUID,
     question_id: UUID,
-) -> tuple[LearningGroup, Question]:
+) -> tuple[LearningGroup, Question, list[Student], AcademicClass]:
     """Lock roster, group, catalog, and question in the shared global order."""
     group_snapshot = repository.get_group(session, group_id)
     _require_group_access(current, group_snapshot)
     question_snapshot = question_repository.get_question(session, question_id)
     if question_snapshot is None:
         raise HTTPException(422, "The selected question does not exist.")
-    repository.lock_eligible_students(
+    initial_student_ids = repository.eligible_student_ids(
         session,
         group_id=group_id,
         academic_class_id=question_snapshot.academic_class_id,
     )
+    locked_students = repository.lock_students_by_ids(session, initial_student_ids)
+    if [student.id for student in locked_students] != initial_student_ids:
+        raise HTTPException(
+            409, "Eligible roster changed during publication. Please retry."
+        )
     group = _require_active_group(session, current, group_id, for_update=True)
     question = _require_published_question(session, question_id)
     if question.academic_class_id != question_snapshot.academic_class_id:
         raise HTTPException(409, "Question classification changed. Please retry.")
     _require_compatible_class(group, question)
-    return group, question
+    academic_class = repository.get_academic_class(
+        session, question.academic_class_id, for_update=True
+    )
+    if academic_class is None or academic_class.status != "active":
+        raise HTTPException(422, "An active question class is required.")
+    final_student_ids = repository.eligible_student_ids(
+        session, group_id=group_id, academic_class_id=question.academic_class_id
+    )
+    if final_student_ids != initial_student_ids:
+        raise HTTPException(
+            409, "Eligible roster changed during publication. Please retry."
+        )
+    return group, question, locked_students, academic_class
+
+
+def create_participant_snapshot(
+    session: Session,
+    *,
+    challenge: Challenge,
+    eligible_students: list[Student],
+    academic_class: AcademicClass,
+    snapshot_at: datetime | None = None,
+) -> list[ChallengeParticipant]:
+    """Stage a complete draft snapshot in the caller's publication transaction.
+
+    The caller must hold the ordered student, group, catalog, question, and
+    challenge locks, then publish the challenge before committing. The database
+    deferred constraints reject a partial or draft-only committed snapshot.
+    """
+    if repository.participants_for_challenge(session, challenge.id):
+        raise HTTPException(
+            409, "A participant snapshot already exists for this challenge."
+        )
+    if challenge.status != "draft" or challenge.published_at is not None:
+        raise HTTPException(409, "Participant snapshots can only be staged for drafts.")
+    if not eligible_students:
+        raise HTTPException(422, "At least one eligible active student is required.")
+    question = question_repository.get_question(session, challenge.question_id)
+    if question is None or question.academic_class_id != academic_class.id:
+        raise HTTPException(
+            409, "Challenge snapshot classification changed. Please retry."
+        )
+    supplied_ids = [student.id for student in eligible_students]
+    if supplied_ids != sorted(set(supplied_ids)):
+        raise HTTPException(409, "Eligible students must be unique and ordered by ID.")
+    current_ids = repository.eligible_student_ids(
+        session,
+        group_id=challenge.learning_group_id,
+        academic_class_id=academic_class.id,
+    )
+    if supplied_ids != current_ids:
+        raise HTTPException(
+            409, "Eligible roster changed during publication. Please retry."
+        )
+    snapshot_time = snapshot_at or datetime.now(UTC)
+    participants = [
+        ChallengeParticipant(
+            challenge_id=challenge.id,
+            student_id=student.id,
+            display_name_snapshot=student.display_name,
+            grade_level_snapshot=academic_class.grade_level,
+            snapshot_at=snapshot_time,
+        )
+        for student in eligible_students
+    ]
+    session.add_all(participants)
+    session.flush()
+    return participants
 
 
 def _require_group_access(

@@ -1,6 +1,6 @@
 # ADR-009: Challenge Lifecycle, Eligibility Snapshot, and Transactional Outbox
 
-- Status: Accepted (DC-52 design); challenge persistence implemented by DC-53, participant/outbox persistence and application behavior deferred.
+- Status: Accepted; challenge persistence implemented by DC-53, participant snapshot persistence by DC-55, outbox persistence deferred to DC-57.
 - Date: 2026-12-21
 - Depends on: [ADR-002](ADR-002-messaging-abstraction.md), [ADR-005](ADR-005-core-domain-data-model.md), DC-50 question persistence.
 
@@ -10,7 +10,7 @@ The product requires one manually published question per group per local day, a 
 
 ## Decision
 
-Approve the DC-52 design of three API-owned PostgreSQL tables: `challenges`, `challenge_participants`, and `message_outbox`. Their proposed columns, named constraints/indexes, lifecycle validation, and ERD are documented in [Database Design](../04-Database-Design.md) and [Database ERD](../05-Database-ERD.md). This ADR originally accepted the design only. DC-53 implements the `challenges` SQLAlchemy model and migration `0007_challenges`; participant/outbox tables, APIs, workers, and delivery behavior remain unimplemented.
+Approve the DC-52 design of three API-owned PostgreSQL tables: `challenges`, `challenge_participants`, and `message_outbox`. Their columns, named constraints/indexes, lifecycle validation, and ERD are documented in [Database Design](../04-Database-Design.md) and [Database ERD](../05-Database-ERD.md). DC-53 implements the `challenges` SQLAlchemy model and migration `0007_challenges`. DC-55 implements the `challenge_participants` model and migration `0008_challenge_participants`, together with an internal transaction-owned snapshot staging helper and locked roster revalidation. The outbox table, atomic production publication behavior, workers, and delivery remain deferred to DC-57 and later work.
 
 ### Challenge identity, dates, and lifecycle
 
@@ -35,7 +35,7 @@ Approve the DC-52 design of three API-owned PostgreSQL tables: `challenges`, `ch
 
 ### Participant snapshot
 
-- Publication inserts one immutable participant row per eligible student in the same transaction that publishes the challenge.
+- DC-55 stages one immutable participant row per eligible student in the caller's transaction. Deferred database constraints reject a snapshot committed with a draft and reject publication without any participant row. DC-57 must combine snapshot staging, lifecycle update, and outbox insertion in a single production publication transaction.
 - Composite PK `(challenge_id, student_id)` is the eligibility boundary for future response FKs.
 - Store only student ID, display-name snapshot, numeric grade snapshot, and snapshot time. Count snapshot rows rather than persisting a redundant eligible count.
 - Restrictive FKs retain snapshots. Roster membership, display-name, or class changes do not rewrite past eligibility.

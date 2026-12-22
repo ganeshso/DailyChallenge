@@ -6,7 +6,8 @@ from uuid import UUID
 from sqlalchemy import Select, func, select
 from sqlalchemy.orm import Session
 
-from app.modules.challenges.models import Challenge
+from app.modules.challenges.models import Challenge, ChallengeParticipant
+from app.modules.classes.models import AcademicClass
 from app.modules.groups.models import GroupMembership, LearningGroup
 from app.modules.students.models import Student
 
@@ -100,12 +101,10 @@ def lock_groups(session: Session, group_ids: set[UUID]) -> dict[UUID, LearningGr
     return {group.id: group for group in session.scalars(statement).all()}
 
 
-def eligible_student_count(
-    session: Session, *, group_id: UUID, academic_class_id: UUID
-) -> int:
-    """Count active members in the question's grade for a publication preflight."""
-    statement = (
-        select(func.count(Student.id))
+def eligible_student_statement(*, group_id: UUID, academic_class_id: UUID):
+    """Select current active members whose class matches the question."""
+    return (
+        select(Student)
         .select_from(GroupMembership)
         .join(Student, Student.id == GroupMembership.student_id)
         .where(
@@ -114,24 +113,63 @@ def eligible_student_count(
             Student.status == "active",
             Student.academic_class_id == academic_class_id,
         )
+        .order_by(Student.id)
     )
+
+
+def eligible_student_ids(
+    session: Session, *, group_id: UUID, academic_class_id: UUID
+) -> list[UUID]:
+    """Read the eligible roster in stable identity order."""
+    statement = eligible_student_statement(
+        group_id=group_id, academic_class_id=academic_class_id
+    ).with_only_columns(Student.id)
+    return list(session.scalars(statement).all())
+
+
+def lock_students_by_ids(session: Session, student_ids: list[UUID]) -> list[Student]:
+    """Lock and refresh the candidate student rows before acquiring groups."""
+    if not student_ids:
+        return []
+    statement = (
+        select(Student)
+        .where(Student.id.in_(student_ids))
+        .order_by(Student.id)
+        .execution_options(populate_existing=True)
+        .with_for_update()
+    )
+    return list(session.scalars(statement).all())
+
+
+def eligible_student_count(
+    session: Session, *, group_id: UUID, academic_class_id: UUID
+) -> int:
+    """Count eligible rows using the same predicate as snapshot selection."""
+    statement = eligible_student_statement(
+        group_id=group_id, academic_class_id=academic_class_id
+    ).with_only_columns(func.count(Student.id))
     return int(session.scalar(statement) or 0)
 
 
-def lock_eligible_students(
-    session: Session, *, group_id: UUID, academic_class_id: UUID
-) -> list[UUID]:
-    """Lock eligible students in identity order before group/membership locks."""
+def participants_for_challenge(
+    session: Session, challenge_id: UUID
+) -> list[ChallengeParticipant]:
+    """Return persisted snapshot rows in stable student identity order."""
     statement = (
-        select(Student.id)
-        .join(GroupMembership, GroupMembership.student_id == Student.id)
-        .where(
-            GroupMembership.learning_group_id == group_id,
-            GroupMembership.status == "active",
-            Student.status == "active",
-            Student.academic_class_id == academic_class_id,
-        )
-        .order_by(Student.id)
-        .with_for_update(of=Student)
+        select(ChallengeParticipant)
+        .where(ChallengeParticipant.challenge_id == challenge_id)
+        .order_by(ChallengeParticipant.student_id)
     )
     return list(session.scalars(statement).all())
+
+
+def get_academic_class(
+    session: Session, academic_class_id: UUID, *, for_update: bool = False
+) -> AcademicClass | None:
+    """Fetch the class whose grade level is copied to participant history."""
+    statement = select(AcademicClass).where(AcademicClass.id == academic_class_id)
+    if for_update:
+        statement = statement.execution_options(
+            populate_existing=True
+        ).with_for_update()
+    return session.scalar(statement)

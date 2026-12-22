@@ -206,16 +206,12 @@ def test_publication_preflight_fails_closed_without_mutating_challenge(
     monkeypatch.setattr(
         services,
         "_lock_publication_context",
-        lambda *args, **kwargs: (group, question),
+        lambda *args, **kwargs: (group, question, [object()], object()),
     )
     monkeypatch.setattr(
         services.question_repository, "get_question", lambda *args, **kwargs: question
     )
-    monkeypatch.setattr(
-        repository, "lock_eligible_students", lambda *args, **kwargs: []
-    )
     monkeypatch.setattr(services, "_require_compatible_class", lambda *args: None)
-    monkeypatch.setattr(repository, "eligible_student_count", lambda *args, **kwargs: 2)
 
     with pytest.raises(HTTPException) as error:
         services.publish_challenge(
@@ -250,16 +246,12 @@ def test_publication_rejects_empty_eligibility_before_fail_closed_boundary(
     monkeypatch.setattr(
         services,
         "_lock_publication_context",
-        lambda *args, **kwargs: (group, question),
+        lambda *args, **kwargs: (group, question, [], object()),
     )
     monkeypatch.setattr(
         services.question_repository, "get_question", lambda *args, **kwargs: question
     )
-    monkeypatch.setattr(
-        repository, "lock_eligible_students", lambda *args, **kwargs: []
-    )
     monkeypatch.setattr(services, "_require_compatible_class", lambda *args: None)
-    monkeypatch.setattr(repository, "eligible_student_count", lambda *args, **kwargs: 0)
 
     with pytest.raises(HTTPException) as error:
         services.publish_challenge(

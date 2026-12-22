@@ -49,7 +49,7 @@ def test_dc48_migration_and_deterministic_catalog_seed(
         MigrationContext.configure(
             integration_session.connection()
         ).get_current_revision()
-        == "0007_challenges"
+        == "0008_challenge_participants"
     )
     verify_integration_lock(integration_lock)
     with migrated_integration_engine.connect() as connection:
