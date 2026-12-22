@@ -23,6 +23,7 @@ pytestmark = pytest.mark.integration
 
 def test_challenge_create_persists_draft_and_maps_duplicate_conflict(
     integration_session: Session,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     identity = uuid4()
     token = uuid4().hex
@@ -138,6 +139,36 @@ def test_challenge_create_persists_draft_and_maps_duplicate_conflict(
         assert not_found.value.status_code == 404
 
         original_deadline = created.closes_at
+        lock_groups = services.repository.lock_groups
+        concurrent_change_applied = False
+
+        def change_row_after_snapshot(session, group_ids):
+            nonlocal concurrent_change_applied
+            groups = lock_groups(session, group_ids)
+            if not concurrent_change_applied:
+                concurrent_change_applied = True
+                session.execute(
+                    text(
+                        "UPDATE challenges SET challenge_date=challenge_date + 1 "
+                        "WHERE id=:id"
+                    ),
+                    {"id": created.id},
+                )
+            return groups
+
+        monkeypatch.setattr(
+            services.repository, "lock_groups", change_row_after_snapshot
+        )
+        with pytest.raises(HTTPException) as concurrent_patch:
+            services.update_challenge(
+                service_session,
+                current,
+                created.id,
+                ChallengeUpdate(time_zone="Asia/Colombo"),
+            )
+        assert concurrent_patch.value.status_code == 409
+        monkeypatch.setattr(services.repository, "lock_groups", lock_groups)
+
         changed_zone = services.update_challenge(
             service_session,
             current,

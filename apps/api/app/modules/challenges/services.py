@@ -133,6 +133,13 @@ def update_challenge(
         snapshot = repository.get_challenge(session, challenge_id)
         if snapshot is None:
             raise _not_found()
+        source_fields = (
+            snapshot.learning_group_id,
+            snapshot.question_id,
+            snapshot.challenge_date,
+            snapshot.time_zone,
+            snapshot.closes_at,
+        )
         changes = data.model_dump(exclude_unset=True)
         group_id = changes.get("learning_group_id", snapshot.learning_group_id)
         question_id = changes.get("question_id", snapshot.question_id)
@@ -159,10 +166,14 @@ def update_challenge(
         challenge = repository.get_challenge(session, challenge_id, for_update=True)
         if challenge is None:
             raise _not_found()
-        if (challenge.learning_group_id, challenge.question_id) != (
-            snapshot.learning_group_id,
-            snapshot.question_id,
-        ):
+        locked_fields = (
+            challenge.learning_group_id,
+            challenge.question_id,
+            challenge.challenge_date,
+            challenge.time_zone,
+            challenge.closes_at,
+        )
+        if locked_fields != source_fields:
             raise HTTPException(
                 409, "Challenge changed during validation. Please retry."
             )
@@ -200,6 +211,7 @@ def publish_challenge(
         snapshot = repository.get_challenge(session, challenge_id)
         if snapshot is None:
             raise _not_found()
+        source_refs = (snapshot.learning_group_id, snapshot.question_id)
         group, question = _lock_publication_context(
             session,
             current,
@@ -209,10 +221,7 @@ def publish_challenge(
         challenge = repository.get_challenge(session, challenge_id, for_update=True)
         if challenge is None:
             raise _not_found()
-        if (challenge.learning_group_id, challenge.question_id) != (
-            snapshot.learning_group_id,
-            snapshot.question_id,
-        ):
+        if (challenge.learning_group_id, challenge.question_id) != source_refs:
             raise HTTPException(
                 409, "Challenge changed during validation. Please retry."
             )
@@ -261,14 +270,13 @@ def close_challenge(
         snapshot = repository.get_challenge(session, challenge_id)
         if snapshot is None:
             raise _not_found()
-        group = repository.get_group(
-            session, snapshot.learning_group_id, for_update=True
-        )
+        source_group_id = snapshot.learning_group_id
+        group = repository.get_group(session, source_group_id, for_update=True)
         _require_group_access(current, group)
         challenge = repository.get_challenge(session, challenge_id, for_update=True)
         if challenge is None:
             raise _not_found()
-        if challenge.learning_group_id != snapshot.learning_group_id:
+        if challenge.learning_group_id != source_group_id:
             raise HTTPException(
                 409, "Challenge changed during validation. Please retry."
             )
