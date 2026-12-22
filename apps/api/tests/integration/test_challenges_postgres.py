@@ -13,11 +13,26 @@ from tests.integration_support.database import require_permission_denied
 pytestmark = pytest.mark.integration
 
 
-def rejected(session: Session, sql: str, values: dict) -> None:
+def rejected(
+    session: Session,
+    sql: str,
+    values: dict,
+    *,
+    sqlstate: str,
+    message: str | None = None,
+    constraint: str | None = None,
+) -> None:
     try:
         with session.begin_nested():
             session.execute(text(sql), values)
-    except DBAPIError:
+    except DBAPIError as error:
+        original = error.orig
+        assert getattr(original, "sqlstate", None) == sqlstate
+        diagnostic = getattr(original, "diag", None)
+        if message is not None:
+            assert getattr(diagnostic, "message_primary", None) == message
+        if constraint is not None:
+            assert getattr(diagnostic, "constraint_name", None) == constraint
         return
     raise AssertionError("Expected database operation to be rejected")
 
@@ -98,6 +113,8 @@ def test_challenge_constraints_lifecycle_and_access(
             "zone": "Asia/Kolkata",
             "deadline": now + timedelta(days=1),
         },
+        sqlstate="P0001",
+        message="Challenges must be created as drafts",
     )
     rejected(
         integration_session,
@@ -113,6 +130,8 @@ def test_challenge_constraints_lifecycle_and_access(
             "deadline": now + timedelta(days=1),
             "published": now,
         },
+        sqlstate="P0001",
+        message="Challenges must be created as drafts",
     )
     rejected(
         integration_session,
@@ -128,26 +147,36 @@ def test_challenge_constraints_lifecycle_and_access(
             "zone": "Asia/Kolkata",
             "deadline": now + timedelta(days=1),
         },
+        sqlstate="23505",
+        constraint="uq_challenges_group_date",
     )
     rejected(
         integration_session,
         "UPDATE challenges SET status='closed' WHERE id=:id",
         {"id": challenge},
+        sqlstate="P0001",
+        message="Invalid challenge lifecycle transition",
     )
     rejected(
         integration_session,
         "UPDATE challenges SET created_by_user_profile_id=:id WHERE id=:challenge",
         {"challenge": challenge, "id": uuid4()},
+        sqlstate="P0001",
+        message="Challenge identity and creator are immutable",
     )
     rejected(
         integration_session,
         "UPDATE challenges SET time_zone=' ' WHERE id=:id",
         {"id": challenge},
+        sqlstate="23514",
+        constraint="ck_challenges_timezone_nonblank",
     )
     rejected(
         integration_session,
         "UPDATE challenges SET status='published',published_at=:published WHERE id=:id",
         {"id": challenge, "published": now + timedelta(days=2)},
+        sqlstate="23514",
+        constraint="ck_challenges_lifecycle_timestamps",
     )
 
     published = now + timedelta(hours=1)
@@ -162,17 +191,52 @@ def test_challenge_constraints_lifecycle_and_access(
         integration_session,
         "UPDATE challenges SET question_id=:question WHERE id=:id",
         {"id": challenge, "question": uuid4()},
+        sqlstate="P0001",
+        message="Published challenge content is immutable",
+    )
+    rejected(
+        integration_session,
+        "UPDATE challenges SET learning_group_id=:group WHERE id=:id",
+        {"id": challenge, "group": uuid4()},
+        sqlstate="P0001",
+        message="Published challenge content is immutable",
+    )
+    rejected(
+        integration_session,
+        "UPDATE challenges SET challenge_date=challenge_date + 1 WHERE id=:id",
+        {"id": challenge},
+        sqlstate="P0001",
+        message="Published challenge content is immutable",
+    )
+    rejected(
+        integration_session,
+        "UPDATE challenges SET time_zone='Pacific/Auckland' WHERE id=:id",
+        {"id": challenge},
+        sqlstate="P0001",
+        message="Published challenge content is immutable",
     )
     rejected(
         integration_session,
         "UPDATE challenges SET closes_at=:deadline WHERE id=:id",
         {"id": challenge, "deadline": now + timedelta(days=2)},
+        sqlstate="P0001",
+        message="Published challenge content is immutable",
+    )
+    rejected(
+        integration_session,
+        "UPDATE challenges SET published_at=published_at + interval '1 minute' "
+        "WHERE id=:id",
+        {"id": challenge},
+        sqlstate="P0001",
+        message="Published challenge content is immutable",
     )
     closed = published - timedelta(minutes=1)
     rejected(
         integration_session,
         "UPDATE challenges SET status='closed',closed_at=:closed WHERE id=:id",
         {"id": challenge, "closed": closed},
+        sqlstate="23514",
+        constraint="ck_challenges_lifecycle_timestamps",
     )
     closed = published + timedelta(minutes=1)
     integration_session.execute(
@@ -183,9 +247,48 @@ def test_challenge_constraints_lifecycle_and_access(
         integration_session,
         "UPDATE challenges SET status='published' WHERE id=:id",
         {"id": challenge},
+        sqlstate="P0001",
+        message="Closed and cancelled challenges are terminal",
     )
     rejected(
-        integration_session, "DELETE FROM challenges WHERE id=:id", {"id": challenge}
+        integration_session,
+        "DELETE FROM challenges WHERE id=:id",
+        {"id": challenge},
+        sqlstate="P0001",
+        message="Challenge deletion is not allowed",
+    )
+
+    cancelled = integration_session.execute(
+        text(
+            "INSERT INTO challenges(learning_group_id,question_id,"
+            "created_by_user_profile_id,challenge_date,time_zone,closes_at) "
+            "VALUES (:group,:question,:creator,:day,:zone,:deadline) RETURNING id"
+        ),
+        {
+            "group": group,
+            "question": question,
+            "creator": profile_identity,
+            "day": date.today() + timedelta(days=1),
+            "zone": "Asia/Kolkata",
+            "deadline": now + timedelta(days=2),
+        },
+    ).scalar_one()
+    integration_session.execute(
+        text("UPDATE challenges SET status='cancelled' WHERE id=:id"),
+        {"id": cancelled},
+    )
+    assert (
+        integration_session.execute(
+            text("SELECT status FROM challenges WHERE id=:id"), {"id": cancelled}
+        ).scalar_one()
+        == "cancelled"
+    )
+    rejected(
+        integration_session,
+        "UPDATE challenges SET status='draft' WHERE id=:id",
+        {"id": cancelled},
+        sqlstate="P0001",
+        message="Closed and cancelled challenges are terminal",
     )
 
     audit = integration_session.execute(

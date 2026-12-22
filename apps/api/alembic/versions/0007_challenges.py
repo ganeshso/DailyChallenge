@@ -102,6 +102,9 @@ def upgrade() -> None:
         CREATE FUNCTION public.dc_challenges_lifecycle_guard()
         RETURNS trigger LANGUAGE plpgsql AS $$
         BEGIN
+            IF TG_OP = 'DELETE' THEN
+                RAISE EXCEPTION 'Challenge deletion is not allowed';
+            END IF;
             IF TG_OP = 'INSERT' THEN
                 IF NEW.status <> 'draft' OR NEW.published_at IS NOT NULL OR
                    NEW.closed_at IS NOT NULL THEN

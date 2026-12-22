@@ -19,7 +19,7 @@ Approve the DC-52 design of three API-owned PostgreSQL tables: `challenges`, `ch
 - `Asia/Kolkata` is the application default timezone for the POC. The application writes an explicit IANA timezone on each challenge. The database has no timezone default; offsets are not hard-coded.
 - `challenge_date` is interpreted in that stored timezone and is not recomputed from UTC. `published_at` and `closed_at` are timezone-aware instants. `published_at` is the actual manual publish instant. `closes_at` is the configured deadline and must be after publication. `closed_at` records the actual close instant and cannot precede publication.
 - Lifecycle is `draft → published → closed`, with `draft → cancelled`. Closed and cancelled are terminal. There is no scheduled lifecycle state.
-- Authorized staff may close a published challenge before `closes_at`. Close is idempotent: repeated close requests leave status, `closed_at`, deadline, and participant snapshot unchanged and do not enqueue a second close event.
+- Authorized staff may close a published challenge before `closes_at`. DC-54 implements repeat-close idempotency at the service boundary: a repeated request returns the existing closed challenge without issuing an update, preserving status, `closed_at`, deadline, and participant snapshot and avoiding a second close event. The database trigger rejects updates to terminal rows.
 - Published challenge content and references are immutable except for the close transition and database-maintained `updated_at`.
 
 ### Question and group compatibility
