@@ -79,7 +79,9 @@ The complete proposed table and ERD are in [Database Design](04-Database-Design.
 
 ### Mapping changes and event routing
 
-Do not allow a mapping change to redirect an already queued publication. A future dispatcher integration must claim a Telegram-bound event using a transaction that locks the internal group first, the mapping second, and the outbox row third. It checks the challenge is still publishable and the mapping is active, snapshots the chosen chat ID into the in-memory claimed request, marks the outbox row processing, then commits before Bot API I/O. Mapping changes use the same group-first lock order and are rejected while a publication event is pending, processing, or has an unresolved ambiguous outcome. This serializes destination selection with mapping edits without storing Telegram IDs in the provider-neutral event payload.
+Do not allow a mapping change to redirect an already queued publication. DC-62 must claim a Telegram-bound publication in one transaction that locks the internal learning-group row first, the active mapping row second, and only then the publication outbox row. It checks the challenge is still publishable and the mapping active, captures the approved chat ID, marks the outbox row processing, and commits. Mapping changes use the same group-first ordering and are rejected while publication work is pending, processing, or unresolved after an ambiguous outcome.
+
+The captured destination is handed to the Telegram adapter in an internal, call-scoped `TelegramDispatchContext` alongside the unchanged provider-neutral `PublishPollRequest`. The context contains the resolved chat ID and the identifiers needed to bind the result to the claimed event; it is neither serialized into the outbox payload nor added to `PublishPollRequest`. The adapter consumes that already-approved destination for this invocation. After claim commit, it must not query the mapping repository or resolve the destination again. This preserves the public provider-neutral request contract while making the locked destination authoritative for the in-flight delivery.
 
 After publication succeeds, the opaque reference is authoritative for poll closure. The current mapping is not consulted for that close. Thus an Admin can move future publications after unresolved publication work is reconciled without redirecting or losing a historical poll.
 
@@ -118,11 +120,11 @@ Telegram IDs and poll metadata are limited to the adapter and this durable opaqu
 
 ## Outbox flow and lifecycle races
 
-DC-57's database behavior remains authoritative: publication, participant snapshot, and publication event commit atomically; closure and close event commit atomically; event keys are unique; dispatcher claim commits before provider I/O; result persistence uses a separate transaction; challenge lifecycle does not depend on delivery success. DC-58 adds no code and no schema changes.
+DC-57's database behavior remains authoritative: publication, participant snapshot, and publication event commit atomically; closure and close event commit atomically; event keys are unique; dispatcher claim commits before provider I/O; result persistence uses a separate transaction; challenge lifecycle does not depend on delivery success. A close event is claimable only after its publication event is successfully sent and has a valid persisted provider reference. DC-58 adds no code and no schema changes.
 
-Before sending a queued poll, future code performs a read/lock preflight for `challenge.status = published`, `now() < closes_at`, and an active approved mapping. A challenge already closed or expired is known stale and must not create a new poll. Mark a confirmed stale publication as a terminal safe failure; never send it merely because the outbox row is pending. A close event can call `stopPoll` only after its publication event is sent with a valid reference. If no poll was ever delivered, the close event is a no-op requiring a known no-poll outcome; it must not invent a reference.
+Before sending a queued poll, future code performs a locked preflight for `challenge.status = published`, `now() < closes_at`, and an active approved mapping. A challenge already closed or expired is stale and must not create a new poll; record the publication as terminally unsuccessful under the existing outbox contract. The close event remains blocked because DC-57 requires successful publication and a valid persisted provider reference before closure delivery. A stale or terminally unsuccessful publication requires explicit operator resolution; it does not authorize an automatic no-op close, a fabricated reference, or a bypass of the publication gate.
 
-If closure happens while a publication provider call is already in progress, the challenge remains closed in the database and the close outbox event waits. If Telegram accepts the poll, the dispatcher persists the reference and closure can then stop that exact poll. If publication fails with a confirmed non-delivery, it may be retried only under the safe retry policy; the close event remains blocked until success. If publication has an unknown outcome, neither publication nor closure is blindly retried; an operator reconciles first. Known stale publication is prevented by preflight, but an external Telegram side effect cannot be made atomic with a PostgreSQL transaction. A closure can race after preflight and before `sendPoll`; the close event still waits for the resulting reference and attempts to stop the poll.
+If closure happens while a publication provider call is already in progress, the challenge remains closed in the database and the close outbox event waits. If Telegram accepts the poll, the dispatcher persists the reference and closure can then stop that exact poll. If publication fails with confirmed non-delivery, retry it only under the safe retry policy; the close event remains blocked until a successful publication and valid reference exist. If publication has an unknown outcome, neither publication nor closure is blindly retried; an operator reconciles first. An external Telegram side effect cannot be made atomic with a PostgreSQL transaction. If a close races after preflight, the close event still waits for the publication outcome and persisted reference. If publication is terminally unsuccessful or stale, closure remains blocked for explicit operator resolution; do not mark it delivered as a no-op.
 
 Repeated dispatch skips sent/failed rows; concurrent dispatchers use `FOR UPDATE SKIP LOCKED`. A mapping that becomes inactive before claim prevents publication. Mapping changes cannot affect an already processing request due to the group-first lock and in-memory destination snapshot. Changing the configured token to another bot identity causes a reference identity mismatch and closure must fail closed; restoring the original bot identity is required to close the historical poll. Token rotation for the same Telegram bot identity does not alter the reference's bot ID.
 
@@ -143,14 +145,16 @@ sequenceDiagram
     Staff->>API: Publish challenge
     API->>DB: Lock group/challenge/catalog; stage snapshot and event
     API->>DB: Commit published state + snapshot + outbox atomically
-    D->>DB: Lock group → mapping → outbox; verify current state and destination
+    D->>DB: Lock group → mapping → publication outbox
+    DB-->>D: Claimed event + approved destination
+    D->>D: Build TelegramDispatchContext
     D->>DB: Mark processing and commit claim
-    D->>T: sendPoll (regular, nonanonymous)
+    D->>T: sendPoll(request, dispatch context)
     T-->>D: message_id + poll_id
     D->>DB: Persist sent status + versioned provider_reference
 ```
 
-Closure records the terminal state and close event atomically. The poll close waits for publication's durable reference and uses the original chat and message IDs even if the group mapping has since changed.
+Closure records the terminal state and close event atomically. The poll close waits for publication's durable reference and uses the original chat and message IDs even if the group mapping has since changed. DC-57's publication gate remains in force; a stale or terminally unsuccessful publication leaves closure blocked for explicit operator resolution.
 
 ```mermaid
 sequenceDiagram
@@ -162,13 +166,18 @@ sequenceDiagram
     Staff->>API: Close challenge
     API->>DB: Lock group/challenge; set closed and enqueue close event
     API->>DB: Commit closed state + close event atomically
-    D->>DB: Claim close event after publication reference is available
-    DB-->>D: Original versioned provider_reference
-    D->>D: Validate challenge and configured bot identity
-    D->>T: stopPoll(original chat_id, message_id)
-    T-->>D: Stopped poll
-    D->>DB: Mark close event sent
-    Note over D,DB: Unknown remote outcome stays unresolved for operator reconciliation
+    D->>DB: Check publication sent + valid provider_reference
+    alt Gate satisfied
+        DB-->>D: Claim close event and return original provider_reference
+        D->>D: Validate challenge and configured bot identity
+        D->>T: stopPoll(original chat_id, message_id)
+        T-->>D: Stopped poll
+        D->>DB: Mark close event sent
+    else Publication terminally unsuccessful, stale, or ambiguous
+        DB-->>D: Keep close event blocked
+        D->>D: Require explicit operator resolution; no automatic no-op
+    end
+    Note over D,DB: Never fabricate a reference or blindly retry ambiguity
 ```
 
 ## Error, retry, and reconciliation policy
