@@ -10,6 +10,7 @@ from app.core.database import get_session_factory
 from app.modules.messaging.dispatcher import dispatch_telegram_outbox_events
 from app.modules.messaging.errors import MessagingProviderError
 from app.modules.messaging.providers.telegram import TelegramMessagingProvider
+from app.modules.messaging.telegram_client import TelegramBotClient
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -20,8 +21,15 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 2
 
     settings = get_settings()
+    client = TelegramBotClient(settings)
+    try:
+        client.ensure_configured()
+    except MessagingProviderError as error:
+        print(f"Telegram dispatch failed: {error.code.value}.", file=sys.stderr)
+        return 1
+
     sessions = get_session_factory(settings)
-    provider = TelegramMessagingProvider(settings, sessions)
+    provider = TelegramMessagingProvider(settings, sessions, client)
     try:
         processed = dispatch_telegram_outbox_events(sessions, provider)
     except MessagingProviderError as error:

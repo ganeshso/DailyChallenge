@@ -101,7 +101,7 @@ Run one manual dispatch pass from `apps/api` with the Telegram bot enabled and a
 uv run python -m app.modules.messaging.telegram_dispatch
 ```
 
-The command is not registered at application startup and does not run a worker or scheduler. It claims due work, commits before provider I/O, and records results in a later transaction. Failed or processing events with unknown outcomes require operator reconciliation; do not automatically reclaim them or fabricate a poll reference. Dispatch reports sanitized error codes only.
+The command is not registered at application startup and does not run a worker or scheduler. It validates that integration is enabled and that the token is present and correctly formed before opening a database session or claiming events. Invalid configuration returns a sanitized `configuration_error`, exits nonzero, and leaves outbox state unchanged without making an HTTP call. It claims due work, commits before provider I/O, and records results in a later transaction. Telegram closure validates the stored provider reference and challenge association before changing the closure event to `processing`; missing, malformed, wrong-provider, or mismatched references remain pending for operator resolution. Failed or processing events with unknown outcomes require reconciliation; do not automatically reclaim them or fabricate a poll reference. Dispatch reports sanitized error codes only.
 
 After publication succeeds, the opaque reference is authoritative for poll closure. The current mapping is not consulted for that close. Thus an Admin can move future publications after unresolved publication work is reconciled without redirecting or losing a historical poll.
 

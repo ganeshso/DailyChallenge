@@ -21,7 +21,10 @@ from app.modules.messaging.contracts import (
 from app.modules.messaging.errors import MessagingErrorCode, MessagingProviderError
 from app.modules.messaging.models import MessageOutbox
 from app.modules.messaging.provider import MessagingProvider
-from app.modules.messaging.providers.telegram import TelegramDispatchContext
+from app.modules.messaging.providers.telegram import (
+    TelegramDispatchContext,
+    validate_poll_reference,
+)
 from app.modules.messaging.repository import (
     claim_due_events,
     poll_reference_for_closure,
@@ -133,6 +136,10 @@ def dispatch_telegram_outbox_events(
     """
     if limit < 1:
         return 0
+    ensure_configuration = getattr(provider, "ensure_dispatch_configuration", None)
+    if ensure_configuration is not None:
+        ensure_configuration()
+
     processed = 0
     for candidate in _publication_candidates(session_factory, limit=limit):
         claimed, terminal = _claim_telegram_publication(session_factory, candidate)
@@ -155,11 +162,35 @@ def dispatch_telegram_outbox_events(
 
     remaining = limit - processed
     if remaining > 0:
+        for event_id, challenge_id in _closure_candidates(
+            session_factory, limit=remaining
+        ):
+            claimed = _claim_telegram_closure(session_factory, event_id, challenge_id)
+            if claimed is None:
+                continue
+            processed += 1
+            try:
+                _run_provider(
+                    provider.close_poll(  # type: ignore[attr-defined]
+                        ClosePollRequest(
+                            challenge_id=claimed.challenge_id,
+                            poll_reference=claimed.poll_reference,
+                            idempotency_key=claimed.idempotency_key,
+                        )
+                    )
+                )
+            except MessagingProviderError as error:
+                _record_failure(session_factory, claimed.id, error)
+            else:
+                _record_success(session_factory, claimed.id, None)
+
+    remaining = limit - processed
+    if remaining > 0:
         processed += dispatch_outbox_events(
             session_factory,
             provider,
             limit=remaining,
-            _exclude_event_types=("challenge_published",),
+            _exclude_event_types=("challenge_published", "challenge_closed"),
             _telegram_context_dispatch=True,
         )
     return processed
@@ -185,6 +216,72 @@ def _publication_candidates(
             .limit(limit)
         ).all()
     return [_PublicationCandidate(*row) for row in rows]
+
+
+def _closure_candidates(
+    session_factory: sessionmaker[Session], *, limit: int
+) -> list[tuple[UUID, UUID]]:
+    with session_factory() as session:
+        rows = session.execute(
+            select(MessageOutbox.id, MessageOutbox.challenge_id)
+            .where(
+                MessageOutbox.event_type == "challenge_closed",
+                MessageOutbox.delivery_status == "pending",
+                MessageOutbox.available_at <= datetime.now(UTC),
+            )
+            .order_by(MessageOutbox.created_at, MessageOutbox.id)
+            .limit(limit)
+        ).all()
+    return [(event_id, challenge_id) for event_id, challenge_id in rows]
+
+
+def _claim_telegram_closure(
+    session_factory: sessionmaker[Session], event_id: UUID, challenge_id: UUID
+) -> _ClaimedEvent | None:
+    """Validate the stored sent-publication reference before claiming closure."""
+    with session_factory() as session:
+        event = session.scalar(
+            select(MessageOutbox)
+            .where(
+                MessageOutbox.id == event_id,
+                MessageOutbox.challenge_id == challenge_id,
+                MessageOutbox.event_type == "challenge_closed",
+                MessageOutbox.delivery_status == "pending",
+                MessageOutbox.available_at <= datetime.now(UTC),
+            )
+            .with_for_update(skip_locked=True)
+        )
+        if event is None:
+            session.rollback()
+            return None
+
+        publication_reference = session.scalar(
+            select(MessageOutbox.provider_reference).where(
+                MessageOutbox.challenge_id == challenge_id,
+                MessageOutbox.event_type == "challenge_published",
+                MessageOutbox.delivery_status == "sent",
+                MessageOutbox.provider_reference.is_not(None),
+            )
+        )
+        try:
+            validate_poll_reference(publication_reference, challenge_id)
+        except MessagingProviderError:
+            session.rollback()
+            return None
+
+        event.delivery_status = "processing"
+        event.attempt_count += 1
+        event.claimed_at = datetime.now(UTC)
+        event.sent_at = None
+        session.commit()
+        return _ClaimedEvent(
+            id=event.id,
+            challenge_id=event.challenge_id,
+            event_type=event.event_type,
+            idempotency_key=event.idempotency_key,
+            payload=dict(event.payload),
+            poll_reference=publication_reference,
+        )
 
 
 def _claim_telegram_publication(

@@ -14,10 +14,17 @@ from sqlalchemy.orm import Session, sessionmaker
 
 from app.core.config import Settings
 from app.modules.messaging.contracts import PollOption, PublishPollRequest
-from app.modules.messaging.dispatcher import dispatch_outbox_events
-from app.modules.messaging.errors import MessagingErrorCode
+from app.modules.messaging.dispatcher import (
+    dispatch_outbox_events,
+    dispatch_telegram_outbox_events,
+)
+from app.modules.messaging.errors import MessagingErrorCode, MessagingProviderError
 from app.modules.messaging.providers.fake import FakeMessagingProvider, FakeOperation
-from app.modules.messaging.providers.telegram import TelegramMessagingProvider
+from app.modules.messaging.providers.telegram import (
+    TelegramMessagingProvider,
+    _encode_reference,
+    _PollReference,
+)
 from app.modules.messaging.telegram_client import (
     TelegramBotClient,
     TelegramHttpResponse,
@@ -558,6 +565,144 @@ def test_telegram_finalization_failure_leaves_publication_processing(
         _cleanup_dispatch_rows(migrated_integration_engine, challenge_id)
 
 
+@pytest.mark.parametrize(
+    "reference_kind",
+    ["missing", "malformed", "wrong_provider", "mismatched_challenge"],
+)
+def test_telegram_closure_reference_is_validated_before_claim(
+    migrated_integration_engine: Engine, reference_kind: str
+) -> None:
+    challenge_id, publication_id = _create_dispatch_rows(
+        migrated_integration_engine,
+        fixture_name=f"DC-62 closure reference {reference_kind} {uuid4()}",
+    )
+    chat_id = _prepare_telegram_fixture(migrated_integration_engine, challenge_id)
+    closure_id = _read_event_by_type(
+        migrated_integration_engine, challenge_id, "challenge_closed"
+    ).id
+    if reference_kind == "missing":
+        with Session(migrated_integration_engine) as session:
+            session.execute(
+                text(
+                    "UPDATE message_outbox SET delivery_status='failed',"
+                    "last_error='permanent_failure' WHERE id=:id"
+                ),
+                {"id": publication_id},
+            )
+            session.commit()
+    else:
+        reference_challenge_id = (
+            uuid4() if reference_kind == "mismatched_challenge" else challenge_id
+        )
+        reference = _encode_reference(
+            _PollReference(
+                bot_id=123456789,
+                chat_id=chat_id,
+                challenge_id=reference_challenge_id,
+                message_id=701,
+                poll_id="poll-701",
+            )
+        )
+        if reference_kind == "malformed":
+            reference = "telegram-poll:v1:not-valid!"
+        elif reference_kind == "wrong_provider":
+            reference = "another-provider:v1:opaque"
+        with Session(migrated_integration_engine) as session:
+            session.execute(
+                text(
+                    "UPDATE message_outbox SET delivery_status='sent',sent_at=now(),"
+                    "provider_reference=:reference WHERE id=:id"
+                ),
+                {"reference": reference, "id": publication_id},
+            )
+            session.commit()
+
+    sessions = sessionmaker(migrated_integration_engine, expire_on_commit=False)
+    transport = _MockTelegramTransport()
+    provider = _telegram_provider(sessions, transport)
+    try:
+        assert dispatch_telegram_outbox_events(sessions, provider) == 0
+        closure = _read_event(migrated_integration_engine, closure_id)
+        assert closure.delivery_status == "pending"
+        assert closure.attempt_count == 0
+        assert closure.last_error is None
+        assert transport.calls == []
+
+        valid_reference = _encode_reference(
+            _PollReference(
+                bot_id=123456789,
+                chat_id=chat_id,
+                challenge_id=challenge_id,
+                message_id=701,
+                poll_id="poll-701",
+            )
+        )
+        with Session(migrated_integration_engine) as session:
+            session.execute(
+                text(
+                    "UPDATE message_outbox SET delivery_status='sent',sent_at=now(),"
+                    "last_error=NULL,provider_reference=:reference WHERE id=:id"
+                ),
+                {"reference": valid_reference, "id": publication_id},
+            )
+            session.commit()
+        transport._polls[(chat_id, 701)] = "poll-701"
+
+        assert dispatch_telegram_outbox_events(sessions, provider) == 1
+        closure = _read_event(migrated_integration_engine, closure_id)
+        assert closure.delivery_status == "sent"
+        assert closure.attempt_count == 1
+        assert [method for method, _body in transport.calls] == ["getMe", "stopPoll"]
+    finally:
+        _cleanup_dispatch_rows(migrated_integration_engine, challenge_id)
+
+
+@pytest.mark.parametrize(
+    ("enabled", "token"),
+    [
+        (False, "123456789:abcdefghijklmnopqrstuvwxyzABCDEFGH"),
+        (True, None),
+        (True, "malformed-token"),
+    ],
+)
+def test_invalid_telegram_configuration_leaves_outbox_untouched(
+    migrated_integration_engine: Engine,
+    enabled: bool,
+    token: str | None,
+) -> None:
+    challenge_id, publication_id = _create_dispatch_rows(
+        migrated_integration_engine,
+        fixture_name=f"DC-62 invalid config {uuid4()}",
+    )
+    _prepare_telegram_fixture(migrated_integration_engine, challenge_id)
+    sessions = sessionmaker(migrated_integration_engine, expire_on_commit=False)
+    transport = _MockTelegramTransport()
+    settings = Settings(
+        _env_file=None,
+        telegram_enabled=enabled,
+        telegram_bot_token=token,
+    )
+    provider = TelegramMessagingProvider(
+        settings, sessions, TelegramBotClient(settings, transport)
+    )
+
+    try:
+        with pytest.raises(MessagingProviderError) as failure:
+            dispatch_outbox_events(sessions, provider)
+        assert failure.value.code is MessagingErrorCode.CONFIGURATION_ERROR
+        publication = _read_event(migrated_integration_engine, publication_id)
+        closure = _read_event_by_type(
+            migrated_integration_engine, challenge_id, "challenge_closed"
+        )
+        assert publication.delivery_status == "pending"
+        assert publication.attempt_count == 0
+        assert closure.delivery_status == "pending"
+        assert closure.attempt_count == 0
+        assert transport.calls == []
+    finally:
+        _cleanup_dispatch_rows(migrated_integration_engine, challenge_id)
+
+
 def _create_dispatch_rows(
     engine: Engine,
     *,
@@ -922,7 +1067,10 @@ def _close_event_pending(engine: Engine, challenge_id: UUID) -> bool:
 def _make_due(engine: Engine, event_id: UUID) -> None:
     with Session(engine) as session:
         session.execute(
-            text("UPDATE message_outbox SET available_at=now() WHERE id=:id"),
+            text(
+                "UPDATE message_outbox SET available_at=now()-interval '1 second' "
+                "WHERE id=:id"
+            ),
             {"id": event_id},
         )
         session.commit()

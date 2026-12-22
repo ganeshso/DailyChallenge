@@ -4,6 +4,9 @@ from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from uuid import uuid4
 
+import pytest
+
+from app.core.config import Settings
 from app.modules.messaging.contracts import (
     PollOption,
     PublishPollRequest,
@@ -16,7 +19,9 @@ from app.modules.messaging.dispatcher import (
     _PublicationCandidate,
     dispatch_telegram_outbox_events,
 )
+from app.modules.messaging.errors import MessagingErrorCode, MessagingProviderError
 from app.modules.messaging.providers.telegram import TelegramDispatchContext
+from app.modules.messaging.telegram_dispatch import main
 
 
 def _request() -> PublishPollRequest:
@@ -160,3 +165,58 @@ def test_dispatch_passes_context_only_after_claim_commit(monkeypatch) -> None:
 
     assert dispatch_telegram_outbox_events(lambda: None, Provider(), limit=1) == 1
     assert delivered == [context, "recorded"]
+
+
+@pytest.mark.parametrize(
+    "settings",
+    [
+        Settings(_env_file=None, telegram_enabled=False),
+        Settings(_env_file=None, telegram_enabled=True, telegram_bot_token=None),
+        Settings(
+            _env_file=None,
+            telegram_enabled=True,
+            telegram_bot_token="not-a-token",
+        ),
+    ],
+)
+def test_manual_command_rejects_invalid_configuration_before_database_or_http(
+    monkeypatch, capsys, settings
+) -> None:
+    monkeypatch.setattr(
+        "app.modules.messaging.telegram_dispatch.get_settings", lambda: settings
+    )
+
+    def database_must_not_be_initialized(*_args, **_kwargs):
+        raise AssertionError("database must not be initialized for invalid config")
+
+    monkeypatch.setattr(
+        "app.modules.messaging.telegram_dispatch.get_session_factory",
+        database_must_not_be_initialized,
+    )
+
+    assert main([]) == 1
+    output = capsys.readouterr()
+    assert output.out == ""
+    assert "Telegram dispatch failed: configuration_error." in output.err
+
+
+def test_dispatch_configuration_preflight_runs_before_event_discovery(
+    monkeypatch,
+) -> None:
+    class Provider:
+        requires_locked_publication_dispatch = True
+
+        def ensure_dispatch_configuration(self):
+            raise MessagingProviderError(MessagingErrorCode.CONFIGURATION_ERROR)
+
+    def event_discovery_must_not_run(*_args, **_kwargs):
+        raise AssertionError("outbox event discovery must not run")
+
+    monkeypatch.setattr(
+        "app.modules.messaging.dispatcher._publication_candidates",
+        event_discovery_must_not_run,
+    )
+
+    with pytest.raises(MessagingProviderError) as failure:
+        dispatch_telegram_outbox_events(lambda: None, Provider())
+    assert failure.value.code is MessagingErrorCode.CONFIGURATION_ERROR

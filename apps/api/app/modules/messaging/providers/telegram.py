@@ -62,6 +62,10 @@ class TelegramMessagingProvider:
         self._session_factory = session_factory
         self._client = client or TelegramBotClient(settings)
 
+    def ensure_dispatch_configuration(self) -> None:
+        """Validate local Telegram opt-in and credentials without network I/O."""
+        self._client.ensure_configured()
+
     async def publish_poll(
         self,
         request: PublishPollRequest,
@@ -105,9 +109,9 @@ class TelegramMessagingProvider:
         return PublishPollResult(poll_reference=reference)
 
     async def close_poll(self, request: ClosePollRequest) -> ClosePollResult:
-        reference = _decode_reference(request.poll_reference)
-        if reference.challenge_id != request.challenge_id:
-            raise MessagingProviderError(MessagingErrorCode.POLL_CHALLENGE_MISMATCH)
+        reference = validate_poll_reference(
+            request.poll_reference, request.challenge_id
+        )
         bot = await asyncio.to_thread(self._client.verify_connectivity)
         if bot.bot_id != reference.bot_id:
             raise MessagingProviderError(MessagingErrorCode.CONFIGURATION_ERROR)
@@ -226,3 +230,13 @@ def _decode_reference(value: str) -> _PollReference:
         raise MessagingProviderError(
             MessagingErrorCode.UNKNOWN_POLL_REFERENCE
         ) from None
+
+
+def validate_poll_reference(value: object, challenge_id: UUID) -> _PollReference:
+    """Decode a Telegram reference and verify its challenge association."""
+    if not isinstance(value, str):
+        raise MessagingProviderError(MessagingErrorCode.UNKNOWN_POLL_REFERENCE)
+    reference = _decode_reference(value)
+    if reference.challenge_id != challenge_id:
+        raise MessagingProviderError(MessagingErrorCode.POLL_CHALLENGE_MISMATCH)
+    return reference
