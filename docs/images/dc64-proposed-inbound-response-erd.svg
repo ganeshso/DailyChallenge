@@ -1,0 +1,86 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1760" height="1120" viewBox="0 0 1760 1120" role="img" aria-labelledby="title description">
+  <title id="title">DC-64 proposed inbound response ERD</title>
+  <desc id="description">Six proposed inbound identity and response tables relate to existing students, staff profiles, participant snapshots, question options, and message outbox.</desc>
+  <defs>
+    <marker id="arrow" markerWidth="10" markerHeight="8" refX="9" refY="4" orient="auto"><path d="M0,0 L10,4 L0,8 z" fill="#536273"/></marker>
+    <style>
+      .title { font: 700 28px Arial, sans-serif; fill: #172b4d; }
+      .subtitle { font: 15px Arial, sans-serif; fill: #44546f; }
+      .box-title { font: 700 16px Arial, sans-serif; fill: #172b4d; }
+      .field { font: 12px Arial, sans-serif; fill: #253858; }
+      .note { font: 12px Arial, sans-serif; fill: #44546f; }
+      .implemented { fill: #f4f5f7; stroke: #7a869a; stroke-width: 2; }
+      .proposed { fill: #e9f2ff; stroke: #0052cc; stroke-width: 2.5; }
+      .rel { fill: none; stroke: #536273; stroke-width: 1.8; marker-end: url(#arrow); }
+      .rel-label { font: 11px Arial, sans-serif; fill: #344563; }
+    </style>
+  </defs>
+  <rect width="1760" height="1120" fill="#ffffff"/>
+  <text x="40" y="42" class="title">DC-64 proposed inbound response and identity model</text>
+  <text x="40" y="68" class="subtitle">Blue = proposed, not implemented. Gray = existing implemented tables. No migration is included.</text>
+
+  <path class="rel" d="M270 155 C320 155 330 155 380 155"/><text x="285" y="144" class="rel-label">student</text>
+  <path class="rel" d="M270 315 C320 315 330 315 380 315"/><text x="280" y="304" class="rel-label">Admin issuer</text>
+  <path class="rel" d="M550 270 L550 245"/><text x="560" y="262" class="rel-label">consumed identity</text>
+  <path class="rel" d="M270 535 C320 535 330 535 380 535"/><text x="285" y="523" class="rel-label">sent publication</text>
+  <path class="rel" d="M820 555 C875 555 875 580 930 580"/><text x="840" y="545" class="rel-label">poll updates</text>
+  <path class="rel" d="M270 755 C680 755 900 700 1330 700"/><text x="610" y="735" class="rel-label">composite eligibility FK</text>
+  <path class="rel" d="M270 975 C680 975 900 760 1330 760"/><text x="630" y="940" class="rel-label">selected immutable option</text>
+  <path class="rel" d="M790 165 C1010 165 1120 435 1330 435"/><text x="1000" y="284" class="rel-label">verified voter link</text>
+  <path class="rel" d="M820 525 C1010 525 1120 495 1330 495"/><text x="1010" y="510" class="rel-label">original poll association</text>
+  <path class="rel" d="M1300 540 C1315 540 1315 520 1330 520"/><text x="1210" y="560" class="rel-label">accepted update</text>
+  <path class="rel" d="M1525 630 L1525 555"/><text x="1538" y="598" class="rel-label">append-only versions</text>
+
+  <g transform="translate(40 100)">
+    <rect class="implemented" width="230" height="110" rx="8"/>
+    <text x="16" y="26" class="box-title">STUDENTS · existing</text>
+    <text x="16" y="52" class="field">id uuid PK</text><text x="16" y="72" class="field">user_profile_id uuid nullable</text><text x="16" y="92" class="field">status text</text>
+  </g>
+  <g transform="translate(380 90)">
+    <rect class="proposed" width="410" height="180" rx="8"/>
+    <text x="16" y="26" class="box-title">STUDENT_EXTERNAL_IDENTITIES · proposed</text>
+    <text x="16" y="52" class="field">id uuid PK · student_id uuid FK → students</text><text x="16" y="72" class="field">provider / account_id / user_id text</text><text x="16" y="92" class="field">status active|revoked · verified_at timestamptz</text><text x="16" y="112" class="field">revoked_at · revoked_by_user_profile_id FK</text><text x="16" y="136" class="field">partial unique active identity and student/provider</text><text x="16" y="152" class="field">POC forbids reassignment to another student</text>
+  </g>
+  <g transform="translate(40 260)">
+    <rect class="implemented" width="230" height="110" rx="8"/>
+    <text x="16" y="26" class="box-title">USER_PROFILES · existing</text><text x="16" y="54" class="field">id uuid PK / auth FK</text><text x="16" y="76" class="field">stored staff roles</text>
+  </g>
+  <g transform="translate(380 270)">
+    <rect class="proposed" width="410" height="150" rx="8"/>
+    <text x="16" y="26" class="box-title">STUDENT_IDENTITY_LINK_REQUESTS · proposed</text>
+    <text x="16" y="52" class="field">id uuid PK · student_id / Admin issuer FKs</text><text x="16" y="72" class="field">provider/account · credential_digest bytea UK</text><text x="16" y="92" class="field">status · expires_at · attempt_count</text><text x="16" y="112" class="field">consumed_identity_id FK · consumed_at</text><text x="16" y="136" class="field">one pending request per student/provider account</text>
+  </g>
+  <g transform="translate(40 480)">
+    <rect class="implemented" width="230" height="110" rx="8"/>
+    <text x="16" y="26" class="box-title">MESSAGE_OUTBOX · existing</text><text x="16" y="54" class="field">id uuid PK · challenge_id FK</text><text x="16" y="76" class="field">sent publication + opaque provider reference</text>
+  </g>
+  <g transform="translate(380 470)">
+    <rect class="proposed" width="440" height="210" rx="8"/>
+    <text x="16" y="26" class="box-title">PROVIDER_POLL_ASSOCIATIONS · proposed</text>
+    <text x="16" y="52" class="field">id uuid PK · publication_outbox_id FK / unique</text><text x="16" y="72" class="field">provider · original account/bot · poll ID</text><text x="16" y="92" class="field">original chat ID · message ID · published_at</text><text x="16" y="112" class="field">option_id_order: ordered internal option UUIDs</text><text x="16" y="136" class="field">provider_option_id_map: stable ID → UUID</text><text x="16" y="160" class="field">unique provider + account + poll</text><text x="16" y="184" class="field">never resolves via current group mapping</text>
+  </g>
+  <g transform="translate(930 440)">
+    <rect class="proposed" width="370" height="320" rx="8"/>
+    <text x="16" y="26" class="box-title">MESSAGING_INBOUND_UPDATES · proposed</text>
+    <text x="16" y="52" class="field">id uuid PK</text><text x="16" y="72" class="field">provider/account/update ID · unique dedupe key</text><text x="16" y="92" class="field">provider_sequence bigint · sequence_epoch</text><text x="16" y="112" class="field">event_kind · minimized normalized_payload</text><text x="16" y="132" class="field">status pending|processing|processed|rejected|quarantined</text><text x="16" y="152" class="field">attempt_count · available_at · claimed_at</text><text x="16" y="172" class="field">lease expiry + claim token ownership</text><text x="16" y="192" class="field">DB receipt sample before insert; commit required</text><text x="16" y="212" class="field">separate short-lived rate-limit HMAC</text><text x="16" y="242" class="field">2xx only after durable receipt</text><text x="16" y="270" class="field">no raw Telegram Update or profile metadata</text><text x="16" y="298" class="field">manual processor; no worker or scheduler</text>
+  </g>
+  <g transform="translate(40 700)">
+    <rect class="implemented" width="230" height="110" rx="8"/>
+    <text x="16" y="26" class="box-title">CHALLENGE_PARTICIPANTS</text><text x="16" y="54" class="field">challenge_id + student_id PK</text><text x="16" y="76" class="field">existing publication eligibility</text>
+  </g>
+  <g transform="translate(40 920)">
+    <rect class="implemented" width="230" height="110" rx="8"/>
+    <text x="16" y="26" class="box-title">QUESTION_OPTIONS · existing</text><text x="16" y="54" class="field">id uuid PK · question_id FK</text><text x="16" y="76" class="field">display_order · private is_correct</text>
+  </g>
+  <g transform="translate(1330 390)">
+    <rect class="proposed" width="390" height="165" rx="8"/>
+    <text x="16" y="26" class="box-title">CHALLENGE_RESPONSE_HISTORY · proposed</text>
+    <text x="16" y="52" class="field">id uuid PK · challenge_response_id FK</text><text x="16" y="72" class="field">participant composite FK · inbound update unique FK</text><text x="16" y="92" class="field">external identity + poll association FKs</text><text x="16" y="112" class="field">answer/retraction · option ID/index · sequence</text><text x="16" y="140" class="field">append-only; no correctness field</text>
+  </g>
+  <g transform="translate(1330 630)">
+    <rect class="proposed" width="390" height="180" rx="8"/>
+    <text x="16" y="26" class="box-title">CHALLENGE_RESPONSES · proposed</text>
+    <text x="16" y="52" class="field">one row per challenge/student pair</text><text x="16" y="72" class="field">composite FK → challenge_participants</text><text x="16" y="92" class="field">answered or retracted; selected option</text><text x="16" y="112" class="field">last inbound update + sequence tuple</text><text x="16" y="142" class="field">distinct answered students / snapshot count</text>
+  </g>
+  <text x="40" y="1080" class="note">All proposed tables are API-owned with RLS enabled and browser grants revoked. See ADR-011 for transaction, retention, webhook and identity-link rules.</text>
+</svg>

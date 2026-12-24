@@ -45,6 +45,24 @@ graph LR
 
 The adapter owns Telegram IDs, HTTP transport, Bot API response parsing, and the versioned provider reference. The challenge service and provider-neutral event payload retain only logical challenge/group/question IDs and student-visible poll content. DC-62 locks the learning group, then the approved mapping, before locking and claiming a publication outbox row. It passes the captured destination to the adapter in a call-scoped internal `TelegramDispatchContext` alongside the unchanged `PublishPollRequest`; the adapter does not re-resolve the mapping after claim commit. A close event is eligible only after publication is sent with a valid provider reference. If publication is terminally unsuccessful, stale, or ambiguous, closure stays blocked for explicit operator resolution. See [Telegram Integration](08-Telegram-Integration.md) for the detailed dispatch and closure rules.
 
+### Proposed inbound response flow (DC-64, not implemented)
+
+The proposed `MessagingProvider` inbound boundary normalizes provider updates before the provider-neutral response service sees them. Telegram webhook authentication, Bot API parsing, provider/bot/poll IDs, linking deep links, and Telegram option-index conversion remain in the messaging adapter. The response service resolves only an active verified external identity and the publication-time participant snapshot; it does not infer students from chat or display metadata. The proposed API-owned tables are `student_external_identities`, `student_identity_link_requests`, `provider_poll_associations`, `messaging_inbound_updates`, `challenge_responses`, and `challenge_response_history`; they are design artifacts only.
+
+The webhook stores a minimized inbox event and commits before acknowledging. A separately invoked one-shot processor resolves responses using database transactions. No worker, scheduler, or new infrastructure is proposed. Telegram remains disabled by default; webhook registration and any public HTTPS endpoint require a later approved implementation story. See [ADR-011](decisions/ADR-011-secure-inbound-responses-and-student-identity-linking.md).
+
+```mermaid
+flowchart LR
+    TG[Telegram Bot API] -->|HTTPS Update + secret header| WH[Proposed Telegram webhook adapter]
+    WH -->|normalized, deduplicated receipt| Inbox[(messaging_inbound_updates - proposed)]
+    Inbox -->|operator invokes one-shot processor| Proc[Provider-neutral response service]
+    Proc --> Assoc[(provider_poll_associations - proposed)]
+    Proc --> Identity[(student_external_identities - proposed)]
+    Proc --> Snapshot[(challenge_participants - implemented)]
+    Proc --> Current[(challenge_responses - proposed)]
+    Proc --> History[(challenge_response_history - proposed)]
+```
+
 ## Background work
 
 Start with a database-backed transactional outbox. Manual publishing is sufficient for the first POC. Add a lightweight scheduler only when required; avoid Redis/Celery initially.

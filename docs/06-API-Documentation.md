@@ -23,6 +23,16 @@ Endpoint groups:
 - Reports: `/reports`
 - Telegram webhook: `/webhooks/telegram`
 
+## Proposed inbound response and identity-linking contracts (DC-64; not implemented)
+
+The routes below are design proposals only and do not appear in the live FastAPI OpenAPI document:
+
+- `POST /api/v1/admin/students/{student_id}/telegram-identity-link`: authenticated active Admin; issues a one-time, 15-minute private-bot link credential. The response returns the deep link once with `Cache-Control: no-store`; credential values must never be logged. Identity creation requires the request still be pending at consume time: revoked/superseded, attempt-locked, consumed, or terminally expired requests cannot create or restore an identity, even for proof received earlier. The POC allows Admin-only issuance/revocation; an Admin independently verifies the intended student and privately delivers the link. Enforce at most five attempts per request and five attempts per provider user per 15 minutes. Students do not need Supabase Auth accounts to vote.
+- `DELETE /api/v1/admin/students/{student_id}/external-identities/{identity_id}`: authenticated active Admin; revokes an active external identity without deleting link or response history.
+- `POST /api/v1/webhooks/telegram`: HTTPS only; no Supabase Bearer token. Requires the dedicated webhook secret header, accepts only bounded normalized `poll_answer` and private `/start` identity-link updates, commits the unique inbox row before returning an empty `200`, and never returns student identity, vote selection, correctness, explanation, or processing details. Authenticated unsupported update kinds and malformed supported events are acknowledged with `200` without inbox insertion; only the two normalized supported kinds satisfy the inbox `event_kind` check. Database receipt failure for a supported valid event is non-2xx so Telegram can retry. Detailed webhook ingress/IP rate limits are DC-65 scope; planned webhook-secret rotation overlap is at most 24 hours, with immediate invalidation on compromise.
+
+No response/student polling API is proposed by DC-64. Exact staff visibility of response details is a future decision. See [ADR-011](decisions/ADR-011-secure-inbound-responses-and-student-identity-linking.md) for schema, lifecycle, error, and transaction rules.
+
 ## Challenge management (DC-54)
 
 The authenticated Admin and Teacher endpoints support challenge listing, draft creation, detail retrieval, draft updates, publication, and closure under `/api/v1/challenges`. Teachers see and manage challenges only for groups they own; Admins can manage all groups. Creation and updates validate active groups, currently published questions, active catalog references, class compatibility, IANA timezone and close-time validity. `challenge_date` and `closes_at` must fall on the same calendar day in the declared timezone. Manual publication is allowed only on that local date. A timezone-only draft update keeps the existing absolute deadline instant and is rejected if the deadline would fall on a different local date after the timezone change. The creator is always taken from the authenticated profile. Responses contain challenge metadata and question IDs, but no question text, options, or answer keys.

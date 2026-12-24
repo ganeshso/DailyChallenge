@@ -235,6 +235,71 @@ Codex could not access Docker Engine or the uv cache; the operator performed the
 
 Final regression validation after the DC-63 guarded test correction: `uv lock --check` passed; Ruff lint and format checks passed; ordinary pytest passed with 355 passed and 82 skipped; the guarded PostgreSQL suite passed with 81 passed and 356 deselected. Destructive tests remained disabled. The integration regression confirms a post-closure repeat leaves provider calls, delivery state, attempt counts, sent timestamps, and provider references unchanged.
 
+## DC-64 proposed inbound response and identity design (not implemented)
+
+The proposed design is recorded in [ADR-011](decisions/ADR-011-secure-inbound-responses-and-student-identity-linking.md), [Database Design](04-Database-Design.md#dc-64-proposed-inbound-response-schema-not-implemented), and the proposed ERD overlay in [Database ERD](05-Database-ERD.md#dc-64-proposed-inbound-response-overlay-not-implemented). No route, table, webhook, configuration, or worker is implemented. The design proposes six API-owned tables, disabled-by-default webhook intake, and a manually invoked one-shot inbound processor.
+
+Identity linking and revocation are Admin-only in the approved POC. Admin independently verifies the intended participant and privately delivers a one-time 15-minute deep-link credential stored as a keyed digest only. Enforce at most five attempts per request and five attempts per provider user per 15 minutes. Private `/start` proves control of the Telegram account; usernames, names, chat titles, or a supplied Telegram ID never establish identity. Identity validity is evaluated at immutable inbox `received_at`: verification must strictly precede receipt, and receipt must strictly precede revocation. Equal timestamps fail closed. A delayed pre-revocation receipt may process after identity revocation; a pre-verification or at/after-revocation poll receipt is rejected. Separately, identity creation requires the link request still be `pending` at consume time. Revoked/superseded, attempt-locked, consumed, and terminally expired requests cannot create or restore an identity, regardless of when proof arrived. Relinking requires fresh proof and a new row. POC policy prohibits assigning a provider identity to a different student, including after revocation. Student Supabase Auth accounts are not required. Teachers do not issue or revoke links in this POC.
+
+The proposed webhook is HTTPS-only and requires a dedicated `X-Telegram-Bot-Api-Secret-Token`, compared in constant time. Secret material stays in server-side secret configuration, separate from the bot token. Requests are strict JSON with a 16 KiB cap. Only `poll_answer` and private `/start` linking messages are normalized into inbox rows; authenticated unsupported kinds and malformed supported events receive HTTP 200 without insertion. A supported valid event samples PostgreSQL `clock_timestamp()` immediately before inbox insertion; its `received_at` is durable only if that transaction commits and never changes on redelivery. A database failure returns non-2xx to permit Telegram retry. No raw Telegram body or profile fields are retained. No setWebhook request is made by this design story.
+
+An inbound poll answer is correlated by `(provider, original bot account ID, poll ID)` to a normalized association created atomically with the successful publication outbox reference. Closure continues to use the original `message_outbox.provider_reference`; current group mappings are not consulted. The association freezes the exact ordered question-option IDs sent. A verified active external identity plus the existing composite publication participant key `(challenge_id, student_id)` is required. Unsupported anonymous `voter_chat`, unknown identities, missing/ambiguous poll associations, and invalid option indexes fail closed. Empty option selections are retractions; later ordered selections replace the current response and append immutable history. Duplicate and stale updates do not change current response, history, or participation.
+
+### Proposed receipt and processing sequence
+
+```mermaid
+sequenceDiagram
+    participant TG as Telegram Bot API
+    participant WH as Proposed webhook adapter
+    participant DB as PostgreSQL inbox
+    participant OP as Operator one-shot processor
+    participant RS as Provider-neutral response service
+    participant PA as Original poll association
+    participant CR as Current response and history
+    TG->>WH: HTTPS Update + secret header
+    WH->>WH: Authenticate, bound body, normalize allowlisted fields
+    WH->>DB: Insert provider/bot/update dedupe row
+    DB-->>WH: Commit durable receipt (or existing duplicate)
+    WH-->>TG: Empty 200 after commit
+    OP->>DB: Claim bounded rows with SKIP LOCKED
+    OP->>RS: Process normalized event (no provider I/O)
+    RS->>PA: Resolve original bot and poll association
+    RS->>RS: Verify active linked identity, participant FK, lifecycle, deadline, sequence
+    RS->>CR: Atomically update current row, append history, finalize inbox row
+```
+
+### Proposed identity-link sequence
+
+```mermaid
+sequenceDiagram
+    actor Admin
+    participant API as Authenticated staff API
+    participant DB as PostgreSQL
+    actor Student as Student using Telegram
+    participant Bot as Telegram bot
+    participant WH as Proposed webhook adapter
+    participant OP as One-shot processor
+    Admin->>API: Issue link for internal student
+    API->>API: Verify JWT, active profile and stored Admin role
+    API->>DB: Lock student, retire prior pending request, store digest/expiry
+    DB-->>API: Commit request
+    API-->>Admin: Return one-time deep link (no-store, not logged)
+    Student->>Bot: Open private chat with /start payload
+    Bot->>WH: Authenticated webhook Update
+    WH->>DB: Durably dedupe minimized private-start event
+    DB-->>WH: Commit receipt
+    WH-->>Bot: Empty 200 after commit
+    OP->>DB: Claim link event
+    OP->>DB: Lock student then request; consume once and create verified identity
+    Note over Student,Bot: Webhook response exposes no student or roster details; any private confirmation is separate future behavior
+```
+
+Telegram's official [`PollAnswer`](https://core.telegram.org/bots/api#pollanswer) contains poll identity, optional `user` or `voter_chat`, zero-based `option_ids`, and persistent `option_persistent_ids`; both are empty on retraction. It contains no vote timestamp. The successful poll response contains each [`PollOption.persistent_id`](https://core.telegram.org/bots/api#polloption). Persist those IDs mapped to the frozen ordered question-option UUID array. At intake, `option_ids` map by position and `option_persistent_ids` map by persistent ID; both arrays must resolve to identical UUIDs in the same order. `Update.update_id` normally increases and supports ordering, but after at least a week without updates Telegram may choose a random next ID. A local seven-day receipt gap is not proof of reset; it raises a sticky account-level ambiguity marker. While a boundary marker remains unresolved in quarantined inbox rows, every subsequent poll-answer receipt for the account is quarantined; higher IDs cannot silently clear it. Only independent evidence and reviewed reconciliation may disposition affected rows, clear the marker, and establish a new epoch. Within a confirmed epoch, ordinary lower/equal out-of-order values are stale only relative to that student's current response; the event may still be eligible for another student's first response. Such stale delivery does not create an ambiguity marker. Missing sequence or an ambiguous boundary quarantines poll answers. Idempotent private identity-link events do not require response ordering. The early-close cutoff compares immutable `received_at` with the database-sampled `closed_at`: a pre-cutoff receipt remains eligible even if committed/processed later, while equality or later receipt is rejected. DC-68 may evaluate correctness server-side. The approved POC participation policy is a configurable threshold with a 60% default, distinct current answered-participant counting, withdrawal removal from the numerator, and a required final group explanation at closure. Threshold evaluation/events and explanation delivery remain implementation work beyond DC-69. A database-only processor retries safe transactions; it does not run as a worker.
+
+The proposed cutoff uses `received_at < min(closes_at, closed_at when closed)`. `received_at` is PostgreSQL `clock_timestamp()` sampled immediately before inbox insertion and becomes durable only if the receipt transaction commits. A pre-cutoff sample can be processed after closure; an update sampled at or after deadline/close is rejected, including equality. The database wall-clock ordering of receipt and close samples is authoritative for concurrent early closure. Non-anonymous poll identity and vote selection may be visible to group members; any live validation must use synthetic student records and consenting adults only. DC-68 correctness evaluation is server-side. The approved POC policy uses a configurable 60% default threshold over the immutable publication-participant count, counts distinct current `answered` responses, removes retractions from the numerator, and requires a final group explanation at closure regardless of threshold attainment. Evaluation/events and explanation delivery remain implementation work deferred beyond DC-69.
+
+The design does not change the current Telegram webhook or long-polling configuration. Telegram documents that webhook and `getUpdates` are mutually exclusive; `setWebhook` can specify `secret_token` and `allowed_updates`. Webhook registration is a future explicit operational action, and Telegram changes are not made by DC-64. See the [official Bot API Update](https://core.telegram.org/bots/api#update), [PollAnswer](https://core.telegram.org/bots/api#pollanswer), and [setWebhook](https://core.telegram.org/bots/api#setwebhook) definitions.
+
 ## Sprint 5 security and test constraints
 
 - Verify Supabase JWTs and stored active Admin/Teacher roles; enforce Admin mapping confirmation and Teacher ownership on every read/write.
