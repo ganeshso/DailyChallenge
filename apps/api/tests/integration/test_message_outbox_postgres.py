@@ -348,6 +348,34 @@ def test_telegram_dispatch_persists_reference_and_closes_original_poll(
         ]
         assert transport.calls[1][1]["chat_id"] == chat_id
         assert transport.calls[3][1] == {"chat_id": chat_id, "message_id": 701}
+        completed_state = tuple(
+            (
+                event.delivery_status,
+                event.attempt_count,
+                event.sent_at,
+                event.provider_reference,
+            )
+            for event in (publication, closure)
+        )
+        call_count = len(transport.calls)
+        # This is a post-closure repeat; it does not cover pre-closure retries.
+        assert dispatch_outbox_events(sessions, provider) == 0
+        assert len(transport.calls) == call_count
+        repeated_state = tuple(
+            (
+                event.delivery_status,
+                event.attempt_count,
+                event.sent_at,
+                event.provider_reference,
+            )
+            for event in (
+                _read_event(migrated_integration_engine, publication_id),
+                _read_event_by_type(
+                    migrated_integration_engine, challenge_id, "challenge_closed"
+                ),
+            )
+        )
+        assert repeated_state == completed_state
     finally:
         _cleanup_dispatch_rows(migrated_integration_engine, challenge_id)
 
@@ -1139,7 +1167,8 @@ def _read_event(engine: Engine, event_id: UUID):
     with Session(engine) as session:
         return session.execute(
             text(
-                "SELECT id,delivery_status,attempt_count,available_at,last_error,"
+                "SELECT id,delivery_status,attempt_count,available_at,sent_at,"
+                "last_error,"
                 "provider_reference FROM message_outbox WHERE id=:id"
             ),
             {"id": event_id},
@@ -1150,7 +1179,8 @@ def _read_event_by_type(engine: Engine, challenge_id: UUID, event_type: str):
     with Session(engine) as session:
         return session.execute(
             text(
-                "SELECT id,delivery_status,attempt_count,available_at,last_error,"
+                "SELECT id,delivery_status,attempt_count,available_at,sent_at,"
+                "last_error,"
                 "provider_reference FROM message_outbox "
                 "WHERE challenge_id=:challenge AND event_type=:type"
             ),
