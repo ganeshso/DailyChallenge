@@ -246,6 +246,7 @@ erDiagram
         text provider_chat_id
         text provider_message_id
         jsonb option_id_order
+        jsonb provider_option_id_map
         timestamptz published_at
     }
     MESSAGING_INBOUND_UPDATES {
@@ -257,11 +258,14 @@ erDiagram
         integer sequence_epoch
         text event_kind
         jsonb normalized_payload
+        bytea rate_limit_subject_digest
         text status
         integer attempt_count
         timestamptz received_at
         timestamptz available_at
         timestamptz claimed_at
+        timestamptz lease_expires_at
+        uuid claim_token
         timestamptz processed_at
         text last_error_code
     }
