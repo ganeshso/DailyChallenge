@@ -235,6 +235,71 @@ Codex could not access Docker Engine or the uv cache; the operator performed the
 
 Final regression validation after the DC-63 guarded test correction: `uv lock --check` passed; Ruff lint and format checks passed; ordinary pytest passed with 355 passed and 82 skipped; the guarded PostgreSQL suite passed with 81 passed and 356 deselected. Destructive tests remained disabled. The integration regression confirms a post-closure repeat leaves provider calls, delivery state, attempt counts, sent timestamps, and provider references unchanged.
 
+## DC-64 proposed inbound response and identity design (not implemented)
+
+The proposed design is recorded in [ADR-011](decisions/ADR-011-secure-inbound-responses-and-student-identity-linking.md), [Database Design](04-Database-Design.md#dc-64-proposed-inbound-response-schema-not-implemented), and the proposed ERD overlay in [Database ERD](05-Database-ERD.md#dc-64-proposed-inbound-response-overlay-not-implemented). No route, table, webhook, configuration, or worker is implemented. The design proposes six API-owned tables, disabled-by-default webhook intake, and a manually invoked one-shot inbound processor.
+
+Identity linking is Admin-authorized. A one-time 15-minute deep-link payload is random and stored as a keyed digest only. Private `/start` proves control of the Telegram account; usernames, names, chat titles, or a supplied Telegram ID never establish identity. Revocation is durable and blocks later updates. Student Supabase Auth accounts are not required. Teachers do not issue/revoke links in this proposal.
+
+The proposed webhook is HTTPS-only and requires a dedicated `X-Telegram-Bot-Api-Secret-Token`, compared in constant time. Secret material stays in server-side secret configuration, separate from the bot token. Requests are strict JSON with a 16 KiB cap. Only `poll_answer` and private `/start` linking messages are accepted; `allowed_updates` is `poll_answer` plus `message`. A durable deduplicated row commits before HTTP 200. A database failure returns non-2xx to permit Telegram retry. No raw Telegram body or profile fields are retained. No setWebhook request is made by this design story.
+
+An inbound poll answer is correlated by `(provider, original bot account ID, poll ID)` to a normalized association created atomically with the successful publication outbox reference. Closure continues to use the original `message_outbox.provider_reference`; current group mappings are not consulted. The association freezes the exact ordered question-option IDs sent. A verified active external identity plus the existing composite publication participant key `(challenge_id, student_id)` is required. Unsupported anonymous `voter_chat`, unknown identities, missing/ambiguous poll associations, and invalid option indexes fail closed. Empty option selections are retractions; later ordered selections replace the current response and append immutable history. Duplicate and stale updates do not change current response, history, or participation.
+
+### Proposed receipt and processing sequence
+
+```mermaid
+sequenceDiagram
+    participant TG as Telegram Bot API
+    participant WH as Proposed webhook adapter
+    participant DB as PostgreSQL inbox
+    participant OP as Operator one-shot processor
+    participant RS as Provider-neutral response service
+    participant PA as Original poll association
+    participant CR as Current response and history
+    TG->>WH: HTTPS Update + secret header
+    WH->>WH: Authenticate, bound body, normalize allowlisted fields
+    WH->>DB: Insert provider/bot/update dedupe row
+    DB-->>WH: Commit durable receipt (or existing duplicate)
+    WH-->>TG: Empty 200 after commit
+    OP->>DB: Claim bounded rows with SKIP LOCKED
+    OP->>RS: Process normalized event (no provider I/O)
+    RS->>PA: Resolve original bot and poll association
+    RS->>RS: Verify active linked identity, participant FK, lifecycle, deadline, sequence
+    RS->>CR: Atomically update current row, append history, finalize inbox row
+```
+
+### Proposed identity-link sequence
+
+```mermaid
+sequenceDiagram
+    actor Admin
+    participant API as Authenticated staff API
+    participant DB as PostgreSQL
+    actor Student as Student using Telegram
+    participant Bot as Telegram bot
+    participant WH as Proposed webhook adapter
+    participant OP as One-shot processor
+    Admin->>API: Issue link for internal student
+    API->>API: Verify JWT, active profile and stored Admin role
+    API->>DB: Lock student, retire prior pending request, store digest/expiry
+    DB-->>API: Commit request
+    API-->>Admin: Return one-time deep link (no-store, not logged)
+    Student->>Bot: Open private chat with /start payload
+    Bot->>WH: Authenticated webhook Update
+    WH->>DB: Durably dedupe minimized private-start event
+    DB-->>WH: Commit receipt
+    WH-->>Bot: Empty 200 after commit
+    OP->>DB: Claim link event
+    OP->>DB: Lock student then request; consume once and create verified identity
+    Note over Student,Bot: Webhook response exposes no student or roster details; any private confirmation is separate future behavior
+```
+
+Telegram's official [`PollAnswer`](https://core.telegram.org/bots/api#pollanswer) contains poll identity, optional `user` or `voter_chat`, and zero-based option IDs; empty option IDs mean retraction. It contains no vote timestamp. Its `Update.update_id` normally increases and supports ordering, but after at least a week without updates Telegram may choose a random next ID. The proposal uses a provider-account sequence epoch that advances after that idle gap, assigns immutable database `received_at` on first receipt, and compares `(sequence_epoch, update_id)` to prevent stale delivery from overwriting a newer answer. A database-only processor retries safe transactions; it does not run as a worker.
+
+The proposed cutoff uses `received_at < min(closes_at, closed_at when closed)`. A pre-close durable receipt can be processed after closure; an update first received at or after deadline/close is rejected. This policy and the behavior of pre-close receipts processed after early close require product approval. Non-anonymous poll identity and vote selection may be visible to group members; any live validation must use synthetic student records and consenting adults only. Future participation is distinct eligible students with an answered current response divided by the publication-time participant count; a configurable 60% default measures participation, not correctness. Scoring and final explanations remain out of scope.
+
+The design does not change the current Telegram webhook or long-polling configuration. Telegram documents that webhook and `getUpdates` are mutually exclusive; `setWebhook` can specify `secret_token` and `allowed_updates`. Webhook registration is a future explicit operational action, and Telegram changes are not made by DC-64. See the [official Bot API Update](https://core.telegram.org/bots/api#update), [PollAnswer](https://core.telegram.org/bots/api#pollanswer), and [setWebhook](https://core.telegram.org/bots/api#setwebhook) definitions.
+
 ## Sprint 5 security and test constraints
 
 - Verify Supabase JWTs and stored active Admin/Teacher roles; enforce Admin mapping confirmation and Teacher ownership on every read/write.

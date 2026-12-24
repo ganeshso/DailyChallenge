@@ -21,3 +21,9 @@ The dispatcher claims due rows with `FOR UPDATE SKIP LOCKED`, commits claims bef
 ## Deferred work
 
 DC-60 implements approved Telegram group mappings. DC-61 implements the Telegram provider for regular poll delivery/closure and approved group messages; DC-62 implements publication dispatch with a captured-destination context and no change to `PublishPollRequest`. Inbound vote processing, threshold evaluation, explanation delivery, and automatic workers remain unimplemented. Telegram remains disabled by default and is not registered automatically. Quiz-mode polls are a possible future standalone practice/assessment feature; Sprint 5 uses regular polls. See [Telegram Integration](08-Telegram-Integration.md).
+
+## Proposed inbound provider-neutral contract (DC-64)
+
+The design proposal adds a normalized `InboundResponseEvent` contract containing provider/account/update identity, poll identity, verified provider user identity, option indexes, database receipt time, and a provider sequence. Telegram's raw `Update`/`PollAnswer`, secret header, private `/start` payload, usernames, voter-chat shape, and HTTP response remain inside the Telegram adapter. The response service receives no raw Telegram JSON and depends on neither the Telegram SDK nor Telegram-specific models. A future adapter maps provider option indexes to the persisted publication-time ordered option map and raises sanitized permanent/transient/ambiguous intake errors through existing provider-neutral error conventions.
+
+This contract and the six persistence entities are proposed by [ADR-011](decisions/ADR-011-secure-inbound-responses-and-student-identity-linking.md), not implemented. The one-shot inbound processor is a proposed operational command; DC-64 adds no worker, scheduler, contract code, or production provider wiring.

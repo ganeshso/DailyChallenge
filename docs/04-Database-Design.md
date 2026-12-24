@@ -368,6 +368,137 @@ Teachers may identify a destination and add the bot, but only an authenticated A
 
 Mapping changes take the learning-group lock before the mapping and outbox locks. Reject a chat-ID change or deactivation while that group's publication event is pending, processing, or has an unresolved ambiguous outcome. Dispatcher preflight uses the same group-first ordering and snapshots the mapping before commit. Once a poll is sent, later closure uses the persisted provider reference for the original Telegram chat, never the group's current mapping. Registration status or mapping changes must not rewrite historical poll references.
 
+## DC-64 proposed inbound response schema (not implemented)
+
+The six entities below are a design proposal in [ADR-011](decisions/ADR-011-secure-inbound-responses-and-student-identity-linking.md). They are not SQLAlchemy models or database objects. The overlay ERD is in [Database ERD](05-Database-ERD.md). Every table is API-owned, has RLS enabled with no browser policies, and revokes direct `PUBLIC`, `anon`, and `authenticated` grants. Only the trusted API principal may access it. All FKs use `ON UPDATE RESTRICT`; deletes are restricted unless a later approved retention operation explicitly purges terminal records.
+
+### `student_external_identities` (proposed)
+
+One verified external account link per provider account and internal student. Telegram IDs are stored as canonical decimal text; no usernames or profile names are stored.
+
+| Column | Type | Nullable | Proposed constraint/reference |
+| --- | --- | --- | --- |
+| `id` | `uuid` | No | PK, `gen_random_uuid()` |
+| `student_id` | `uuid` | No | FK `students(id)` `ON DELETE RESTRICT` |
+| `provider` | `text` | No | Nonblank provider discriminator |
+| `provider_account_id` | `text` | No | Nonblank provider bot/account identity |
+| `provider_user_id` | `text` | No | Nonblank verified provider user ID |
+| `status` | `text` | No | `active` or `revoked` |
+| `verified_at` | `timestamptz` | No | DB timestamp of private proof |
+| `revoked_at` | `timestamptz` | Yes | Set once when status becomes revoked |
+| `revoked_by_user_profile_id` | `uuid` | Yes | FK `user_profiles(id)` `ON DELETE RESTRICT` |
+| `created_at` | `timestamptz` | No | `now()` |
+
+Checks bind active rows to null revocation fields and revoked rows to both revocation fields. Partial unique indexes enforce one active `(provider, provider_account_id, provider_user_id)` identity and one active `(provider, provider_account_id, student_id)` link. A unique composite key `(id, student_id, provider, provider_account_id)` allows the consumed-request FK to prove that its resulting identity belongs to the same student and provider account. `ix_student_external_identities_student_status` supports staff revocation and history lookup. Link rows are never reassigned or hard-deleted; relinking inserts a new row after revocation.
+
+### `student_identity_link_requests` (proposed)
+
+Single-use, short-lived proof that an Admin authorized a student link. The credential is a keyed digest only.
+
+| Column | Type | Nullable | Proposed constraint/reference |
+| --- | --- | --- | --- |
+| `id` | `uuid` | No | PK |
+| `student_id` | `uuid` | No | FK `students(id)` `ON DELETE RESTRICT` |
+| `provider` / `provider_account_id` | `text` | No | Nonblank provider and verified bot/account scope |
+| `credential_digest` | `bytea` | No | Unique HMAC-SHA-256 digest; never raw credential |
+| `credential_key_version` | `text` | No | Non-secret pepper version for rotation during the short TTL |
+| `status` | `text` | No | `pending`, `consumed`, `revoked`, `expired`, `locked` |
+| `issued_by_user_profile_id` | `uuid` | No | FK `user_profiles(id)` `ON DELETE RESTRICT`; stored Admin |
+| `expires_at` | `timestamptz` | No | Proposed issuance time + 15 minutes |
+| `attempt_count` | `integer` | No | Default 0; check nonnegative and bounded |
+| `consumed_identity_id` | `uuid` | Yes | FK `student_external_identities(id)` `ON DELETE RESTRICT` |
+| `consumed_at` | `timestamptz` | Yes | Set only on successful proof |
+| `revoked_by_user_profile_id` | `uuid` | Yes | FK `user_profiles(id)` `ON DELETE RESTRICT` |
+| `revoked_at` | `timestamptz` | Yes | Set only on staff revocation |
+| `created_at` | `timestamptz` | No | `now()` |
+
+Checks enforce status/lifecycle field combinations, expiry after creation, and the attempt ceiling. A partial unique index permits one pending request per `(provider, provider_account_id, student_id)`; a unique digest index supports constant-time HMAC comparison after lookup. `consumed_identity_id` is also unique, and together with `(student_id, provider, provider_account_id)` forms a composite FK to the identity's matching composite unique key. `ix_student_identity_link_requests_expiry` on `(status, expires_at)` supports cleanup and expiry checks. Terminal transitions are one-way; consumed or revoked requests cannot return to pending. The Admin authorization decision is checked on every issue/revoke operation, not encoded as a caller-supplied role.
+
+### `provider_poll_associations` (proposed)
+
+Normalized, indexed poll lookup created atomically with successful publication result persistence. It is one-to-one with the sent publication event, and does not replace `message_outbox.provider_reference`.
+
+| Column | Type | Nullable | Proposed constraint/reference |
+| --- | --- | --- | --- |
+| `id` | `uuid` | No | PK |
+| `publication_outbox_id` | `uuid` | No | Unique FK `message_outbox(id)` `ON DELETE RESTRICT` |
+| `provider` | `text` | No | Nonblank provider discriminator |
+| `provider_account_id` | `text` | No | Original provider bot/account identity |
+| `provider_poll_id` | `text` | No | Original provider poll identity |
+| `provider_chat_id` | `text` | No | Original provider chat identity from durable reference |
+| `provider_message_id` | `text` | No | Original provider message identity from durable reference |
+| `option_id_order` | `jsonb` | No | Array of ordered question-option UUIDs actually sent |
+| `published_at` | `timestamptz` | No | Provider success persistence time |
+
+Unique `(provider, provider_account_id, provider_poll_id)` is the inbound lookup key. Checks require nonblank provider IDs and a JSON array with 2–12 UUID strings. The service validates each array member against the immutable challenge question's options and the original publication payload. The FK must point to a `challenge_published` outbox event in `sent` state with a nonblank durable provider reference; because this is cross-row state, validate under the outbox row lock in the same transaction that persists success. No current mapping FK exists by design.
+
+### `messaging_inbound_updates` (proposed)
+
+Provider-neutral durable inbox and deduplication tombstone. Store normalized allowlisted fields only; never retain raw Telegram Update JSON.
+
+| Column | Type | Nullable | Proposed constraint/reference |
+| --- | --- | --- | --- |
+| `id` | `uuid` | No | PK |
+| `provider` / `provider_account_id` | `text` | No | Nonblank provider and verified bot/account identity |
+| `provider_update_id` | `text` | No | Provider identifier, unique with provider/account |
+| `provider_sequence` | `bigint` | Yes | Numeric ordering value when supplied; Telegram `update_id` |
+| `sequence_epoch` | `integer` | No | Nonnegative provider-account sequence generation |
+| `event_kind` | `text` | No | `poll_answer` or `private_identity_start` |
+| `normalized_payload` | `jsonb` | Yes | Allowlisted poll/user/option fields or start-token digest; cleared after terminal state |
+| `status` | `text` | No | `pending`, `processing`, `processed`, `rejected`, `quarantined` |
+| `attempt_count` | `integer` | No | Default 0; nonnegative and bounded |
+| `received_at` | `timestamptz` | No | Immutable DB time of first durable receipt |
+| `available_at` | `timestamptz` | No | Due time for manual retry |
+| `claimed_at` / `processed_at` | `timestamptz` | Yes | Processing lease and terminal time |
+| `last_error_code` | `text` | Yes | Sanitized allowlisted code only |
+| `created_at` / `updated_at` | `timestamptz` | No | Audit timestamps |
+
+Unique `(provider, provider_account_id, provider_update_id)` prevents repeated delivery. Checks constrain event kind, status, counter, epoch, and processing timestamps. Partial index `ix_messaging_inbound_updates_due` on `(available_at, received_at)` for pending/processing rows supports bounded one-shot intake; `ix_messaging_inbound_updates_account_received` on `(provider, provider_account_id, received_at DESC)` supports sequence epoch assignment. A transaction-scoped advisory lock serializes receipt epoch assignment per bot; increment the epoch when the previous durable receipt is at least seven days old, matching Telegram's documented update-ID reset condition. Provider IDs remain strings for cross-provider compatibility; Telegram numeric sequence is parsed separately.
+
+### `challenge_responses` (proposed)
+
+One current answer/retraction per publication-time participant.
+
+| Column | Type | Nullable | Proposed constraint/reference |
+| --- | --- | --- | --- |
+| `id` | `uuid` | No | PK |
+| `challenge_id` / `student_id` | `uuid` | No | Unique pair; composite FK to `challenge_participants(challenge_id, student_id)` `ON DELETE RESTRICT` |
+| `status` | `text` | No | `answered` or `retracted` |
+| `selected_question_option_id` | `uuid` | Yes | FK `question_options(id)` `ON DELETE RESTRICT` |
+| `selected_option_index` | `smallint` | Yes | Zero-based position in `provider_poll_associations.option_id_order` |
+| `last_inbound_update_id` | `uuid` | No | FK `messaging_inbound_updates(id)` `ON DELETE RESTRICT` |
+| `last_sequence_epoch` / `last_provider_sequence` | `integer` / `bigint` | No | Ordering tuple of last accepted change |
+| `received_at` | `timestamptz` | No | First durable receipt time of last accepted change |
+| `created_at` / `updated_at` | `timestamptz` | No | Audit timestamps |
+
+Checks require both option fields for `answered`, both null for `retracted`, and index in 0–11. Unique `(challenge_id, student_id)` plus composite unique `(id, challenge_id, student_id)` supports history consistency and student lookups. A unique FK on `last_inbound_update_id` ensures one provider update cannot become the latest state for multiple responses. `ix_challenge_responses_student_challenge` supports student history; partial `ix_challenge_responses_answered_challenge` on `(challenge_id, student_id)` where status is `answered` supports distinct participation counts. Service validation checks the selected option belongs to the immutable question for that challenge and agrees with the stored provider option map. Answered/retracted changes occur only through the response processor.
+
+### `challenge_response_history` (proposed)
+
+Append-only record of each accepted newer answer or retraction.
+
+| Column | Type | Nullable | Proposed constraint/reference |
+| --- | --- | --- | --- |
+| `id` | `uuid` | No | PK |
+| `challenge_response_id` | `uuid` | No | FK `challenge_responses(id)` `ON DELETE RESTRICT` |
+| `challenge_id` / `student_id` | `uuid` | No | Composite FK to `challenge_participants` `ON DELETE RESTRICT` |
+| `inbound_update_id` | `uuid` | No | Unique FK `messaging_inbound_updates(id)` `ON DELETE RESTRICT` |
+| `external_identity_id` | `uuid` | No | FK `student_external_identities(id)` `ON DELETE RESTRICT` |
+| `provider_poll_association_id` | `uuid` | No | FK `provider_poll_associations(id)` `ON DELETE RESTRICT` |
+| `action` | `text` | No | `answered` or `retracted` |
+| `selected_option_index` | `smallint` | Yes | Zero-based provider index; null on retract |
+| `selected_question_option_id` | `uuid` | Yes | FK `question_options(id)`; null on retract |
+| `sequence_epoch` / `provider_sequence` | `integer` / `bigint` | No | Provider order tuple |
+| `received_at` / `recorded_at` | `timestamptz` | No | First receipt and DB persistence times |
+
+Checks align action and selected-option nullability. Unique `inbound_update_id` makes one accepted history row per update; unique `(challenge_id, student_id, sequence_epoch, provider_sequence)` prevents duplicate history for a participant's provider sequence. A composite FK `(challenge_response_id, challenge_id, student_id)` references the matching `(id, challenge_id, student_id)` response key, and `(challenge_id, student_id)` also references the publication participant. `ix_challenge_response_history_participant_time` on `(challenge_id, student_id, recorded_at, id)` supports authorized audit history. Writes are append-only; no client update/delete access is granted. The option FK plus service validation preserves the question association.
+
+### Retention and relationship rules
+
+All response writes require an active `student_external_identities` row and the existing composite participant key. Inactive students can still be eligible if the immutable publication snapshot contains them; current roster status does not rewrite eligibility. Identity revocation blocks later updates but leaves accepted responses and immutable history intact. Challenge, participant, question-option, poll association, identity, and history references are restrictive. The inbound payload is cleared after terminal processing; retain a minimal update-ID deduplication tombstone for a proposed 90 days. Keep response history for the challenge-record retention period. Keep terminal identity/link audit metadata for a proposed one year. These periods and any purge authority require privacy/legal approval; no retention job is part of DC-64.
+
+Participation remains future behavior: `COUNT(DISTINCT student_id WHERE current status='answered') / COUNT(challenge_participants)` with a configurable default threshold of 60%. It measures participation only, not correctness. Correctness may be joined server-side from the private option table in a later approved evaluation service. It is never stored in webhook payloads or exposed through a student route. Explanations, scoring, points, badges, and threshold evaluation are outside this proposal.
+
 ## Open questions for later stories
 
 - Confirm whether future school or section entities are needed; `academic_classes` currently means a canonical grade level, not a school-specific classroom.

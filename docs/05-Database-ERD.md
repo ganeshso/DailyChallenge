@@ -158,7 +158,7 @@ erDiagram
         timestamptz updated_at
     }
     TELEGRAM_GROUP_MAPPINGS {
-        uuid id PK "proposed; no migration"
+        uuid id PK "implemented in 0011_telegram_group_mappings"
         uuid learning_group_id FK, UK "one per internal group"
         bigint telegram_chat_id UK "signed 64-bit group/supergroup ID"
         text registration_status "active or inactive"
@@ -188,3 +188,111 @@ erDiagram
 The [original core-domain SVG](images/daily_challenge_core_domain_erd.svg) predates DC-52 and depicts implemented tables only. The challenge SVG distinguishes implemented tables from the proposed Telegram mapping.
 
 The Mermaid diagram below provides an editable representation of the same model.
+
+## DC-64 proposed inbound response overlay (not implemented)
+
+This overlay references existing `students`, `user_profiles`, `challenge_participants`, `question_options`, and `message_outbox`. Blue entities are proposed only; gray entities are implemented. The response-to-participant relationship uses the exact composite `(challenge_id, student_id)` key, so an ineligible student cannot be represented. The poll association references the original sent publication event, not the current group mapping. Detailed keys, checks, indexes, retention, and RLS are in [Database Design](04-Database-Design.md#dc-64-proposed-inbound-response-schema-not-implemented) and [ADR-011](decisions/ADR-011-secure-inbound-responses-and-student-identity-linking.md).
+
+![DC-64 proposed inbound response and identity ERD](images/dc64-proposed-inbound-response-erd.svg)
+
+```mermaid
+erDiagram
+    STUDENTS ||--o{ STUDENT_EXTERNAL_IDENTITIES : "verified provider links"
+    STUDENTS ||--o{ STUDENT_IDENTITY_LINK_REQUESTS : "staff authorized link"
+    USER_PROFILES ||--o{ STUDENT_IDENTITY_LINK_REQUESTS : "Admin issued"
+    STUDENT_IDENTITY_LINK_REQUESTS o|--o| STUDENT_EXTERNAL_IDENTITIES : "consumed by link"
+    MESSAGE_OUTBOX ||--o| PROVIDER_POLL_ASSOCIATIONS : "successful publication"
+    PROVIDER_POLL_ASSOCIATIONS ||--o{ MESSAGING_INBOUND_UPDATES : "poll lookup"
+    CHALLENGE_PARTICIPANTS ||--o| CHALLENGE_RESPONSES : "eligible current response"
+    CHALLENGE_PARTICIPANTS ||--o{ CHALLENGE_RESPONSE_HISTORY : "eligible history"
+    STUDENT_EXTERNAL_IDENTITIES ||--o{ CHALLENGE_RESPONSE_HISTORY : "verified voter"
+    PROVIDER_POLL_ASSOCIATIONS ||--o{ CHALLENGE_RESPONSE_HISTORY : "original poll"
+    MESSAGING_INBOUND_UPDATES ||--o| CHALLENGE_RESPONSE_HISTORY : "one accepted event"
+    CHALLENGE_RESPONSES ||--o{ CHALLENGE_RESPONSE_HISTORY : "append-only versions"
+    QUESTION_OPTIONS ||--o{ CHALLENGE_RESPONSES : "selected option"
+    QUESTION_OPTIONS ||--o{ CHALLENGE_RESPONSE_HISTORY : "option at receipt"
+
+    STUDENT_EXTERNAL_IDENTITIES {
+        uuid id PK
+        uuid student_id FK
+        text provider
+        text provider_account_id
+        text provider_user_id
+        text status
+        timestamptz verified_at
+        timestamptz revoked_at
+        uuid revoked_by_user_profile_id FK
+    }
+    STUDENT_IDENTITY_LINK_REQUESTS {
+        uuid id PK
+        uuid student_id FK
+        text provider
+        text provider_account_id
+        bytea credential_digest UK
+        text status
+        uuid issued_by_user_profile_id FK
+        timestamptz expires_at
+        integer attempt_count
+        uuid consumed_identity_id FK
+        timestamptz consumed_at
+        timestamptz revoked_at
+    }
+    PROVIDER_POLL_ASSOCIATIONS {
+        uuid id PK
+        uuid publication_outbox_id FK, UK
+        text provider
+        text provider_account_id
+        text provider_poll_id
+        text provider_chat_id
+        text provider_message_id
+        jsonb option_id_order
+        timestamptz published_at
+    }
+    MESSAGING_INBOUND_UPDATES {
+        uuid id PK
+        text provider
+        text provider_account_id
+        text provider_update_id
+        bigint provider_sequence
+        integer sequence_epoch
+        text event_kind
+        jsonb normalized_payload
+        text status
+        integer attempt_count
+        timestamptz received_at
+        timestamptz available_at
+        timestamptz claimed_at
+        timestamptz processed_at
+        text last_error_code
+    }
+    CHALLENGE_RESPONSES {
+        uuid id PK
+        uuid challenge_id FK
+        uuid student_id FK
+        text status
+        uuid selected_question_option_id FK
+        smallint selected_option_index
+        uuid last_inbound_update_id FK
+        integer last_sequence_epoch
+        bigint last_provider_sequence
+        timestamptz received_at
+    }
+    CHALLENGE_RESPONSE_HISTORY {
+        uuid id PK
+        uuid challenge_response_id FK
+        uuid challenge_id FK
+        uuid student_id FK
+        uuid inbound_update_id FK
+        uuid external_identity_id FK
+        uuid provider_poll_association_id FK
+        text action
+        smallint selected_option_index
+        uuid selected_question_option_id FK
+        integer sequence_epoch
+        bigint provider_sequence
+        timestamptz received_at
+        timestamptz recorded_at
+    }
+```
+
+The visual overlay is intentionally separate from the implemented core ERD above. No DC-64 migration or SQLAlchemy model exists.
