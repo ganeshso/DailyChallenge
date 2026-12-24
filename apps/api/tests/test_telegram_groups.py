@@ -134,6 +134,27 @@ def test_student_cannot_access_mapping_routes() -> None:
     assert result.status_code == 403
 
 
+def test_teacher_cannot_register_telegram_mapping() -> None:
+    teacher = ActiveUserProfile(
+        UserProfile(id=uuid4(), display_name="Teacher"),
+        frozenset({ApplicationRole.TEACHER}),
+    )
+    session = Mock()
+    app = FastAPI()
+    app.include_router(router, prefix="/api/v1")
+    app.dependency_overrides[get_active_profile] = lambda: teacher
+    app.dependency_overrides[get_user_session] = lambda: session
+
+    result = TestClient(app).put(
+        f"/api/v1/groups/{uuid4()}/telegram-mapping",
+        json={"telegram_chat_id": -123},
+    )
+
+    assert result.status_code == 403
+    session.add.assert_not_called()
+    session.commit.assert_not_called()
+
+
 def test_stale_mapping_state_is_rejected_after_telegram_verification(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
