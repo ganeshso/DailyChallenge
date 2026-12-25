@@ -25,13 +25,16 @@ Endpoint groups:
 
 ## Proposed inbound response and identity-linking contracts (DC-64; not implemented)
 
-The routes below are design proposals only and do not appear in the live FastAPI OpenAPI document:
+The two staff routes below are design proposals only and do not appear in the live FastAPI OpenAPI document:
 
 - `POST /api/v1/admin/students/{student_id}/telegram-identity-link`: authenticated active Admin; issues a one-time, 15-minute private-bot link credential. The response returns the deep link once with `Cache-Control: no-store`; credential values must never be logged. Identity creation requires the request still be pending at consume time: revoked/superseded, attempt-locked, consumed, or terminally expired requests cannot create or restore an identity, even for proof received earlier. The POC allows Admin-only issuance/revocation; an Admin independently verifies the intended student and privately delivers the link. Enforce at most five attempts per request and five attempts per provider user per 15 minutes. Students do not need Supabase Auth accounts to vote.
 - `DELETE /api/v1/admin/students/{student_id}/external-identities/{identity_id}`: authenticated active Admin; revokes an active external identity without deleting link or response history.
-- `POST /api/v1/webhooks/telegram`: HTTPS only; no Supabase Bearer token. Requires the dedicated webhook secret header, accepts only bounded normalized `poll_answer` and private `/start` identity-link updates, commits the unique inbox row before returning an empty `200`, and never returns student identity, vote selection, correctness, explanation, or processing details. Authenticated unsupported update kinds and malformed supported events are acknowledged with `200` without inbox insertion; only the two normalized supported kinds satisfy the inbox `event_kind` check. Database receipt failure for a supported valid event is non-2xx so Telegram can retry. Detailed webhook ingress/IP rate limits are DC-65 scope; planned webhook-secret rotation overlap is at most 24 hours, with immediate invalidation on compromise.
 
-No response/student polling API is proposed by DC-64. Exact staff visibility of response details is a future decision. See [ADR-011](decisions/ADR-011-secure-inbound-responses-and-student-identity-linking.md) for schema, lifecycle, error, and transaction rules.
+## Telegram inbound webhook (DC-65 implemented)
+
+`POST /api/v1/webhooks/telegram` is implemented; it uses HTTPS and no Supabase Bearer token. It requires a dedicated secret header, accepts bounded normalized `poll_answer` and private `/start` proof updates, and returns empty `200` only after the unique inbox row commits. Authenticated unsupported update kinds and malformed supported events are acknowledged with `200` without insertion. Database receipt failure returns retryable `503`. Requests are limited to 16 KiB; a bounded process-local source limiter defaults to 60 requests per peer per 60 seconds and ignores forwarding headers. Secret overlap is at most 24 hours; compromised secrets must be invalidated immediately. The route returns no identity, vote selection, correctness, explanation, or processing details. Identity linking, poll association, response history, and evaluation remain later stories.
+
+No response/student polling API is implemented by DC-65. Exact staff visibility of response details is a future decision. The one-shot command only claims and annotates inbox rows; it does not link identities or process poll answers. See [ADR-011](decisions/ADR-011-secure-inbound-responses-and-student-identity-linking.md) for schema, lifecycle, error, and transaction rules.
 
 ## Challenge management (DC-54)
 

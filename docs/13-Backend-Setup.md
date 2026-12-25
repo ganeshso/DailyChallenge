@@ -79,6 +79,14 @@ uv run uvicorn app.main:app --reload
 
 The API runs at `http://127.0.0.1:8000`. FastAPI serves interactive documentation at `/docs` and its OpenAPI schema at `/openapi.json`.
 
+### Telegram inbound webhook (DC-65)
+
+Inbound intake is disabled by default. To prepare an operator configuration, first run the existing `uv run python -m app.modules.messaging.telegram_check` command with the intended bot token and record its verified numeric bot ID. Configure the DC-65 webhook settings listed in `.env.example` using independent URL-safe secrets; never reuse the Bot API token. The optional previous webhook secret must have a timezone-aware expiry no more than 24 hours ahead. Remove a compromised secret immediately. Configure the HMAC pepper separately from the webhook secret.
+
+The endpoint is `POST /api/v1/webhooks/telegram`. It authenticates before parsing the body, streams at most 16 KiB, and acknowledges normalized supported events only after the database commit. Its bounded in-process limiter defaults to 60 requests per socket peer per 60 seconds and ignores forwarded headers. This limiter is not shared across API processes. Do not register a public webhook or expose a tunnel as part of DC-65.
+
+The one-shot handoff can be invoked from `apps/api` with `uv run python -m app.modules.messaging.inbound_dispatch`. It claims due rows, records token-owned handoff state, and leaves events unresolved with a sanitized code because downstream handling belongs to DC-66–68. Do not run this command against real student data; the implementation does not link identities or evaluate answers.
+
 Profile endpoints are `GET` and `PATCH /api/v1/users/me`; class routes are under `/api/v1/classes`, the shared student roster is under `/api/v1/students`, group/membership routes are under `/api/v1/groups`, and subject/topic catalog routes are under `/api/v1/subjects` and `/api/v1/topics`. Every protected route resolves identity from the verified JWT and roles from stored `user_profile_roles`; JWT claims and request fields do not grant access. Admin and Teacher can read classes and manage students; only Admin can mutate classes or link/unlink login profiles. Admins manage all groups, while Teachers manage only their own. Admins and Teachers manage topics and their class applicability; only Admin can write subjects. See [API Documentation](06-API-Documentation.md) and [Security Design](09-Security-Design.md).
 
 ## Settings and Supabase connection

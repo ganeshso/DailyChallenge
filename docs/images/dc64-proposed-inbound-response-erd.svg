@@ -60,8 +60,8 @@
     <text x="16" y="52" class="field">id uuid PK · publication_outbox_id FK / unique</text><text x="16" y="72" class="field">provider · original account/bot · poll ID</text><text x="16" y="92" class="field">original chat ID · message ID · published_at</text><text x="16" y="112" class="field">option_id_order: ordered internal option UUIDs</text><text x="16" y="136" class="field">provider_option_id_map: stable ID → UUID</text><text x="16" y="160" class="field">unique provider + account + poll</text><text x="16" y="184" class="field">never resolves via current group mapping</text>
   </g>
   <g transform="translate(930 440)">
-    <rect class="proposed" width="370" height="320" rx="8"/>
-    <text x="16" y="26" class="box-title">MESSAGING_INBOUND_UPDATES · proposed</text>
+    <rect class="implemented" width="370" height="320" rx="8"/>
+    <text x="16" y="26" class="box-title">MESSAGING_INBOUND_UPDATES · DC-65 implemented</text>
     <text x="16" y="52" class="field">id uuid PK</text><text x="16" y="72" class="field">provider/account/update ID · unique dedupe key</text><text x="16" y="92" class="field">provider_sequence bigint · sequence_epoch</text><text x="16" y="112" class="field">event_kind · minimized normalized_payload</text><text x="16" y="132" class="field">status pending|processing|processed|rejected|quarantined</text><text x="16" y="152" class="field">attempt_count · available_at · claimed_at</text><text x="16" y="172" class="field">lease expiry + claim token ownership</text><text x="16" y="192" class="field">DB receipt sample before insert; commit required</text><text x="16" y="212" class="field">separate short-lived rate-limit HMAC</text><text x="16" y="242" class="field">2xx only after durable receipt</text><text x="16" y="270" class="field">no raw Telegram Update or profile metadata</text><text x="16" y="298" class="field">manual processor; no worker or scheduler</text>
   </g>
   <g transform="translate(40 700)">

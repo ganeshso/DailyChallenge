@@ -1,6 +1,6 @@
 # Daily Challenge API
 
-FastAPI backend scaffold for the Daily Challenge modular monolith. This scaffold provides environment-based settings and a central `/api/v1` router; feature routes will be added in their respective modules.
+FastAPI backend for the Daily Challenge modular monolith. Telegram inbound webhook intake is disabled by default. DC-65 provides `POST /api/v1/webhooks/telegram`, durable inbox deduplication, and the manual one-shot handoff described in the repository documentation. It does not register a live Telegram webhook or process identity links or votes.
 
 ## Prerequisites
 

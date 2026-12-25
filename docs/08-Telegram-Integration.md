@@ -2,7 +2,7 @@
 
 ## Status and scope
 
-DC-56 implements the provider-independent `MessagingProvider` contracts. DC-57 implements the transactional outbox and manually invoked dispatcher. DC-58 records Telegram adapter and mapping decisions. DC-59 implements disabled-by-default bot settings and `getMe`; DC-60 implements Admin-approved group mapping and `getChat`/`getChatMember` verification; DC-61 implements Telegram poll publication, closure, and group messaging. DC-62 integrates publication dispatch with locked destination capture and adds an explicit one-shot operator command. Webhooks, scheduler, response processing, and automatic workers remain unimplemented.
+DC-56 implements the provider-independent `MessagingProvider` contracts. DC-57 implements the transactional outbox and manually invoked dispatcher. DC-58 records Telegram adapter and mapping decisions. DC-59 implements disabled-by-default bot settings and `getMe`; DC-60 implements Admin-approved group mapping and `getChat`/`getChatMember` verification; DC-61 implements Telegram poll publication, closure, and group messaging. DC-62 integrates publication dispatch with locked destination capture and adds an explicit one-shot operator command. DC-65 implements the disabled-by-default authenticated inbound webhook and durable deduplicating inbox. Identity linking, poll association, participant resolution, response persistence/evaluation, and end-to-end inbound validation remain DC-66 through DC-69. No scheduler or automatic worker is added.
 
 Regular Poll mode is the only challenge poll mode for Sprint 5. Telegram Quiz mode is a possible future enhancement for standalone practice and assessments, with a separate product and privacy review. Do not send correctness identifiers or explanations to Telegram for Sprint 5 challenges.
 
@@ -235,37 +235,32 @@ Codex could not access Docker Engine or the uv cache; the operator performed the
 
 Final regression validation after the DC-63 guarded test correction: `uv lock --check` passed; Ruff lint and format checks passed; ordinary pytest passed with 355 passed and 82 skipped; the guarded PostgreSQL suite passed with 81 passed and 356 deselected. Destructive tests remained disabled. The integration regression confirms a post-closure repeat leaves provider calls, delivery state, attempt counts, sent timestamps, and provider references unchanged.
 
-## DC-64 proposed inbound response and identity design (not implemented)
+## DC-64 approved inbound response and identity design; DC-65 intake implemented
 
-The proposed design is recorded in [ADR-011](decisions/ADR-011-secure-inbound-responses-and-student-identity-linking.md), [Database Design](04-Database-Design.md#dc-64-proposed-inbound-response-schema-not-implemented), and the proposed ERD overlay in [Database ERD](05-Database-ERD.md#dc-64-proposed-inbound-response-overlay-not-implemented). No route, table, webhook, configuration, or worker is implemented. The design proposes six API-owned tables, disabled-by-default webhook intake, and a manually invoked one-shot inbound processor.
+The approved design is recorded in [ADR-011](decisions/ADR-011-secure-inbound-responses-and-student-identity-linking.md), [Database Design](04-Database-Design.md#dc-64-proposed-inbound-response-schema-not-implemented), and the ERD overlay in [Database ERD](05-Database-ERD.md#dc-64-inbound-response-architecture-overlay). DC-65 implements the disabled-by-default authenticated webhook, the `messaging_inbound_updates` table in migration `0012_messaging_inbound_updates`, and an explicit one-shot claim handoff. The other five ADR-011 tables, student identity linking, poll association, response history, and answer processing remain unimplemented.
 
 Identity linking and revocation are Admin-only in the approved POC. Admin independently verifies the intended participant and privately delivers a one-time 15-minute deep-link credential stored as a keyed digest only. Enforce at most five attempts per request and five attempts per provider user per 15 minutes. Private `/start` proves control of the Telegram account; usernames, names, chat titles, or a supplied Telegram ID never establish identity. Identity validity is evaluated at immutable inbox `received_at`: verification must strictly precede receipt, and receipt must strictly precede revocation. Equal timestamps fail closed. A delayed pre-revocation receipt may process after identity revocation; a pre-verification or at/after-revocation poll receipt is rejected. Separately, identity creation requires the link request still be `pending` at consume time. Revoked/superseded, attempt-locked, consumed, and terminally expired requests cannot create or restore an identity, regardless of when proof arrived. Relinking requires fresh proof and a new row. POC policy prohibits assigning a provider identity to a different student, including after revocation. Student Supabase Auth accounts are not required. Teachers do not issue or revoke links in this POC.
 
-The proposed webhook is HTTPS-only and requires a dedicated `X-Telegram-Bot-Api-Secret-Token`, compared in constant time. Secret material stays in server-side secret configuration, separate from the bot token. Requests are strict JSON with a 16 KiB cap. Only `poll_answer` and private `/start` linking messages are normalized into inbox rows; authenticated unsupported kinds and malformed supported events receive HTTP 200 without insertion. A supported valid event samples PostgreSQL `clock_timestamp()` immediately before inbox insertion; its `received_at` is durable only if that transaction commits and never changes on redelivery. A database failure returns non-2xx to permit Telegram retry. No raw Telegram body or profile fields are retained. No setWebhook request is made by this design story.
+The implemented webhook is HTTPS-only and requires a dedicated `X-Telegram-Bot-Api-Secret-Token`, compared in constant time. Secret material stays in server-side secret configuration, separate from the bot token. Requests are strict JSON with a 16 KiB cap. Only `poll_answer` and private `/start` linking messages are normalized into inbox rows; authenticated unsupported kinds and malformed supported events receive HTTP 200 without insertion. A supported valid event samples PostgreSQL `clock_timestamp()` after account-lock waits and immediately before inbox insertion; its `received_at` is durable only if that transaction commits and never changes on redelivery. A database failure returns non-2xx to permit Telegram retry. No raw Telegram body or profile fields are retained. No setWebhook request is made by DC-65.
 
 An inbound poll answer is correlated by `(provider, original bot account ID, poll ID)` to a normalized association created atomically with the successful publication outbox reference. Closure continues to use the original `message_outbox.provider_reference`; current group mappings are not consulted. The association freezes the exact ordered question-option IDs sent. A verified active external identity plus the existing composite publication participant key `(challenge_id, student_id)` is required. Unsupported anonymous `voter_chat`, unknown identities, missing/ambiguous poll associations, and invalid option indexes fail closed. Empty option selections are retractions; later ordered selections replace the current response and append immutable history. Duplicate and stale updates do not change current response, history, or participation.
 
-### Proposed receipt and processing sequence
+### Implemented receipt and manual handoff sequence
 
 ```mermaid
 sequenceDiagram
     participant TG as Telegram Bot API
-    participant WH as Proposed webhook adapter
+    participant WH as Implemented webhook adapter
     participant DB as PostgreSQL inbox
-    participant OP as Operator one-shot processor
-    participant RS as Provider-neutral response service
-    participant PA as Original poll association
-    participant CR as Current response and history
+    participant OP as Manual one-shot handoff
     TG->>WH: HTTPS Update + secret header
     WH->>WH: Authenticate, bound body, normalize allowlisted fields
     WH->>DB: Insert provider/bot/update dedupe row
     DB-->>WH: Commit durable receipt (or existing duplicate)
     WH-->>TG: Empty 200 after commit
     OP->>DB: Claim bounded rows with SKIP LOCKED
-    OP->>RS: Process normalized event (no provider I/O)
-    RS->>PA: Resolve original bot and poll association
-    RS->>RS: Verify active linked identity, participant FK, lifecycle, deadline, sequence
-    RS->>CR: Atomically update current row, append history, finalize inbox row
+    OP->>DB: Record downstream_not_implemented with claim token
+    Note over OP,DB: Leave event processing; no identity or response is finalized
 ```
 
 ### Proposed identity-link sequence

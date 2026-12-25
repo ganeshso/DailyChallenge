@@ -42,7 +42,7 @@ def test_dc44_migration_persists_and_alembic_check_is_clean(
         MigrationContext.configure(
             integration_session.connection()
         ).get_current_revision()
-        == "0011_telegram_group_mappings"
+        == "0012_messaging_inbound_updates"
     )
     grades = set(
         integration_session.execute(

@@ -1,6 +1,6 @@
 # ADR-011: Secure Inbound Responses and Student Identity Linking
 
-- Status: **Accepted** — design and POC policies approved; implementation remains assigned to later stories
+- Status: **Accepted** — design and POC policies approved; DC-65 implements the durable inbox and webhook intake only
 - Date: 2026-12-24
 - Depends on: [ADR-002](ADR-002-messaging-abstraction.md), [ADR-005](ADR-005-core-domain-data-model.md), [ADR-006](ADR-006-profile-role-assignments.md), [ADR-008](ADR-008-postgresql-integration-tests.md), [ADR-009](ADR-009-challenge-lifecycle-and-outbox.md), [ADR-010](ADR-010-telegram-integration-and-external-identity-mapping.md)
 
@@ -12,9 +12,9 @@ The design must accept inbound updates durably without adding a scheduler, worke
 
 ## Decision accepted
 
-Approve six API-owned tables: `student_external_identities`, `student_identity_link_requests`, `provider_poll_associations`, `messaging_inbound_updates`, `challenge_responses`, and `challenge_response_history`. Their proposed columns and constraints are in [Database Design](../04-Database-Design.md); their relationships are in the proposed overlay in [Database ERD](../05-Database-ERD.md).
+The approved architecture has six API-owned tables: `student_external_identities`, `student_identity_link_requests`, `provider_poll_associations`, `messaging_inbound_updates`, `challenge_responses`, and `challenge_response_history`. DC-65 implements only `messaging_inbound_updates` in revision `0012_messaging_inbound_updates`; the other five remain proposed for their Jira-aligned stories. Their columns and constraints are in [Database Design](../04-Database-Design.md), and their relationships are in [Database ERD](../05-Database-ERD.md).
 
-All six tables have RLS enabled, no browser policies, and direct `PUBLIC`, `anon`, and `authenticated` privileges revoked. The trusted FastAPI database principal performs all reads and writes. They are proposals only: DC-64 creates no model, route, migration, configuration, webhook, or database object.
+All six tables are designed for RLS with no browser policies and revoked direct `PUBLIC`, `anon`, and `authenticated` privileges. The trusted FastAPI database principal performs all reads and writes. The implemented inbox follows these controls; the other five tables remain proposals.
 
 ### 1. Student external identity
 
@@ -28,7 +28,7 @@ An authenticated Admin chooses a student through an authorized staff API. Genera
 
 The approved POC lifetime is 15 minutes and each request is single-use. Issue/revoke operations lock the student, revoke any previous pending request for that provider account as superseded, then insert the replacement. Superseded requests use the existing terminal `revoked` status and record the Admin actor/time; no new status or table is needed. A database partial unique index permits one pending request per student/provider account. An Admin independently verifies the intended participant through the trusted school process and privately delivers the link. A private `/start` update proves control of the Telegram user account; the bot must receive a private chat. The request does not accept username, name, group, or user ID from the Admin request body. A proof's receipt time must satisfy `created_at <= received_at < expires_at`; processor delay past expiry does not by itself invalidate a timely durable proof. However, identity creation requires the request still be `pending` when the linking transaction consumes it. A request that is revoked, superseded, attempt-locked, consumed, or terminally expired cannot create or restore an identity, even when matching proof was received while it was pending. A successful transaction consumes the still-pending request and inserts the active external identity together. Set identity `verified_at` to the linking inbox event's immutable `received_at`, not the later processor time; this prevents a delayed link event from making earlier poll updates eligible. Duplicate active identity for another student is a generic conflict and never reveals the other student. Same-student repeated completion is idempotent.
 
-Only an Admin can issue and revoke links in the approved POC. The caller must have an active profile and stored Admin role; Teacher linking/revocation is not in scope. Students do not need Supabase Auth accounts to vote. Enforce a maximum of five attempts per request and five attempts per provider user in any 15-minute window, using the separate keyed HMAC pseudonym retained only for that active rate window; payload clearance does not remove rate-limit evidence. Detailed webhook ingress/IP rate limits and their implementation are DC-65 work; no new rate-limit service is approved.
+Only an Admin can issue and revoke links in the approved POC. The caller must have an active profile and stored Admin role; Teacher linking/revocation is not in scope. Students do not need Supabase Auth accounts to vote. Enforce a maximum of five attempts per request and five attempts per provider user in any 15-minute window, using the separate keyed HMAC pseudonym retained only for that active rate window; payload clearance does not remove rate-limit evidence. DC-65 implements a bounded process-local ingress limiter, defaulting to 60 requests per peer per 60 seconds, and a five-attempt provider-user limit. A shared ingress limit for multi-process production remains a production requirement.
 
 Revocation locks the student before the identity row, marks the link revoked with the actor and DB timestamp, and keeps history. Identity validity is evaluated at the update's immutable `received_at`: `verified_at < received_at` and either no `revoked_at` exists or `received_at < revoked_at`. The strict verification comparison means equal timestamp samples fail closed. Thus a delayed update received while the link was active may be processed after revocation; an update received at/before verification or at/after revocation cannot be attributed to that identity. Previously accepted responses remain current/history. Relinking always requires a newly issued credential and fresh private proof, and may only restore the same provider identity to the same student; cross-student reassignment is prohibited in the POC.
 
@@ -114,7 +114,7 @@ The following policy defaults are approved for the POC design. Approval records 
 | Participation and explanation policy | Use a configurable 60% default threshold and require final group explanation at closure, regardless of threshold. |
 | Processing mode | Use manual one-shot processing; do not add a worker or scheduler. |
 
-Production requirements remain separate: detailed webhook ingress/IP limits are DC-65 work; a project-wide educational-record retention/deletion policy and operational secret-management procedures must be defined before production operation. The exact evidence/reconciliation runbook, response-detail visibility, and ambiguous publication recovery also need production operational specifications.
+Production requirements remain separate: a shared ingress/IP limit for multi-process deployments, a project-wide educational-record retention/deletion policy, and operational secret-management procedures must be defined before production operation. The exact evidence/reconciliation runbook, response-detail visibility, and ambiguous publication recovery also need production operational specifications.
 
 ## Remaining design constraints
 
