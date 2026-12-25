@@ -23,7 +23,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         # Settings/transport diagnostics may contain deployment-specific values.
         print("Telegram connectivity failed: configuration_error.", file=sys.stderr)
         return 1
-    print(f"Telegram connectivity verified (bot id: {result.bot_id}).")
+    print(
+        f"Telegram connectivity verified (bot id: {result.bot_id}, "
+        f"username: {result.username})."
+    )
     return 0
 
 

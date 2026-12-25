@@ -173,6 +173,7 @@ def claim_due_inbound_updates(
     provider_account_id: str,
     limit: int,
     lease_seconds: int,
+    event_kind: str | None = None,
 ) -> list[InboundClaim]:
     """Claim due rows for one provider account and commit ownership tokens."""
     if not 1 <= limit <= 500 or not 30 <= lease_seconds <= 3600:
@@ -180,7 +181,7 @@ def claim_due_inbound_updates(
     claims: list[InboundClaim] = []
     with session_factory() as session:
         now = session.scalar(select(func.clock_timestamp()))
-        rows = session.scalars(
+        statement = (
             select(MessagingInboundUpdate)
             .where(
                 or_(
@@ -201,7 +202,10 @@ def claim_due_inbound_updates(
             )
             .limit(limit)
             .with_for_update(skip_locked=True)
-        ).all()
+        )
+        if event_kind is not None:
+            statement = statement.where(MessagingInboundUpdate.event_kind == event_kind)
+        rows = session.scalars(statement).all()
         for row in rows:
             token = uuid4()
             row.status = "processing"

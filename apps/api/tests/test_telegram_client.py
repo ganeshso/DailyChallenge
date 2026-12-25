@@ -22,7 +22,14 @@ from app.modules.messaging.telegram_client import (
 TOKEN = "123456789:abcdefghijklmnopqrstuvwxyzABCDEFGH"
 API_URL = f"https://api.telegram.org/bot{TOKEN}/getMe"
 BOT_BODY = json.dumps(
-    {"ok": True, "result": {"id": 123456789, "is_bot": True}}
+    {
+        "ok": True,
+        "result": {
+            "id": 123456789,
+            "is_bot": True,
+            "username": "daily_challenge_test_bot",
+        },
+    }
 ).encode()
 
 
@@ -146,6 +153,7 @@ def test_successful_get_me_returns_only_numeric_bot_identity() -> None:
     result = TelegramBotClient(settings(), transport).verify_connectivity()
 
     assert result.bot_id == 123456789
+    assert result.username == "daily_challenge_test_bot"
     assert transport.calls == [(API_URL, 10, False)]
 
 
@@ -337,13 +345,17 @@ def test_operator_command_prints_only_sanitized_success(
     )
     monkeypatch.setattr(
         "app.modules.messaging.telegram_check.verify_telegram_connectivity",
-        lambda configured: type("Result", (), {"bot_id": 123456789})(),
+        lambda configured: type(
+            "Result",
+            (),
+            {"bot_id": 123456789, "username": "daily_challenge_test_bot"},
+        )(),
     )
 
     assert main([]) == 0
     assert (
-        capsys.readouterr().out
-        == "Telegram connectivity verified (bot id: 123456789).\n"
+        capsys.readouterr().out == "Telegram connectivity verified (bot id: 123456789, "
+        "username: daily_challenge_test_bot).\n"
     )
 
 
@@ -392,7 +404,15 @@ def test_registration_calls_send_only_minimal_json_bodies() -> None:
             self.requests.append((url, json_body or {}))
             if url.endswith("/getMe"):
                 return response(
-                    200, {"ok": True, "result": {"id": 123456789, "is_bot": True}}
+                    200,
+                    {
+                        "ok": True,
+                        "result": {
+                            "id": 123456789,
+                            "is_bot": True,
+                            "username": "daily_challenge_test_bot",
+                        },
+                    },
                 )
             if url.endswith("/getChat"):
                 return response(

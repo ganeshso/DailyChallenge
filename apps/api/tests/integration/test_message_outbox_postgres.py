@@ -1119,7 +1119,14 @@ class _MockTelegramTransport:
                 raise failure
             return failure
         if method == "getMe":
-            response_body = {"ok": True, "result": {"id": 123456789, "is_bot": True}}
+            response_body = {
+                "ok": True,
+                "result": {
+                    "id": 123456789,
+                    "is_bot": True,
+                    "username": "daily_challenge_test_bot",
+                },
+            }
         elif method == "sendPoll":
             message_id = self._next_message_id
             self._next_message_id += 1
