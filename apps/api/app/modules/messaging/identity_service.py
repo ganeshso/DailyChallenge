@@ -15,7 +15,11 @@ from app.modules.messaging.identity_models import (
     StudentExternalIdentity,
     StudentIdentityLinkRequest,
 )
-from app.modules.messaging.inbound_repository import PROVIDER_TELEGRAM, InboundClaim
+from app.modules.messaging.inbound_repository import (
+    PROVIDER_TELEGRAM,
+    SEQUENCE_BOUNDARY_AMBIGUOUS,
+    InboundClaim,
+)
 from app.modules.messaging.models import MessagingInboundUpdate
 from app.modules.students.models import Student
 
@@ -37,9 +41,7 @@ def issue_telegram_link(
     admin_profile_id: UUID,
 ) -> IssuedTelegramLink:
     """Supersede prior proof and issue a short-lived bearer link atomically."""
-    account_id = _configured_account(settings)
-    username = settings.telegram_bot_username
-    pepper = _pepper(settings)
+    account_id, username, pepper = _issuance_configuration(settings)
     student = session.scalar(
         select(Student).where(Student.id == student_id).with_for_update()
     )
@@ -222,6 +224,7 @@ def process_private_start_claim(
             select(StudentIdentityLinkRequest)
             .where(StudentIdentityLinkRequest.id == request.id)
             .with_for_update()
+            .execution_options(populate_existing=True)
         )
         if request is None:
             _finish_inbox(inbox, "rejected", "identity_proof_unknown")
@@ -311,12 +314,22 @@ def _finish_inbox(
     inbox.claim_token = None
     inbox.processed_at = func.clock_timestamp()
     inbox.normalized_payload = None
-    inbox.last_error_code = error
+    inbox.last_error_code = (
+        SEQUENCE_BOUNDARY_AMBIGUOUS
+        if inbox.last_error_code == SEQUENCE_BOUNDARY_AMBIGUOUS
+        else error
+    )
 
 
 def _configured_account(settings: Settings) -> str:
     if settings.telegram_webhook_bot_id is None:
         raise IdentityLinkError("identity_configuration_missing")
+
+    return str(settings.telegram_webhook_bot_id)
+
+
+def _issuance_configuration(settings: Settings) -> tuple[str, str, bytes]:
+    account_id = _configured_account(settings)
     if (
         not settings.telegram_webhook_enabled
         or settings.telegram_webhook_secret_current is None
@@ -324,7 +337,7 @@ def _configured_account(settings: Settings) -> str:
         raise IdentityLinkError("identity_configuration_missing")
     if not settings.telegram_bot_username:
         raise IdentityLinkError("identity_configuration_missing")
-    return str(settings.telegram_webhook_bot_id)
+    return account_id, settings.telegram_bot_username, _pepper(settings)
 
 
 def _pepper(settings: Settings) -> bytes:
