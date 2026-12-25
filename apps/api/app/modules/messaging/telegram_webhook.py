@@ -6,6 +6,7 @@ import json
 import re
 import threading
 import time
+import unicodedata
 from collections import OrderedDict
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -148,7 +149,7 @@ def parse_strict_json(body: bytes) -> dict[str, Any] | None:
             object_pairs_hook=object_without_duplicates,
             parse_constant=reject_constant,
         )
-    except (UnicodeDecodeError, json.JSONDecodeError, ValueError):
+    except (UnicodeDecodeError, json.JSONDecodeError, RecursionError, ValueError):
         return None
     return parsed if isinstance(parsed, dict) else None
 
@@ -201,6 +202,7 @@ def normalize_telegram_update(
         update_id,
         "private_identity_start",
         {
+            "provider_user_id": str(user_id),
             "link_token_digest": token_digest,
             "credential_key_version": settings.telegram_link_token_pepper_version,
         },
@@ -226,9 +228,7 @@ def _normalize_poll_answer(value: object) -> tuple[int, dict[str, object]] | Non
     option_ids = value.get("option_ids")
     persistent_ids = value.get("option_persistent_ids")
     if (
-        not isinstance(poll_id, str)
-        or not poll_id
-        or len(poll_id) > _POLL_ID_MAX_LENGTH
+        not _valid_identifier(poll_id, max_length=_POLL_ID_MAX_LENGTH)
         or not isinstance(user, dict)
         or type(user.get("id")) is not int
         or not 0 < user["id"] <= _TELEGRAM_USER_ID_MAX
@@ -260,12 +260,22 @@ def _valid_persistent_option_ids(value: object) -> bool:
         isinstance(value, list)
         and len(value) <= 12
         and all(
-            isinstance(item, str)
-            and 0 < len(item) <= _PERSISTENT_OPTION_ID_MAX_LENGTH
-            and item.strip() == item
+            _valid_identifier(item, max_length=_PERSISTENT_OPTION_ID_MAX_LENGTH)
             for item in value
         )
         and len(value) == len(set(value))
+    )
+
+
+def _valid_identifier(value: object, *, max_length: int) -> bool:
+    if not isinstance(value, str) or not 0 < len(value) <= max_length:
+        return False
+    try:
+        value.encode("utf-8", errors="strict")
+    except UnicodeEncodeError:
+        return False
+    return value.strip() == value and all(
+        unicodedata.category(character) not in {"Cc", "Cs"} for character in value
     )
 
 

@@ -147,9 +147,7 @@ def persist_inbound_update(
             provider_sequence=update.provider_sequence,
             sequence_epoch=0,
             event_kind=update.event_kind,
-            normalized_payload=(
-                None if status == "quarantined" else update.normalized_payload
-            ),
+            normalized_payload=update.normalized_payload,
             rate_limit_subject_digest=update.rate_limit_subject_digest,
             status=status,
             attempt_count=0,
@@ -170,9 +168,13 @@ def persist_inbound_update(
 
 
 def claim_due_inbound_updates(
-    session_factory: sessionmaker[Session], *, limit: int, lease_seconds: int
+    session_factory: sessionmaker[Session],
+    *,
+    provider_account_id: str,
+    limit: int,
+    lease_seconds: int,
 ) -> list[InboundClaim]:
-    """Claim pending or expired rows once, then commit ownership tokens."""
+    """Claim due rows for one provider account and commit ownership tokens."""
     if not 1 <= limit <= 500 or not 30 <= lease_seconds <= 3600:
         raise ValueError("invalid_claim_limits")
     claims: list[InboundClaim] = []
@@ -191,6 +193,8 @@ def claim_due_inbound_updates(
                         & (MessagingInboundUpdate.lease_expires_at <= now)
                     ),
                 )
+                & (MessagingInboundUpdate.provider == PROVIDER_TELEGRAM)
+                & (MessagingInboundUpdate.provider_account_id == provider_account_id)
             )
             .order_by(
                 MessagingInboundUpdate.available_at, MessagingInboundUpdate.received_at

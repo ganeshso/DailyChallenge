@@ -47,7 +47,11 @@ def _start(update_id: int, user_id: str = "1234") -> NormalizedInboundUpdate:
         str(update_id),
         update_id,
         "private_identity_start",
-        {"link_token_digest": "a" * 64, "credential_key_version": "v1"},
+        {
+            "provider_user_id": user_id,
+            "link_token_digest": "a" * 64,
+            "credential_key_version": "v1",
+        },
         user_id.encode().ljust(32, b"r")[:32],
     )
 
@@ -213,7 +217,7 @@ def test_sequence_ambiguity_is_sticky_and_link_start_preserves_marker(
     assert quarantined is not None
     assert quarantined.status == "quarantined"
     assert quarantined.last_error_code == SEQUENCE_BOUNDARY_UNRESOLVED
-    assert quarantined.normalized_payload is None
+    assert quarantined.normalized_payload == _poll(104).normalized_payload
     later_again = persist_inbound_update(integration_session, settings, _poll(105))
     assert later_again.accepted
     assert (
@@ -231,7 +235,9 @@ def test_link_attempt_rate_evidence_and_claim_token_ownership(
     migrated_integration_engine: Engine,
 ) -> None:
     bot_id = 9_100_000_000 + uuid4().int % 900_000_000
+    unrelated_bot_id = 9_100_000_000 + uuid4().int % 900_000_000
     settings = _settings(bot_id)
+    unrelated_settings = _settings(unrelated_bot_id)
     factory = sessionmaker(bind=migrated_integration_engine, class_=Session)
     for update_id in range(200, 205):
         with factory() as session:
@@ -239,12 +245,41 @@ def test_link_attempt_rate_evidence_and_claim_token_ownership(
             assert result.accepted
             session.commit()
     with factory() as session:
+        result = persist_inbound_update(
+            session, unrelated_settings, _start(900, user_id="900")
+        )
+        assert result.accepted
+        session.commit()
+    with factory() as session:
         limited = persist_inbound_update(session, settings, _start(205))
         assert limited.rate_limited and not limited.accepted
+        stored_start = session.scalar(
+            select(MessagingInboundUpdate).where(
+                MessagingInboundUpdate.provider_account_id == str(bot_id),
+                MessagingInboundUpdate.provider_update_id == "200",
+            )
+        )
+        assert stored_start is not None
+        assert stored_start.normalized_payload is not None
+        assert stored_start.normalized_payload["provider_user_id"] == "1234"
+        assert "A_123" not in repr(stored_start.normalized_payload)
 
     try:
-        claims = claim_due_inbound_updates(factory, limit=100, lease_seconds=300)
+        claims = claim_due_inbound_updates(
+            factory,
+            provider_account_id=str(bot_id),
+            limit=100,
+            lease_seconds=300,
+        )
         assert len(claims) == 5
+        with factory() as session:
+            unrelated = session.scalar(
+                select(MessagingInboundUpdate).where(
+                    MessagingInboundUpdate.provider_account_id == str(unrelated_bot_id),
+                    MessagingInboundUpdate.provider_update_id == "900",
+                )
+            )
+            assert unrelated is not None and unrelated.status == "pending"
         stale = type(claims[0])(claims[0].update_id, uuid4())
         assert not annotate_unhandled_claim(factory, stale)
         assert annotate_unhandled_claim(factory, claims[0])
@@ -257,7 +292,12 @@ def test_link_attempt_rate_evidence_and_claim_token_ownership(
                 select(func.clock_timestamp())
             ) - timedelta(seconds=1)
             session.commit()
-        reclaimed = claim_due_inbound_updates(factory, limit=1, lease_seconds=300)
+        reclaimed = claim_due_inbound_updates(
+            factory,
+            provider_account_id=str(bot_id),
+            limit=1,
+            lease_seconds=300,
+        )
         assert len(reclaimed) == 1 and reclaimed[0].update_id == claims[0].update_id
         assert reclaimed[0].claim_token != claims[0].claim_token
         assert not annotate_unhandled_claim(factory, claims[0])
@@ -267,9 +307,12 @@ def test_link_attempt_rate_evidence_and_claim_token_ownership(
             connection.execute(
                 text(
                     "DELETE FROM messaging_inbound_updates "
-                    "WHERE provider_account_id=:account"
+                    "WHERE provider_account_id IN (:account, :unrelated_account)"
                 ),
-                {"account": str(bot_id)},
+                {
+                    "account": str(bot_id),
+                    "unrelated_account": str(unrelated_bot_id),
+                },
             )
 
 
@@ -302,7 +345,12 @@ def test_unhandled_claim_does_not_clear_sticky_sequence_marker(
         with factory() as session:
             persist_inbound_update(session, settings, _start(301))
             session.commit()
-        claims = claim_due_inbound_updates(factory, limit=100, lease_seconds=300)
+        claims = claim_due_inbound_updates(
+            factory,
+            provider_account_id=account,
+            limit=100,
+            lease_seconds=300,
+        )
         marker_row = None
         for claim in claims:
             with factory() as session:

@@ -21,10 +21,14 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 2
 
     settings = get_settings()
+    if settings.telegram_webhook_bot_id is None:
+        print("Inbound Telegram bot identity is not configured.", file=sys.stderr)
+        return 1
     try:
         sessions = get_session_factory(settings)
         claims = claim_due_inbound_updates(
             sessions,
+            provider_account_id=str(settings.telegram_webhook_bot_id),
             limit=100,
             lease_seconds=settings.telegram_inbound_claim_lease_seconds,
         )
