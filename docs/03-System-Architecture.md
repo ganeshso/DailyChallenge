@@ -45,11 +45,11 @@ graph LR
 
 The adapter owns Telegram IDs, HTTP transport, Bot API response parsing, and the versioned provider reference. The challenge service and provider-neutral event payload retain only logical challenge/group/question IDs and student-visible poll content. DC-62 locks the learning group, then the approved mapping, before locking and claiming a publication outbox row. It passes the captured destination to the adapter in a call-scoped internal `TelegramDispatchContext` alongside the unchanged `PublishPollRequest`; the adapter does not re-resolve the mapping after claim commit. A close event is eligible only after publication is sent with a valid provider reference. If publication is terminally unsuccessful, stale, or ambiguous, closure stays blocked for explicit operator resolution. See [Telegram Integration](08-Telegram-Integration.md) for the detailed dispatch and closure rules.
 
-### Inbound identity and response flow (DC-65 through DC-67 implemented in part)
+### Inbound identity and response flow (DC-65 through DC-68)
 
-The messaging boundary normalizes provider updates before any provider-neutral response service sees them. Telegram webhook authentication and Bot API identifiers remain in the messaging adapter. DC-66 implements Admin-issued private deep links and atomically consumes one-time proof into an active verified external identity. DC-67 persists each original poll association atomically with publication finalization and resolves poll answers into provider-neutral validated intents under the established locks. Current response and history persistence remain DC-68 work. The API-owned identity, inbound, and poll-association tables are implemented; `challenge_responses` and `challenge_response_history` remain proposed.
+The messaging boundary normalizes provider updates before any provider-neutral response service sees them. Telegram webhook authentication and Bot API identifiers remain in the messaging adapter. DC-66 implements Admin-issued private deep links and atomically consumes one-time proof into an active verified external identity. DC-67 persists each original poll association atomically with publication finalization and resolves poll answers into provider-neutral validated intents. DC-68 atomically persists current responses, append-only history, and terminal inbox state while deriving correctness only inside the server. All six ADR-011 tables are implemented and API-owned.
 
-The webhook stores a minimized inbox event and commits before acknowledging. A separately invoked one-shot processor consumes private link proofs and resolves poll answers. Valid poll intents remain unresolved in the inbox until DC-68 atomically stores current response and history. An answer that arrives while publication is still processing returns to pending with bounded backoff; terminal missing/failed/ambiguous associations and invalid stored references are quarantined with their minimized payload. No worker, scheduler, or new infrastructure is added. Telegram remains disabled by default; webhook registration and any public HTTPS endpoint are outside this story. See [ADR-011](decisions/ADR-011-secure-inbound-responses-and-student-identity-linking.md).
+The webhook stores a minimized inbox event and commits before acknowledging. A separately invoked one-shot processor consumes private link proofs and atomically stores valid current responses, history, and terminal inbox state. An answer that arrives while publication is still processing returns to pending with bounded backoff; terminal missing/failed/ambiguous associations and invalid stored references are quarantined with their minimized payload. No worker, scheduler, or new infrastructure is added. Telegram remains disabled by default; webhook registration and any public HTTPS endpoint are outside this story. See [ADR-011](decisions/ADR-011-secure-inbound-responses-and-student-identity-linking.md).
 
 ```mermaid
 flowchart LR
@@ -60,9 +60,8 @@ flowchart LR
     Proc --> Assoc
     Proc --> Identity[(student_external_identities - implemented)]
     Proc --> Snapshot[(challenge_participants - implemented)]
-    Proc --> Intent[Validated provider-neutral response intent]
-    Intent -.-> Current[(challenge_responses - DC-68)]
-    Intent -.-> History[(challenge_response_history - DC-68)]
+    Proc -->|same transaction| Current[(challenge_responses - implemented)]
+    Proc -->|append accepted updates| History[(challenge_response_history - implemented)]
 ```
 
 ## Background work

@@ -6,7 +6,7 @@ This document distinguishes implemented core tables from proposed designs. DC-34
 
 The entity relationship diagram is in [Database ERD](05-Database-ERD.md). Table names below use `snake_case` and are intended for the `public` schema, except for the Supabase-managed `auth.users` reference.
 
-DC-65 adds `messaging_inbound_updates` in revision `0012_messaging_inbound_updates`. DC-66 adds `student_external_identities` and `student_identity_link_requests` in revision `0013_student_identity_linking`, with lifecycle guards in `0014_identity_lifecycle`. DC-67 adds `provider_poll_associations` in revision `0015_provider_poll_associations`; current response and history tables remain proposed for DC-68.
+DC-65 adds `messaging_inbound_updates` in revision `0012_messaging_inbound_updates`. DC-66 adds `student_external_identities` and `student_identity_link_requests` in revision `0013_student_identity_linking`, with lifecycle guards in `0014_identity_lifecycle`. DC-67 adds `provider_poll_associations` in revision `0015_provider_poll_associations`. DC-68 implements `challenge_responses` and append-only `challenge_response_history` in revision `0016_challenge_responses_history`.
 
 ## Shared conventions
 
@@ -370,9 +370,9 @@ Teachers may identify a destination and add the bot, but only an authenticated A
 
 Mapping changes take the learning-group lock before the mapping and outbox locks. Reject a chat-ID change or deactivation while that group's publication event is pending, processing, or has an unresolved ambiguous outcome. Dispatcher preflight uses the same group-first ordering and snapshots the mapping before commit. Once a poll is sent, later closure uses the persisted provider reference for the original Telegram chat, never the group's current mapping. Registration status or mapping changes must not rewrite historical poll references.
 
-## DC-64 inbound response schema (partially implemented)
+## DC-64 inbound response schema (implemented through DC-68)
 
-The six entities below follow the approved design in [ADR-011](decisions/ADR-011-secure-inbound-responses-and-student-identity-linking.md). DC-65 implements the inbox; DC-66 implements the two identity tables; DC-67 implements poll association. Current response and response-history tables remain proposed for DC-68. The overlay ERD is in [Database ERD](05-Database-ERD.md). Every implemented table is API-owned, has RLS enabled with no browser policies, and revokes direct `PUBLIC`, `anon`, and `authenticated` grants. Only the trusted API principal may access it. All FKs use `ON UPDATE RESTRICT`; deletes are restricted unless a later approved retention operation explicitly purges terminal records.
+The six entities below follow the approved design in [ADR-011](decisions/ADR-011-secure-inbound-responses-and-student-identity-linking.md). DC-65 implements the inbox; DC-66 implements the two identity tables; DC-67 implements poll association; DC-68 implements current response and response history. The overlay ERD is in [Database ERD](05-Database-ERD.md). Every implemented table is API-owned, has RLS enabled with no browser policies, and revokes direct `PUBLIC`, `anon`, and `authenticated` grants. Only the trusted API principal may access it. All FKs use `ON UPDATE RESTRICT`; deletes are restricted unless a later approved retention operation explicitly purges terminal records.
 
 ### `student_external_identities` (implemented DC-66, revision `0013_student_identity_linking`)
 
@@ -462,13 +462,13 @@ Provider-neutral durable inbox and deduplication tombstone. Store normalized all
 
 Unique `(provider, provider_account_id, provider_update_id)` prevents repeated delivery. The migration enables RLS, revokes browser-role grants, and installs a trigger that prevents changes to identity, sequence, creation, and first receipt fields. `received_at` is sampled with PostgreSQL `clock_timestamp()` immediately before the insert in the same transaction; it becomes authoritative only after commit. Duplicate inserts leave the original row and timestamp unchanged. `event_kind` permits only normalized `poll_answer` and `private_identity_start`; authenticated unsupported kinds and malformed supported events are acknowledged without insertion. Checks constrain status, counters, epoch, and lifecycle fields. Claims commit a fresh token and lease; later ownership-sensitive changes require that token. DC-65 leaves downstream events in processing, with a sanitized handoff code; it does not mark them complete. The manual command performs one bounded `FOR UPDATE SKIP LOCKED` claim pass and does not invoke a worker. Per-provider-user link start attempts are limited to five in 15 minutes using a separate HMAC pseudonym, which is cleared from rows after the rate window. The webhook source limiter is process-local and bounded, defaults to 60 requests per peer per 60 seconds, and does not trust forwarding headers; deployments with multiple API processes need an upstream shared limit before production. For poll answers, a missing sequence or seven-day-or-longer account receipt gap creates sticky ambiguity. Subsequent poll answers remain quarantined until independent evidence and reviewed reconciliation; later receipts cannot clear the marker. Ordinary out-of-order deliveries within a confirmed epoch do not create a boundary marker. DC-65 does not implement reconciliation, identity association, poll lookup, response history, or evaluation.
 
-DC-67's one-shot processor also claims due poll answers. Valid intents retain their normalized payload, receipt timestamp, claim token, and processing status for DC-68; no vote is marked processed before response/history persistence. The processor rejects unknown identities, invalid selections, nonparticipants, and ineligible receipts without returning personal data. It quarantines sequence-ambiguous or unresolved poll associations and keeps their minimized payload for reviewed disposition. No response/history table or correctness evaluation is implemented in DC-67.
+DC-68 replaces the DC-67 deferred valid-intent handoff with a same-transaction response service. It revalidates the claim and poll intent under the shared per-bot ingress sequence lock, serializes by the locked student and current response, persists newer answers or withdrawals to current state and immutable history, derives correctness from the private option key, and completes the inbox row atomically. Stale updates do not change current response or history. Terminal inbox payloads are cleared; quarantined minimized payloads remain available for reviewed disposition. The manual processor makes no Telegram calls and introduces no worker.
 
-### `challenge_responses` (proposed)
+### `challenge_responses` (implemented DC-68, revision `0016_challenge_responses_history`)
 
 One current answer/retraction per publication-time participant.
 
-| Column | Type | Nullable | Proposed constraint/reference |
+| Column | Type | Nullable | Constraint/reference |
 | --- | --- | --- | --- |
 | `id` | `uuid` | No | PK |
 | `challenge_id` / `student_id` | `uuid` | No | Unique pair; composite FK to `challenge_participants(challenge_id, student_id)` `ON DELETE RESTRICT` |
@@ -482,11 +482,11 @@ One current answer/retraction per publication-time participant.
 
 Checks require both option fields for `answered`, both null for `retracted`, and index in 0–11. Unique `(challenge_id, student_id)` plus composite unique `(id, challenge_id, student_id)` supports history consistency and student lookups. A unique FK on `last_inbound_update_id` ensures one provider update cannot become the latest state for multiple responses. `ix_challenge_responses_student_challenge` supports student history; partial `ix_challenge_responses_answered_challenge` on `(challenge_id, student_id)` where status is `answered` supports distinct participation counts. Service validation checks the selected option belongs to the immutable question for that challenge and agrees with the stored provider option map. Answered/retracted changes occur only through the response processor.
 
-### `challenge_response_history` (proposed)
+### `challenge_response_history` (implemented DC-68, revision `0016_challenge_responses_history`)
 
 Append-only record of each accepted newer answer or retraction.
 
-| Column | Type | Nullable | Proposed constraint/reference |
+| Column | Type | Nullable | Constraint/reference |
 | --- | --- | --- | --- |
 | `id` | `uuid` | No | PK |
 | `challenge_response_id` | `uuid` | No | FK `challenge_responses(id)` `ON DELETE RESTRICT` |
@@ -506,7 +506,7 @@ Checks align action and selected-option nullability. Unique `inbound_update_id` 
 
 All response writes require an identity valid at `received_at` and the existing composite participant key. Validity means `verified_at < received_at` and no revocation at receipt (`revoked_at IS NULL OR received_at < revoked_at`); equal timestamps fail closed and identities established after receipt can never capture delayed votes. Inactive students can still be eligible if the immutable publication snapshot contains them; current roster status does not rewrite eligibility. Identity revocation blocks updates received at/after revocation but does not invalidate accepted history. Challenge, participant, question-option, poll association, identity, and history references are restrictive. The normalized payload is cleared after terminal processing; retain unreferenced terminal inbox records for the approved 90-day period. Keep response history for the challenge-record retention period. Keep identity audit records for one year, subject to historical FK restrictions; those references can require retention beyond one year. A broader production educational-record retention/deletion policy remains separate; no retention job is part of DC-64.
 
-DC-68 may derive response correctness server-side by joining the selected option to `question_options.is_correct`; correctness is not stored in the inbox or exposed in student/webhook projections, logs, or provider messages. The approved POC rule is a configurable 60% default participation threshold with the calculation and retraction behavior described above; a final explanation remains required at closure. Threshold evaluation/events and explanation delivery are approved policies but implementation is deferred to future stories beyond DC-69.
+DC-68 derives response correctness server-side by joining the selected option to `question_options.is_correct`; correctness is not stored in the inbox or exposed in student/webhook projections, logs, or provider messages. The approved POC rule is a configurable 60% default participation threshold with the calculation and retraction behavior described above; a final explanation remains required at closure. Threshold evaluation/events and explanation delivery are approved policies but implementation is deferred to future stories beyond DC-69.
 
 ## Open questions for later stories
 

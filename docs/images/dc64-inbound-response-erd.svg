@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="1760" height="1120" viewBox="0 0 1760 1120" role="img" aria-labelledby="title description">
-  <title id="title">DC-67 inbound identity and poll association ERD</title>
-  <desc id="description">Identity, inbound, and original poll association tables are implemented. Current response and history remain proposed for DC-68.</desc>
+  <title id="title">DC-68 inbound response, identity, and poll association ERD</title>
+  <desc id="description">All six ADR-011 identity, inbound, poll association, current response, and history tables are implemented through DC-68.</desc>
   <defs>
     <marker id="arrow" markerWidth="10" markerHeight="8" refX="9" refY="4" orient="auto"><path d="M0,0 L10,4 L0,8 z" fill="#536273"/></marker>
     <style>
@@ -16,8 +16,8 @@
     </style>
   </defs>
   <rect width="1760" height="1120" fill="#ffffff"/>
-  <text x="40" y="42" class="title">DC-67 inbound identity and poll association model</text>
-  <text x="40" y="68" class="subtitle">Gray = implemented tables. Blue = proposed DC-68 response tables.</text>
+  <text x="40" y="42" class="title">DC-68 inbound response, identity, and poll association model</text>
+  <text x="40" y="68" class="subtitle">All tables shown are implemented API-owned ADR-011 tables.</text>
 
   <path class="rel" d="M270 155 C320 155 330 155 380 155"/><text x="285" y="144" class="rel-label">student</text>
   <path class="rel" d="M270 315 C320 315 330 315 380 315"/><text x="280" y="304" class="rel-label">Admin issuer</text>
@@ -73,12 +73,12 @@
     <text x="16" y="26" class="box-title">QUESTION_OPTIONS · existing</text><text x="16" y="54" class="field">id uuid PK · question_id FK</text><text x="16" y="76" class="field">display_order · private is_correct</text>
   </g>
   <g transform="translate(1330 390)">
-    <rect class="proposed" width="390" height="165" rx="8"/>
+    <rect class="implemented" width="390" height="165" rx="8"/>
     <text x="16" y="26" class="box-title">CHALLENGE_RESPONSE_HISTORY · proposed</text>
     <text x="16" y="52" class="field">id uuid PK · challenge_response_id FK</text><text x="16" y="72" class="field">participant composite FK · inbound update unique FK</text><text x="16" y="92" class="field">external identity + poll association FKs</text><text x="16" y="112" class="field">answer/retraction · option ID/index · sequence</text><text x="16" y="140" class="field">append-only; no correctness field</text>
   </g>
   <g transform="translate(1330 630)">
-    <rect class="proposed" width="390" height="180" rx="8"/>
+    <rect class="implemented" width="390" height="180" rx="8"/>
     <text x="16" y="26" class="box-title">CHALLENGE_RESPONSES · proposed</text>
     <text x="16" y="52" class="field">one row per challenge/student pair</text><text x="16" y="72" class="field">composite FK → challenge_participants</text><text x="16" y="92" class="field">answered or retracted; selected option</text><text x="16" y="112" class="field">last inbound update + sequence tuple</text><text x="16" y="142" class="field">distinct answered students / snapshot count</text>
   </g>

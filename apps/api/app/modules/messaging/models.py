@@ -10,10 +10,12 @@ from sqlalchemy import (
     DateTime,
     FetchedValue,
     ForeignKey,
+    ForeignKeyConstraint,
     Index,
     Integer,
     LargeBinary,
     PrimaryKeyConstraint,
+    SmallInteger,
     Text,
     UniqueConstraint,
     Uuid,
@@ -299,5 +301,222 @@ class ProviderPollAssociation(Base):
         JSON().with_variant(JSONB, "postgresql"), nullable=False
     )
     published_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.clock_timestamp()
+    )
+
+
+class ChallengeResponse(Base):
+    """Current answer or withdrawal for one publication-time participant."""
+
+    __tablename__ = "challenge_responses"
+    __table_args__ = (
+        PrimaryKeyConstraint("id", name="pk_challenge_responses"),
+        UniqueConstraint(
+            "challenge_id", "student_id", name="uq_challenge_responses_participant"
+        ),
+        UniqueConstraint(
+            "id",
+            "challenge_id",
+            "student_id",
+            name="uq_challenge_responses_id_participant",
+        ),
+        UniqueConstraint(
+            "last_inbound_update_id",
+            name="uq_challenge_responses_last_inbound_update",
+        ),
+        CheckConstraint(
+            "status IN ('answered', 'retracted')",
+            name="ck_challenge_responses_status",
+        ),
+        CheckConstraint(
+            "(status = 'answered' AND selected_question_option_id IS NOT NULL "
+            "AND selected_option_index IS NOT NULL) OR "
+            "(status = 'retracted' AND selected_question_option_id IS NULL "
+            "AND selected_option_index IS NULL)",
+            name="ck_challenge_responses_selection",
+        ),
+        CheckConstraint(
+            "selected_option_index IS NULL OR selected_option_index BETWEEN 0 AND 11",
+            name="ck_challenge_responses_option_index",
+        ),
+        CheckConstraint(
+            "last_sequence_epoch >= 0 AND last_provider_sequence >= 0",
+            name="ck_challenge_responses_sequence",
+        ),
+        ForeignKeyConstraint(
+            ["challenge_id", "student_id"],
+            [
+                "challenge_participants.challenge_id",
+                "challenge_participants.student_id",
+            ],
+            name="fk_challenge_responses_participant",
+            ondelete="RESTRICT",
+            onupdate="RESTRICT",
+        ),
+        Index("ix_challenge_responses_student_challenge", "student_id", "challenge_id"),
+        Index(
+            "ix_challenge_responses_answered_challenge",
+            "challenge_id",
+            "student_id",
+            postgresql_where=text("status = 'answered'"),
+        ),
+    )
+
+    id: Mapped[UUID] = mapped_column(
+        Uuid(as_uuid=True), primary_key=True, server_default=text("gen_random_uuid()")
+    )
+    challenge_id: Mapped[UUID] = mapped_column(Uuid(as_uuid=True), nullable=False)
+    student_id: Mapped[UUID] = mapped_column(Uuid(as_uuid=True), nullable=False)
+    status: Mapped[str] = mapped_column(Text, nullable=False)
+    selected_question_option_id: Mapped[UUID | None] = mapped_column(
+        ForeignKey(
+            "question_options.id",
+            name="fk_challenge_responses_question_option",
+            ondelete="RESTRICT",
+            onupdate="RESTRICT",
+        )
+    )
+    selected_option_index: Mapped[int | None] = mapped_column(SmallInteger)
+    last_inbound_update_id: Mapped[UUID] = mapped_column(
+        ForeignKey(
+            "messaging_inbound_updates.id",
+            name="fk_challenge_responses_last_inbound_update",
+            ondelete="RESTRICT",
+            onupdate="RESTRICT",
+        ),
+        nullable=False,
+    )
+    last_sequence_epoch: Mapped[int] = mapped_column(Integer, nullable=False)
+    last_provider_sequence: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    received_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.clock_timestamp()
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        server_default=func.clock_timestamp(),
+        server_onupdate=FetchedValue(),
+    )
+
+
+class ChallengeResponseHistory(Base):
+    """Append-only record of each accepted newer answer or withdrawal."""
+
+    __tablename__ = "challenge_response_history"
+    __table_args__ = (
+        PrimaryKeyConstraint("id", name="pk_challenge_response_history"),
+        UniqueConstraint(
+            "inbound_update_id", name="uq_challenge_response_history_inbound_update"
+        ),
+        UniqueConstraint(
+            "challenge_id",
+            "student_id",
+            "sequence_epoch",
+            "provider_sequence",
+            name="uq_challenge_response_history_sequence",
+        ),
+        CheckConstraint(
+            "action IN ('answered', 'retracted')",
+            name="ck_challenge_response_history_action",
+        ),
+        CheckConstraint(
+            "(action = 'answered' AND selected_question_option_id IS NOT NULL "
+            "AND selected_option_index IS NOT NULL) OR "
+            "(action = 'retracted' AND selected_question_option_id IS NULL "
+            "AND selected_option_index IS NULL)",
+            name="ck_challenge_response_history_selection",
+        ),
+        CheckConstraint(
+            "selected_option_index IS NULL OR selected_option_index BETWEEN 0 AND 11",
+            name="ck_challenge_response_history_option_index",
+        ),
+        CheckConstraint(
+            "sequence_epoch >= 0 AND provider_sequence >= 0",
+            name="ck_challenge_response_history_sequence",
+        ),
+        ForeignKeyConstraint(
+            ["challenge_response_id", "challenge_id", "student_id"],
+            [
+                "challenge_responses.id",
+                "challenge_responses.challenge_id",
+                "challenge_responses.student_id",
+            ],
+            name="fk_challenge_response_history_response_participant",
+            ondelete="RESTRICT",
+            onupdate="RESTRICT",
+        ),
+        ForeignKeyConstraint(
+            ["challenge_id", "student_id"],
+            [
+                "challenge_participants.challenge_id",
+                "challenge_participants.student_id",
+            ],
+            name="fk_challenge_response_history_participant",
+            ondelete="RESTRICT",
+            onupdate="RESTRICT",
+        ),
+        Index(
+            "ix_challenge_response_history_participant_time",
+            "challenge_id",
+            "student_id",
+            "recorded_at",
+            "id",
+        ),
+    )
+
+    id: Mapped[UUID] = mapped_column(
+        Uuid(as_uuid=True), primary_key=True, server_default=text("gen_random_uuid()")
+    )
+    challenge_response_id: Mapped[UUID] = mapped_column(
+        Uuid(as_uuid=True), nullable=False
+    )
+    challenge_id: Mapped[UUID] = mapped_column(Uuid(as_uuid=True), nullable=False)
+    student_id: Mapped[UUID] = mapped_column(Uuid(as_uuid=True), nullable=False)
+    inbound_update_id: Mapped[UUID] = mapped_column(
+        ForeignKey(
+            "messaging_inbound_updates.id",
+            name="fk_challenge_response_history_inbound_update",
+            ondelete="RESTRICT",
+            onupdate="RESTRICT",
+        ),
+        nullable=False,
+    )
+    external_identity_id: Mapped[UUID] = mapped_column(
+        ForeignKey(
+            "student_external_identities.id",
+            name="fk_challenge_response_history_external_identity",
+            ondelete="RESTRICT",
+            onupdate="RESTRICT",
+        ),
+        nullable=False,
+    )
+    provider_poll_association_id: Mapped[UUID] = mapped_column(
+        ForeignKey(
+            "provider_poll_associations.id",
+            name="fk_challenge_response_history_poll_association",
+            ondelete="RESTRICT",
+            onupdate="RESTRICT",
+        ),
+        nullable=False,
+    )
+    action: Mapped[str] = mapped_column(Text, nullable=False)
+    selected_option_index: Mapped[int | None] = mapped_column(SmallInteger)
+    selected_question_option_id: Mapped[UUID | None] = mapped_column(
+        ForeignKey(
+            "question_options.id",
+            name="fk_challenge_response_history_question_option",
+            ondelete="RESTRICT",
+            onupdate="RESTRICT",
+        )
+    )
+    sequence_epoch: Mapped[int] = mapped_column(Integer, nullable=False)
+    provider_sequence: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    received_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False
+    )
+    recorded_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=func.clock_timestamp()
     )
