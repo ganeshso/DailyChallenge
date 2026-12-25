@@ -342,6 +342,202 @@ def test_missing_association_is_quarantined_with_receipt_retained(
     assert inbox.last_error_code == "poll_association_unresolved"
 
 
+def test_answer_waits_for_in_flight_publication_then_resolves_after_finalization(
+    integration_session: Session, profile_identity: UUID
+) -> None:
+    challenge, _, inbox, first_option, second_option = _make_scenario(
+        integration_session, profile_identity, with_association=False
+    )
+    publication = integration_session.scalar(
+        select(MessageOutbox).where(
+            MessageOutbox.challenge_id == challenge.id,
+            MessageOutbox.event_type == "challenge_published",
+        )
+    )
+    stored_reference = publication.provider_reference
+    publication.delivery_status = "processing"
+    publication.claimed_at = publication.sent_at
+    publication.sent_at = None
+    publication.provider_reference = None
+    integration_session.flush()
+    original_received_at = inbox.received_at
+    original_payload = dict(inbox.normalized_payload)
+
+    deferred = _resolve(integration_session, inbox)
+
+    now = integration_session.scalar(select(func.clock_timestamp()))
+    assert deferred.disposition == "deferred"
+    assert inbox.status == "pending"
+    assert inbox.available_at > now
+    assert inbox.received_at == original_received_at
+    assert inbox.normalized_payload == original_payload
+    assert inbox.last_error_code == "poll_publication_pending"
+
+    _apply_success_in_session(
+        integration_session,
+        publication,
+        PublishPollResult(
+            poll_reference=stored_reference,
+            provider="telegram",
+            provider_account_id=_ACCOUNT_ID,
+            provider_poll_id=inbox.normalized_payload["poll_id"],
+            provider_chat_id=str(
+                integration_session.scalar(
+                    select(TelegramGroupMapping.telegram_chat_id).where(
+                        TelegramGroupMapping.learning_group_id
+                        == challenge.learning_group_id
+                    )
+                )
+            ),
+            provider_message_id="71",
+            option_id_order=(first_option, second_option),
+            provider_option_id_map={
+                "stable-first": first_option,
+                "stable-second": second_option,
+            },
+        ),
+    )
+    integration_session.flush()
+
+    now = integration_session.scalar(select(func.clock_timestamp()))
+    inbox.status = "processing"
+    inbox.attempt_count += 1
+    inbox.available_at = now
+    inbox.claimed_at = now
+    inbox.lease_expires_at = now + timedelta(minutes=5)
+    inbox.processed_at = None
+    inbox.claim_token = uuid4()
+    integration_session.flush()
+    resolved = _resolve(integration_session, inbox)
+
+    assert resolved.disposition == "intent_ready"
+    assert resolved.intent is not None
+    assert resolved.intent.challenge_id == challenge.id
+    assert inbox.received_at == original_received_at
+    assert inbox.normalized_payload == original_payload
+
+
+def test_association_retry_exhaustion_quarantines_receipt_with_payload(
+    integration_session: Session, profile_identity: UUID
+) -> None:
+    challenge, _, inbox, _, _ = _make_scenario(
+        integration_session, profile_identity, with_association=False
+    )
+    publication = integration_session.scalar(
+        select(MessageOutbox).where(
+            MessageOutbox.challenge_id == challenge.id,
+            MessageOutbox.event_type == "challenge_published",
+        )
+    )
+    publication.delivery_status = "processing"
+    publication.claimed_at = publication.sent_at
+    publication.sent_at = None
+    publication.provider_reference = None
+    inbox.attempt_count = 5
+    integration_session.flush()
+    original_received_at = inbox.received_at
+    original_payload = dict(inbox.normalized_payload)
+
+    resolution = _resolve(integration_session, inbox)
+
+    assert resolution.disposition == "quarantined"
+    assert inbox.status == "quarantined"
+    assert inbox.received_at == original_received_at
+    assert inbox.normalized_payload == original_payload
+    assert inbox.last_error_code == "poll_association_unresolved"
+
+
+@pytest.mark.parametrize(
+    ("reference_kind", "expected_error"),
+    [
+        ("malformed", "poll_reference_invalid"),
+        ("challenge", "poll_reference_invalid"),
+        ("bot", "poll_reference_mismatch"),
+        ("poll", "poll_reference_mismatch"),
+        ("chat", "poll_reference_mismatch"),
+        ("message", "poll_reference_mismatch"),
+    ],
+)
+def test_stored_publication_reference_must_match_poll_association(
+    integration_session: Session,
+    profile_identity: UUID,
+    reference_kind: str,
+    expected_error: str,
+) -> None:
+    challenge, _, inbox, _, _ = _make_scenario(integration_session, profile_identity)
+    publication = integration_session.scalar(
+        select(MessageOutbox).where(
+            MessageOutbox.challenge_id == challenge.id,
+            MessageOutbox.event_type == "challenge_published",
+        )
+    )
+    association = integration_session.scalar(
+        select(ProviderPollAssociation).where(
+            ProviderPollAssociation.publication_outbox_id == publication.id
+        )
+    )
+    if reference_kind == "malformed":
+        publication.provider_reference = "telegram-poll:v1:malformed"
+    else:
+        reference = _PollReference(
+            bot_id=int(association.provider_account_id),
+            chat_id=int(association.provider_chat_id),
+            challenge_id=challenge.id,
+            message_id=int(association.provider_message_id),
+            poll_id=association.provider_poll_id,
+        )
+        if reference_kind == "challenge":
+            reference = _PollReference(
+                reference.bot_id,
+                reference.chat_id,
+                uuid4(),
+                reference.message_id,
+                reference.poll_id,
+            )
+        elif reference_kind == "bot":
+            reference = _PollReference(
+                reference.bot_id + 1,
+                reference.chat_id,
+                reference.challenge_id,
+                reference.message_id,
+                reference.poll_id,
+            )
+        elif reference_kind == "poll":
+            reference = _PollReference(
+                reference.bot_id,
+                reference.chat_id,
+                reference.challenge_id,
+                reference.message_id,
+                f"{reference.poll_id}-mismatch",
+            )
+        elif reference_kind == "chat":
+            reference = _PollReference(
+                reference.bot_id,
+                reference.chat_id + 1,
+                reference.challenge_id,
+                reference.message_id,
+                reference.poll_id,
+            )
+        elif reference_kind == "message":
+            reference = _PollReference(
+                reference.bot_id,
+                reference.chat_id,
+                reference.challenge_id,
+                reference.message_id + 1,
+                reference.poll_id,
+            )
+        publication.provider_reference = _encode_reference(reference)
+
+    integration_session.flush()
+    resolution = _resolve(integration_session, inbox)
+
+    assert resolution.disposition == "quarantined"
+    assert resolution.intent is None
+    assert inbox.status == "quarantined"
+    assert inbox.normalized_payload is not None
+    assert inbox.last_error_code == expected_error
+
+
 def test_malformed_publication_reference_is_failed_without_retry(
     integration_session: Session, profile_identity: UUID
 ) -> None:

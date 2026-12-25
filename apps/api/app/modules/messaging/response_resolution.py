@@ -6,12 +6,13 @@ from typing import Literal
 from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
-from sqlalchemy import func, or_, select
+from sqlalchemy import exists, func, or_, select
 from sqlalchemy.orm import Session, sessionmaker
 
 from app.core.config import Settings
 from app.modules.challenges.models import Challenge, ChallengeParticipant
 from app.modules.groups.models import LearningGroup
+from app.modules.messaging.errors import MessagingProviderError
 from app.modules.messaging.identity_models import StudentExternalIdentity
 from app.modules.messaging.inbound_repository import (
     PROVIDER_TELEGRAM,
@@ -24,10 +25,14 @@ from app.modules.messaging.models import (
     MessagingInboundUpdate,
     ProviderPollAssociation,
 )
+from app.modules.messaging.providers.telegram import validate_poll_reference
 from app.modules.questions.models import Question, QuestionOption
 from app.modules.students.models import Student
 
 RESPONSE_INTENT_DEFERRED = "response_intent_deferred_to_dc68"
+ASSOCIATION_RETRY_LIMIT = 5
+ASSOCIATION_RETRY_BASE_SECONDS = 15
+ASSOCIATION_RETRY_MAX_SECONDS = 120
 
 
 class ValidatedResponseIntent(BaseModel):
@@ -72,14 +77,19 @@ class PollAnswerResolution:
     """Safe one-shot result; valid intents leave the inbox unresolved for DC-68."""
 
     claim_owned: bool
-    disposition: Literal["intent_ready", "rejected", "quarantined", "claim_lost"]
+    disposition: Literal[
+        "intent_ready", "deferred", "rejected", "quarantined", "claim_lost"
+    ]
     intent: ValidatedResponseIntent | None = None
 
 
 class _ResolutionFailure(Exception):
-    def __init__(self, code: str, *, quarantine: bool = False) -> None:
+    def __init__(
+        self, code: str, *, quarantine: bool = False, retryable: bool = False
+    ) -> None:
         self.code = code
         self.quarantine = quarantine
+        self.retryable = retryable
 
 
 def resolve_poll_answer_claim(
@@ -115,6 +125,12 @@ def resolve_poll_answer_in_session(
     try:
         intent = _build_intent(session, settings, inbox)
     except _ResolutionFailure as failure:
+        if failure.retryable:
+            if inbox.attempt_count >= ASSOCIATION_RETRY_LIMIT:
+                _finish_inbox(inbox, "poll_association_unresolved", quarantine=True)
+                return PollAnswerResolution(True, "quarantined")
+            _defer_inbox(inbox, failure.code)
+            return PollAnswerResolution(True, "deferred")
         _finish_inbox(inbox, failure.code, quarantine=failure.quarantine)
         disposition = "quarantined" if failure.quarantine else "rejected"
         return PollAnswerResolution(True, disposition)
@@ -171,17 +187,36 @@ def _build_intent(
     ):
         raise _ResolutionFailure("poll_payload_invalid")
 
+    association_id = (
+        select(ProviderPollAssociation.id)
+        .where(
+            ProviderPollAssociation.provider == inbox.provider,
+            ProviderPollAssociation.provider_account_id == inbox.provider_account_id,
+            ProviderPollAssociation.provider_poll_id == poll_id,
+        )
+        .limit(1)
+        .scalar_subquery()
+    )
+    publication_in_flight = exists(
+        select(MessageOutbox.id).where(
+            MessageOutbox.event_type == "challenge_published",
+            MessageOutbox.delivery_status == "processing",
+        )
+    )
+    association_id, publication_may_finalize = session.execute(
+        select(association_id, publication_in_flight)
+    ).one()
+    if association_id is None:
+        if publication_may_finalize:
+            raise _ResolutionFailure("poll_publication_pending", retryable=True)
+        raise _ResolutionFailure("poll_association_unresolved", quarantine=True)
     associations = session.execute(
         select(ProviderPollAssociation, MessageOutbox)
         .join(
             MessageOutbox,
             MessageOutbox.id == ProviderPollAssociation.publication_outbox_id,
         )
-        .where(
-            ProviderPollAssociation.provider == inbox.provider,
-            ProviderPollAssociation.provider_account_id == inbox.provider_account_id,
-            ProviderPollAssociation.provider_poll_id == poll_id,
-        )
+        .where(ProviderPollAssociation.id == association_id)
     ).all()
     if len(associations) != 1:
         raise _ResolutionFailure("poll_association_unresolved", quarantine=True)
@@ -192,6 +227,20 @@ def _build_intent(
         or not publication.provider_reference
     ):
         raise _ResolutionFailure("poll_association_unresolved", quarantine=True)
+
+    try:
+        reference = validate_poll_reference(
+            publication.provider_reference, publication.challenge_id
+        )
+    except MessagingProviderError:
+        raise _ResolutionFailure("poll_reference_invalid", quarantine=True) from None
+    if (
+        str(reference.bot_id) != association.provider_account_id
+        or reference.poll_id != association.provider_poll_id
+        or str(reference.chat_id) != association.provider_chat_id
+        or str(reference.message_id) != association.provider_message_id
+    ):
+        raise _ResolutionFailure("poll_reference_mismatch", quarantine=True)
 
     challenge_hint = session.get(Challenge, publication.challenge_id)
     if challenge_hint is None:
@@ -377,3 +426,20 @@ def _finish_inbox(
     inbox.last_error_code = error_code
     if not quarantine:
         inbox.normalized_payload = None
+
+
+def _defer_inbox(inbox: MessagingInboundUpdate, error_code: str) -> None:
+    """Return a receipt to bounded retry without changing its payload or time."""
+    delay_seconds = min(
+        ASSOCIATION_RETRY_BASE_SECONDS * 2 ** min(max(inbox.attempt_count - 1, 0), 3),
+        ASSOCIATION_RETRY_MAX_SECONDS,
+    )
+    inbox.status = "pending"
+    inbox.claimed_at = None
+    inbox.lease_expires_at = None
+    inbox.claim_token = None
+    inbox.processed_at = None
+    inbox.available_at = func.clock_timestamp() + func.make_interval(
+        0, 0, 0, 0, 0, 0, delay_seconds
+    )
+    inbox.last_error_code = error_code
