@@ -6,7 +6,7 @@ This document distinguishes implemented core tables from proposed designs. DC-34
 
 The entity relationship diagram is in [Database ERD](05-Database-ERD.md). Table names below use `snake_case` and are intended for the `public` schema, except for the Supabase-managed `auth.users` reference.
 
-DC-65 adds `messaging_inbound_updates` in revision `0012_messaging_inbound_updates`. The other five approved ADR-011 entities remain proposed.
+DC-65 adds `messaging_inbound_updates` in revision `0012_messaging_inbound_updates`. DC-66 adds `student_external_identities` and `student_identity_link_requests` in revision `0013_student_identity_linking`, with lifecycle guards in `0014_identity_lifecycle`. Poll association and response tables remain proposed.
 
 ## Shared conventions
 
@@ -370,11 +370,11 @@ Teachers may identify a destination and add the bot, but only an authenticated A
 
 Mapping changes take the learning-group lock before the mapping and outbox locks. Reject a chat-ID change or deactivation while that group's publication event is pending, processing, or has an unresolved ambiguous outcome. Dispatcher preflight uses the same group-first ordering and snapshots the mapping before commit. Once a poll is sent, later closure uses the persisted provider reference for the original Telegram chat, never the group's current mapping. Registration status or mapping changes must not rewrite historical poll references.
 
-## DC-64 proposed inbound response schema (not implemented)
+## DC-64 inbound response schema (partially implemented)
 
-The six entities below are a design proposal in [ADR-011](decisions/ADR-011-secure-inbound-responses-and-student-identity-linking.md). They are not SQLAlchemy models or database objects. The overlay ERD is in [Database ERD](05-Database-ERD.md). Every table is API-owned, has RLS enabled with no browser policies, and revokes direct `PUBLIC`, `anon`, and `authenticated` grants. Only the trusted API principal may access it. All FKs use `ON UPDATE RESTRICT`; deletes are restricted unless a later approved retention operation explicitly purges terminal records.
+The six entities below follow the approved design in [ADR-011](decisions/ADR-011-secure-inbound-responses-and-student-identity-linking.md). DC-65 implements the inbox; DC-66 implements the two identity tables; poll association and response tables remain proposed. The overlay ERD is in [Database ERD](05-Database-ERD.md). Every implemented table is API-owned, has RLS enabled with no browser policies, and revokes direct `PUBLIC`, `anon`, and `authenticated` grants. Only the trusted API principal may access it. All FKs use `ON UPDATE RESTRICT`; deletes are restricted unless a later approved retention operation explicitly purges terminal records.
 
-### `student_external_identities` (proposed)
+### `student_external_identities` (implemented DC-66, revision `0013_student_identity_linking`)
 
 One verified external account link per provider account and internal student. Telegram IDs are stored as canonical decimal text; no usernames or profile names are stored.
 
@@ -391,9 +391,9 @@ One verified external account link per provider account and internal student. Te
 | `revoked_by_user_profile_id` | `uuid` | Yes | FK `user_profiles(id)` `ON DELETE RESTRICT` |
 | `created_at` | `timestamptz` | No | `now()` |
 
-Checks bind active rows to null revocation fields and revoked rows to both revocation fields. Partial unique indexes enforce one active `(provider, provider_account_id, provider_user_id)` identity and one active identity per `(provider, provider_account_id, student_id)`. A unique composite key `(id, student_id, provider, provider_account_id)` allows the consumed-request FK to prove that its resulting identity belongs to the same student and provider account. A database guard and service check prohibit ever assigning a provider identity to a different student in the POC, including after revocation; a same-student relink requires fresh proof and a new row. `ix_student_external_identities_student_status` supports staff revocation and history lookup. Link rows are never reassigned or hard-deleted.
+Checks bind active rows to null revocation fields and revoked rows to both revocation fields. Partial unique indexes enforce one active `(provider, provider_account_id, provider_user_id)` identity and one active identity per `(provider, provider_account_id, student_id)`. A unique composite key `(id, student_id, provider, provider_account_id)` allows the consumed-request FK to prove that its resulting identity belongs to the same student and provider account. A database guard and service check prohibit ever assigning a provider identity to a different student in the POC, including after revocation; a same-student relink requires fresh proof and a new row. Revision `0014_identity_lifecycle` prevents identity reassignment and reopening a revoked row. `ix_student_external_identities_student_status` supports staff revocation and history lookup. Link rows are never reassigned or hard-deleted.
 
-### `student_identity_link_requests` (proposed)
+### `student_identity_link_requests` (implemented DC-66, revision `0013_student_identity_linking`)
 
 Single-use, short-lived proof that an Admin authorized a student link. The credential is a keyed digest only.
 
@@ -414,9 +414,9 @@ Single-use, short-lived proof that an Admin authorized a student link. The crede
 | `revoked_at` | `timestamptz` | Yes | Set when status becomes revoked, including Admin supersession |
 | `created_at` | `timestamptz` | No | `now()` |
 
-Checks enforce status/lifecycle field combinations, expiry after creation, and a maximum of five attempts per request. The approved provider-user limit is five attempts in any 15-minute window and is counted using the separate keyed HMAC pseudonym in the inbound table. A partial unique index permits one pending request per `(provider, provider_account_id, student_id)`; a unique digest index supports constant-time HMAC comparison after lookup. `consumed_identity_id` is also unique, and together with `(student_id, provider, provider_account_id)` forms a composite FK to the identity's matching composite unique key. `ix_student_identity_link_requests_expiry` on `(status, expires_at)` supports cleanup and expiry checks. Supersession uses existing status `revoked` with actor/time metadata. Identity creation requires current status `pending` at consume time, in addition to a proof received within its lifetime; revoked, superseded, attempt-locked, consumed, and terminally expired requests cannot create/restore identity regardless of proof receipt time. Terminal transitions are one-way; consumed or revoked requests cannot return to pending. The Admin authorization decision is checked on every issue/revoke operation, not encoded as a caller-supplied role.
+Checks enforce status/lifecycle field combinations, expiry after creation, and a maximum of five attempts per request. The approved provider-user limit is five attempts in any 15-minute window and is counted using the separate keyed HMAC pseudonym in the inbound table. A partial unique index permits one pending request per `(provider, provider_account_id, student_id)`; a unique digest index supports constant-time HMAC comparison after lookup. `consumed_identity_id` is also unique, and together with `(student_id, provider, provider_account_id)` forms a composite FK to the identity's matching composite unique key. `ix_student_identity_link_requests_expiry` on `(status, expires_at)` supports cleanup and expiry checks. Supersession uses existing status `revoked` with actor/time metadata. Identity creation requires current status `pending` at consume time, in addition to a proof received within its lifetime; revoked, superseded, attempt-locked, consumed, and terminally expired requests cannot create/restore identity regardless of proof receipt time. Revision `0014_identity_lifecycle` makes terminal transitions one-way. The Admin authorization decision is checked on every issue/revoke operation, not encoded as a caller-supplied role.
 
-### `provider_poll_associations` (proposed)
+### `provider_poll_associations` (proposed; DC-67)
 
 Normalized, indexed poll lookup created atomically with successful publication result persistence. It is one-to-one with the sent publication event, and does not replace `message_outbox.provider_reference`.
 

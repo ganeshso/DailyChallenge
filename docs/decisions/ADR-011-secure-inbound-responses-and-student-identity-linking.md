@@ -1,6 +1,6 @@
 # ADR-011: Secure Inbound Responses and Student Identity Linking
 
-- Status: **Accepted** — design and POC policies approved; DC-65 implements the durable inbox and webhook intake only
+- Status: **Accepted** — design and POC policies approved; DC-65 and DC-66 implement webhook intake, identity linking, and revocation
 - Date: 2026-12-24
 - Depends on: [ADR-002](ADR-002-messaging-abstraction.md), [ADR-005](ADR-005-core-domain-data-model.md), [ADR-006](ADR-006-profile-role-assignments.md), [ADR-008](ADR-008-postgresql-integration-tests.md), [ADR-009](ADR-009-challenge-lifecycle-and-outbox.md), [ADR-010](ADR-010-telegram-integration-and-external-identity-mapping.md)
 
@@ -12,9 +12,9 @@ The design must accept inbound updates durably without adding a scheduler, worke
 
 ## Decision accepted
 
-The approved architecture has six API-owned tables: `student_external_identities`, `student_identity_link_requests`, `provider_poll_associations`, `messaging_inbound_updates`, `challenge_responses`, and `challenge_response_history`. DC-65 implements only `messaging_inbound_updates` in revision `0012_messaging_inbound_updates`; the other five remain proposed for their Jira-aligned stories. Their columns and constraints are in [Database Design](../04-Database-Design.md), and their relationships are in [Database ERD](../05-Database-ERD.md).
+The approved architecture has six API-owned tables: `student_external_identities`, `student_identity_link_requests`, `provider_poll_associations`, `messaging_inbound_updates`, `challenge_responses`, and `challenge_response_history`. DC-65 implements `messaging_inbound_updates` in revision `0012_messaging_inbound_updates`. DC-66 implements `student_external_identities` and `student_identity_link_requests` in revision `0013_student_identity_linking`, with one-way lifecycle guards in `0014_identity_lifecycle`; poll association and response tables remain proposed for their Jira-aligned stories. Their columns and constraints are in [Database Design](../04-Database-Design.md), and their relationships are in [Database ERD](../05-Database-ERD.md).
 
-All six tables are designed for RLS with no browser policies and revoked direct `PUBLIC`, `anon`, and `authenticated` privileges. The trusted FastAPI database principal performs all reads and writes. The implemented inbox follows these controls; the other five tables remain proposals.
+All six tables are designed for RLS with no browser policies and revoked direct `PUBLIC`, `anon`, and `authenticated` privileges. The trusted FastAPI database principal performs all reads and writes. The inbox and identity tables follow these controls; poll association and response tables remain proposals.
 
 ### 1. Student external identity
 
@@ -122,8 +122,8 @@ Telegram exposes non-anonymous voter selections to group members, so disclose th
 
 ## Consequences and future story boundaries
 
-- DC-64 defines the design only. It does not create tables, routes, secrets, webhook settings, tests, workers, or migrations.
-- Jira-aligned proposed story boundaries are: DC-65 webhook intake and durable deduplication; DC-66 identity linking and revocation; DC-67 poll association and participant resolution; DC-68 response persistence, history, and evaluation; DC-69 end-to-end inbound validation. These are boundary descriptions only, not new scope. No threshold evaluation or explanation delivery is included in these stories.
+- DC-64 defined the approved design. DC-65 and DC-66 implement the durable webhook inbox, private identity proof flow, and Admin identity routes. No worker or scheduler is added.
+- Jira-aligned story boundaries are: DC-65 webhook intake and durable deduplication; DC-66 identity linking and revocation; DC-67 poll association and participant resolution; DC-68 response persistence, history, and evaluation; DC-69 end-to-end inbound validation. No threshold evaluation or explanation delivery is included in DC-66.
 - Real Telegram webhook validation requires a public HTTPS endpoint and approved setWebhook operation; neither is performed in DC-64. No public tunnel is proposed for local validation.
 - Database-only inbound processing is safely repeatable; ambiguous outbound delivery remains governed by ADR-009 and operator reconciliation.
 

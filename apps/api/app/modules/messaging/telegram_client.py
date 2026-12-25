@@ -28,9 +28,10 @@ _MAX_RESPONSE_BYTES = 64 * 1024
 
 @dataclass(frozen=True)
 class TelegramConnectivityResult:
-    """Minimum sanitized result returned by the explicit getMe check."""
+    """Verified bot identifiers returned by the explicit getMe check."""
 
     bot_id: int
+    username: str
 
 
 @dataclass(frozen=True)
@@ -134,7 +135,12 @@ class TelegramBotClient:
             or result.get("is_bot") is not True
         ):
             raise MessagingProviderError(MessagingErrorCode.PERMANENT_FAILURE)
-        return TelegramConnectivityResult(bot_id=bot_id)
+        username = result.get("username")
+        if not isinstance(username, str) or not re.fullmatch(
+            r"[A-Za-z0-9_]{5,32}", username
+        ):
+            raise MessagingProviderError(MessagingErrorCode.PERMANENT_FAILURE)
+        return TelegramConnectivityResult(bot_id=bot_id, username=username)
 
     def ensure_configured(self) -> None:
         """Reject disabled or malformed local configuration before database I/O."""

@@ -39,6 +39,7 @@ class Settings(BaseSettings):
     # Telegram inbound webhook. Secrets are separate from the Bot API token.
     telegram_webhook_enabled: bool = False
     telegram_webhook_bot_id: int | None = Field(default=None, ge=1, le=2**63 - 1)
+    telegram_bot_username: str | None = None
     telegram_webhook_secret_current: SecretStr | None = None
     telegram_webhook_secret_previous: SecretStr | None = None
     telegram_webhook_secret_previous_expires_at: datetime | None = None
@@ -91,6 +92,17 @@ class Settings(BaseSettings):
         if not re.fullmatch(r"[A-Za-z0-9._-]{1,32}", version):
             raise ValueError("Telegram link-token pepper version is invalid.")
         return version
+
+    @field_validator("telegram_bot_username")
+    @classmethod
+    def validate_telegram_bot_username(cls, value: str | None) -> str | None:
+        """Validate the trusted bot username used to build private deep links."""
+        if value is None:
+            return None
+        username = value.removeprefix("@").strip()
+        if not re.fullmatch(r"[A-Za-z0-9_]{5,32}", username):
+            raise ValueError("Telegram bot username is invalid.")
+        return username
 
     @model_validator(mode="after")
     def validate_webhook_rotation(self) -> "Settings":

@@ -14,7 +14,7 @@ From `apps/api`, place the token in the private ignored `.env` file and set `DAI
 uv run python -m app.modules.messaging.telegram_check
 ```
 
-Success prints only `Telegram connectivity verified (bot id: 123456789).` A controlled failure prints a sanitized code such as `Telegram connectivity failed: configuration_error.` and exits nonzero. To disable the integration, set `DAILY_CHALLENGE_TELEGRAM_ENABLED=false`; then even a configured token cannot trigger a request. Missing, blank, or malformed credentials fail before network I/O. The command is never run at startup or from ordinary tests. Mocked tests do not contact Telegram; no live validation is claimed for this story.
+Success prints the bot ID and username returned by `getMe`, for example `Telegram connectivity verified (bot id: 123456789, username: example_bot).` A controlled failure prints a sanitized code such as `Telegram connectivity failed: configuration_error.` and exits nonzero. To disable the integration, set `DAILY_CHALLENGE_TELEGRAM_ENABLED=false`; then even a configured token cannot trigger a request. Missing, blank, or malformed credentials fail before network I/O. The command is never run at startup or from ordinary tests. Mocked tests do not contact Telegram; no live validation is claimed for this story.
 
 ## Proposed component boundary
 
@@ -58,6 +58,8 @@ app/modules/telegram_groups/
 The concrete package names and endpoints belong to implementation stories. Telegram types must not leak into `modules/challenges` or student API schemas.
 
 ## Bot configuration and connectivity
+
+DC-66 link issuance also requires `DAILY_CHALLENGE_TELEGRAM_BOT_USERNAME`, configured server-side from the trusted bot account (without the `@`). Together with `DAILY_CHALLENGE_TELEGRAM_WEBHOOK_BOT_ID`, it scopes the deep-link destination to the same configured bot. Link issuance makes no Telegram API call. Keep the HMAC pepper and its version stable while pending 15-minute credentials can still be used; after changing the version, old requests fail closed and an Admin must issue a fresh link.
 
 DC-59 implements these Pydantic settings in `app.core.config`:
 
