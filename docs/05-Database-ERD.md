@@ -1,6 +1,6 @@
 # Core Domain Database ERD
 
-This diagram shows implemented application tables, including DC-53 challenges, DC-55 participant snapshots, the DC-57 outbox, and the DC-60 Telegram group mapping. `CHALLENGES` is implemented in revision `0007_challenges`; `CHALLENGE_PARTICIPANTS` in `0008_challenge_participants`; `MESSAGE_OUTBOX` in `0009_message_outbox` with provider-reference checks in `0010_outbox_refs`; `TELEGRAM_GROUP_MAPPINGS` in `0011_telegram_group_mappings`. `auth_users` represents the externally managed Supabase `auth.users` table. Column types and constraints are detailed in [Database Design](04-Database-Design.md).
+This diagram shows implemented application tables, including DC-53 challenges, DC-55 participant snapshots, the DC-57 outbox, the DC-60 Telegram group mapping, and the DC-65 inbound inbox. `CHALLENGES` is implemented in revision `0007_challenges`; `CHALLENGE_PARTICIPANTS` in `0008_challenge_participants`; `MESSAGE_OUTBOX` in `0009_message_outbox` with provider-reference checks in `0010_outbox_refs`; `TELEGRAM_GROUP_MAPPINGS` in `0011_telegram_group_mappings`; `MESSAGING_INBOUND_UPDATES` in `0012_messaging_inbound_updates`. `auth_users` represents the externally managed Supabase `auth.users` table. Column types and constraints are detailed in [Database Design](04-Database-Design.md).
 
 ```mermaid
 erDiagram
@@ -166,6 +166,26 @@ erDiagram
         timestamptz created_at
         timestamptz updated_at
     }
+    MESSAGING_INBOUND_UPDATES {
+        uuid id PK
+        text provider
+        text provider_account_id
+        text provider_update_id
+        bigint provider_sequence
+        integer sequence_epoch
+        text event_kind
+        jsonb normalized_payload
+        bytea rate_limit_subject_digest
+        text status
+        integer attempt_count
+        timestamptz received_at
+        timestamptz available_at
+        timestamptz claimed_at
+        timestamptz lease_expires_at
+        uuid claim_token
+        timestamptz processed_at
+        text last_error_code
+    }
 ```
 
 ## Diagram notes
@@ -189,9 +209,9 @@ The [original core-domain SVG](images/daily_challenge_core_domain_erd.svg) preda
 
 The Mermaid diagram below provides an editable representation of the same model.
 
-## DC-64 proposed inbound response overlay (not implemented)
+## DC-64 inbound response architecture overlay
 
-This overlay references existing `students`, `user_profiles`, `challenge_participants`, `question_options`, and `message_outbox`. Blue entities are proposed only; gray entities are implemented. The response-to-participant relationship uses the exact composite `(challenge_id, student_id)` key, so an ineligible student cannot be represented. The poll association references the original sent publication event, not the current group mapping. Detailed keys, checks, indexes, retention, and RLS are in [Database Design](04-Database-Design.md#dc-64-proposed-inbound-response-schema-not-implemented) and [ADR-011](decisions/ADR-011-secure-inbound-responses-and-student-identity-linking.md).
+This approved architecture overlay references existing `students`, `user_profiles`, `challenge_participants`, `question_options`, and `message_outbox`. In the SVG, `messaging_inbound_updates` is now implemented by DC-65; the other five ADR-011 entities remain proposed. The response-to-participant relationship uses the exact composite `(challenge_id, student_id)` key, so an ineligible student cannot be represented. The poll association references the original sent publication event, not the current group mapping. Detailed keys, checks, indexes, retention, and RLS are in [Database Design](04-Database-Design.md#dc-64-proposed-inbound-response-schema-not-implemented) and [ADR-011](decisions/ADR-011-secure-inbound-responses-and-student-identity-linking.md).
 
 ![DC-64 proposed inbound response and identity ERD](images/dc64-proposed-inbound-response-erd.svg)
 
@@ -299,4 +319,4 @@ erDiagram
     }
 ```
 
-The visual overlay is intentionally separate from the implemented core ERD above. No DC-64 migration or SQLAlchemy model exists.
+The visual overlay below shows five ADR-011 entities that remain proposed after DC-65. `messaging_inbound_updates` is implemented in the core diagram above and is omitted here to avoid presenting it as proposed.

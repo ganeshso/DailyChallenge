@@ -5,12 +5,14 @@ from uuid import UUID
 
 from sqlalchemy import (
     JSON,
+    BigInteger,
     CheckConstraint,
     DateTime,
     FetchedValue,
     ForeignKey,
     Index,
     Integer,
+    LargeBinary,
     PrimaryKeyConstraint,
     Text,
     UniqueConstraint,
@@ -102,6 +104,131 @@ class MessageOutbox(Base):
     sent_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     provider_reference: Mapped[str | None] = mapped_column(Text)
     last_error: Mapped[str | None] = mapped_column(Text)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        server_default=func.now(),
+        server_onupdate=FetchedValue(),
+    )
+
+
+class MessagingInboundUpdate(Base):
+    """Durable, normalized provider inbox row and deduplication tombstone."""
+
+    __tablename__ = "messaging_inbound_updates"
+    __table_args__ = (
+        PrimaryKeyConstraint("id", name="pk_messaging_inbound_updates"),
+        UniqueConstraint(
+            "provider",
+            "provider_account_id",
+            "provider_update_id",
+            name="uq_messaging_inbound_updates_provider_update",
+        ),
+        CheckConstraint(
+            "length(btrim(provider)) > 0 AND "
+            "length(btrim(provider_account_id)) > 0 AND "
+            "length(btrim(provider_update_id)) > 0",
+            name="ck_messaging_inbound_updates_provider_identity",
+        ),
+        CheckConstraint(
+            "provider_sequence IS NULL OR provider_sequence >= 0",
+            name="ck_messaging_inbound_updates_provider_sequence",
+        ),
+        CheckConstraint(
+            "sequence_epoch >= 0",
+            name="ck_messaging_inbound_updates_sequence_epoch",
+        ),
+        CheckConstraint(
+            "event_kind IN ('poll_answer', 'private_identity_start')",
+            name="ck_messaging_inbound_updates_event_kind",
+        ),
+        CheckConstraint(
+            "status IN ('pending', 'processing', 'processed', 'rejected', "
+            "'quarantined')",
+            name="ck_messaging_inbound_updates_status",
+        ),
+        CheckConstraint(
+            "attempt_count >= 0",
+            name="ck_messaging_inbound_updates_attempt_count",
+        ),
+        CheckConstraint(
+            "(status = 'processing' AND claim_token IS NOT NULL "
+            "AND claimed_at IS NOT NULL AND lease_expires_at IS NOT NULL "
+            "AND processed_at IS NULL) OR "
+            "(status <> 'processing' AND claim_token IS NULL "
+            "AND claimed_at IS NULL AND lease_expires_at IS NULL "
+            "AND ((status IN ('pending') AND processed_at IS NULL) OR "
+            "(status IN ('processed', 'rejected', 'quarantined') "
+            "AND processed_at IS NOT NULL)))",
+            name="ck_messaging_inbound_updates_lifecycle",
+        ),
+        Index(
+            "ix_messaging_inbound_updates_due",
+            "available_at",
+            "received_at",
+            postgresql_where=text("status IN ('pending', 'processing')"),
+        ),
+        Index(
+            "ix_messaging_inbound_updates_account_received",
+            "provider",
+            "provider_account_id",
+            "received_at",
+        ),
+        Index(
+            "ix_messaging_inbound_updates_rate_subject_time",
+            "provider",
+            "provider_account_id",
+            "rate_limit_subject_digest",
+            "received_at",
+            postgresql_where=text("rate_limit_subject_digest IS NOT NULL"),
+        ),
+        Index(
+            "ix_messaging_inbound_updates_sequence_ambiguity",
+            "provider",
+            "provider_account_id",
+            postgresql_where=text("last_error_code = 'sequence_boundary_ambiguous'"),
+        ),
+    )
+
+    id: Mapped[UUID] = mapped_column(
+        Uuid(as_uuid=True), primary_key=True, server_default=text("gen_random_uuid()")
+    )
+    provider: Mapped[str] = mapped_column(Text, nullable=False)
+    provider_account_id: Mapped[str] = mapped_column(Text, nullable=False)
+    provider_update_id: Mapped[str] = mapped_column(Text, nullable=False)
+    provider_sequence: Mapped[int | None] = mapped_column(BigInteger)
+    sequence_epoch: Mapped[int] = mapped_column(
+        Integer, nullable=False, server_default=text("0")
+    )
+    event_kind: Mapped[str] = mapped_column(Text, nullable=False)
+    normalized_payload: Mapped[dict[str, object] | None] = mapped_column(
+        JSON().with_variant(JSONB, "postgresql")
+    )
+    rate_limit_subject_digest: Mapped[bytes | None] = mapped_column(LargeBinary)
+    status: Mapped[str] = mapped_column(
+        Text, nullable=False, server_default=text("'pending'")
+    )
+    attempt_count: Mapped[int] = mapped_column(
+        Integer, nullable=False, server_default=text("0")
+    )
+    received_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        server_default=text("clock_timestamp()"),
+    )
+    available_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        server_default=text("clock_timestamp()"),
+    )
+    claimed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    lease_expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    processed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    claim_token: Mapped[UUID | None] = mapped_column(Uuid(as_uuid=True))
+    last_error_code: Mapped[str | None] = mapped_column(Text)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=func.now()
     )

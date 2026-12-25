@@ -70,7 +70,7 @@ def test_alembic_configuration_has_no_database_url() -> None:
     baseline = script.get_revision("0001_empty_baseline")
     assert baseline is not None
     assert baseline.down_revision is None
-    assert script.get_heads() == ["0011_telegram_group_mappings"]
+    assert script.get_heads() == ["0012_messaging_inbound_updates"]
     assert script.get_revision("0002_user_profiles").down_revision == baseline.revision
     assert (
         script.get_revision("0003_students_and_classes").down_revision
@@ -107,6 +107,10 @@ def test_alembic_configuration_has_no_database_url() -> None:
         script.get_revision("0011_telegram_group_mappings").down_revision
         == "0010_outbox_refs"
     )
+    assert (
+        script.get_revision("0012_messaging_inbound_updates").down_revision
+        == "0011_telegram_group_mappings"
+    )
 
 
 def test_message_outbox_model_has_approved_identity_and_delivery_fields() -> None:
@@ -140,6 +144,31 @@ def test_message_outbox_model_has_approved_identity_and_delivery_fields() -> Non
         "ck_message_outbox_provider_reference_nonblank",
         "ck_message_outbox_published_sent_reference",
     }
+
+
+def test_inbound_update_model_has_durable_receipt_and_claim_fields() -> None:
+    table = model_registry.metadata.tables["messaging_inbound_updates"]
+    assert {
+        "provider",
+        "provider_account_id",
+        "provider_update_id",
+        "provider_sequence",
+        "sequence_epoch",
+        "event_kind",
+        "normalized_payload",
+        "rate_limit_subject_digest",
+        "received_at",
+        "claim_token",
+        "lease_expires_at",
+        "last_error_code",
+    } <= set(table.c.keys())
+    assert {
+        "uq_messaging_inbound_updates_provider_update",
+        "ck_messaging_inbound_updates_event_kind",
+        "ck_messaging_inbound_updates_lifecycle",
+    } <= {constraint.name for constraint in table.constraints}
+    assert table.c.received_at.server_default is not None
+    assert not table.foreign_keys
 
 
 def test_challenge_model_is_registered_with_approved_constraints() -> None:
@@ -356,8 +385,11 @@ def test_offline_upgrade_and_downgrade_use_application_settings(
         assert "CREATE TABLE telegram_group_mappings" in upgrade_sql
         assert "uq_telegram_group_mappings_telegram_chat" in upgrade_sql
         assert "dc_telegram_group_mappings_update_audit_fields" in upgrade_sql
-        assert upgrade_sql.count("ENABLE ROW LEVEL SECURITY") == 15
-        assert upgrade_sql.count("FROM PUBLIC, anon, authenticated") == 9
+        assert "CREATE TABLE messaging_inbound_updates" in upgrade_sql
+        assert "uq_messaging_inbound_updates_provider_update" in upgrade_sql
+        assert "trg_messaging_inbound_updates_update_audit" in upgrade_sql
+        assert upgrade_sql.count("ENABLE ROW LEVEL SECURITY") == 16
+        assert upgrade_sql.count("FROM PUBLIC, anon, authenticated") == 10
         assert "FROM PUBLIC, anon, authenticated" in upgrade_sql
         assert "CREATE TABLE auth." not in upgrade_sql
         assert "DROP TABLE auth." not in upgrade_sql
