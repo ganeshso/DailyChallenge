@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="1760" height="1120" viewBox="0 0 1760 1120" role="img" aria-labelledby="title description">
-  <title id="title">DC-64 proposed inbound response ERD</title>
-  <desc id="description">Six proposed inbound identity and response tables relate to existing students, staff profiles, participant snapshots, question options, and message outbox.</desc>
+  <title id="title">DC-67 inbound identity and poll association ERD</title>
+  <desc id="description">Identity, inbound, and original poll association tables are implemented. Current response and history remain proposed for DC-68.</desc>
   <defs>
     <marker id="arrow" markerWidth="10" markerHeight="8" refX="9" refY="4" orient="auto"><path d="M0,0 L10,4 L0,8 z" fill="#536273"/></marker>
     <style>
@@ -16,8 +16,8 @@
     </style>
   </defs>
   <rect width="1760" height="1120" fill="#ffffff"/>
-  <text x="40" y="42" class="title">DC-64 proposed inbound response and identity model</text>
-  <text x="40" y="68" class="subtitle">Blue = proposed, not implemented. Gray = existing implemented tables. No migration is included.</text>
+  <text x="40" y="42" class="title">DC-67 inbound identity and poll association model</text>
+  <text x="40" y="68" class="subtitle">Gray = implemented tables. Blue = proposed DC-68 response tables.</text>
 
   <path class="rel" d="M270 155 C320 155 330 155 380 155"/><text x="285" y="144" class="rel-label">student</text>
   <path class="rel" d="M270 315 C320 315 330 315 380 315"/><text x="280" y="304" class="rel-label">Admin issuer</text>
@@ -37,8 +37,8 @@
     <text x="16" y="52" class="field">id uuid PK</text><text x="16" y="72" class="field">user_profile_id uuid nullable</text><text x="16" y="92" class="field">status text</text>
   </g>
   <g transform="translate(380 90)">
-    <rect class="proposed" width="410" height="180" rx="8"/>
-    <text x="16" y="26" class="box-title">STUDENT_EXTERNAL_IDENTITIES · proposed</text>
+    <rect class="implemented" width="410" height="180" rx="8"/>
+    <text x="16" y="26" class="box-title">STUDENT_EXTERNAL_IDENTITIES · DC-66 implemented</text>
     <text x="16" y="52" class="field">id uuid PK · student_id uuid FK → students</text><text x="16" y="72" class="field">provider / account_id / user_id text</text><text x="16" y="92" class="field">status active|revoked · verified_at timestamptz</text><text x="16" y="112" class="field">revoked_at · revoked_by_user_profile_id FK</text><text x="16" y="136" class="field">partial unique active identity and student/provider</text><text x="16" y="152" class="field">POC forbids reassignment to another student</text>
   </g>
   <g transform="translate(40 260)">
@@ -46,8 +46,8 @@
     <text x="16" y="26" class="box-title">USER_PROFILES · existing</text><text x="16" y="54" class="field">id uuid PK / auth FK</text><text x="16" y="76" class="field">stored staff roles</text>
   </g>
   <g transform="translate(380 270)">
-    <rect class="proposed" width="410" height="150" rx="8"/>
-    <text x="16" y="26" class="box-title">STUDENT_IDENTITY_LINK_REQUESTS · proposed</text>
+    <rect class="implemented" width="410" height="150" rx="8"/>
+    <text x="16" y="26" class="box-title">STUDENT_IDENTITY_LINK_REQUESTS · DC-66 implemented</text>
     <text x="16" y="52" class="field">id uuid PK · student_id / Admin issuer FKs</text><text x="16" y="72" class="field">provider/account · credential_digest bytea UK</text><text x="16" y="92" class="field">status · expires_at · attempt_count</text><text x="16" y="112" class="field">consumed_identity_id FK · consumed_at</text><text x="16" y="136" class="field">one pending request per student/provider account</text>
   </g>
   <g transform="translate(40 480)">
@@ -55,8 +55,8 @@
     <text x="16" y="26" class="box-title">MESSAGE_OUTBOX · existing</text><text x="16" y="54" class="field">id uuid PK · challenge_id FK</text><text x="16" y="76" class="field">sent publication + opaque provider reference</text>
   </g>
   <g transform="translate(380 470)">
-    <rect class="proposed" width="440" height="210" rx="8"/>
-    <text x="16" y="26" class="box-title">PROVIDER_POLL_ASSOCIATIONS · proposed</text>
+    <rect class="implemented" width="440" height="210" rx="8"/>
+    <text x="16" y="26" class="box-title">PROVIDER_POLL_ASSOCIATIONS · DC-67 implemented</text>
     <text x="16" y="52" class="field">id uuid PK · publication_outbox_id FK / unique</text><text x="16" y="72" class="field">provider · original account/bot · poll ID</text><text x="16" y="92" class="field">original chat ID · message ID · published_at</text><text x="16" y="112" class="field">option_id_order: ordered internal option UUIDs</text><text x="16" y="136" class="field">provider_option_id_map: stable ID → UUID</text><text x="16" y="160" class="field">unique provider + account + poll</text><text x="16" y="184" class="field">never resolves via current group mapping</text>
   </g>
   <g transform="translate(930 440)">
@@ -82,5 +82,5 @@
     <text x="16" y="26" class="box-title">CHALLENGE_RESPONSES · proposed</text>
     <text x="16" y="52" class="field">one row per challenge/student pair</text><text x="16" y="72" class="field">composite FK → challenge_participants</text><text x="16" y="92" class="field">answered or retracted; selected option</text><text x="16" y="112" class="field">last inbound update + sequence tuple</text><text x="16" y="142" class="field">distinct answered students / snapshot count</text>
   </g>
-  <text x="40" y="1080" class="note">All proposed tables are API-owned with RLS enabled and browser grants revoked. See ADR-011 for transaction, retention, webhook and identity-link rules.</text>
+  <text x="40" y="1080" class="note">All implemented API-owned tables use RLS with browser-role grants revoked. See ADR-011 for transaction and security rules.</text>
 </svg>

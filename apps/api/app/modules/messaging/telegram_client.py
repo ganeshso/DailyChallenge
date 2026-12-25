@@ -39,6 +39,7 @@ class TelegramPollSent:
     chat_id: int
     message_id: int
     poll_id: str
+    option_persistent_ids: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -178,6 +179,7 @@ class TelegramBotClient:
         poll = result.get("poll")
         message_id = result.get("message_id")
         poll_id = poll.get("id") if isinstance(poll, dict) else None
+        poll_options = poll.get("options") if isinstance(poll, dict) else None
         result_chat_id = chat.get("id") if isinstance(chat, dict) else None
         if (
             type(message_id) is not int
@@ -190,7 +192,25 @@ class TelegramBotClient:
             or len(poll_id) > 256
         ):
             raise MessagingProviderError(MessagingErrorCode.UNKNOWN_DELIVERY_OUTCOME)
-        return TelegramPollSent(chat_id, message_id, poll_id)
+        values = (
+            [
+                item.get("persistent_id") if isinstance(item, dict) else None
+                for item in poll_options
+            ]
+            if isinstance(poll_options, list)
+            else []
+        )
+        if (
+            len(values) != len(options)
+            or any(
+                not isinstance(value, str) or not value.strip() or len(value) > 128
+                for value in values
+            )
+            or len(set(values)) != len(values)
+        ):
+            raise MessagingProviderError(MessagingErrorCode.UNKNOWN_DELIVERY_OUTCOME)
+        persistent_ids = tuple(values)
+        return TelegramPollSent(chat_id, message_id, poll_id, persistent_ids)
 
     def stop_poll(
         self, chat_id: int, message_id: int, expected_poll_id: str

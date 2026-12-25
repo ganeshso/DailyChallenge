@@ -462,7 +462,13 @@ def test_poll_message_and_close_use_exact_minimal_regular_poll_fields() -> None:
                         "result": {
                             "message_id": 71,
                             "chat": {"id": -10055},
-                            "poll": {"id": "poll-abc"},
+                            "poll": {
+                                "id": "poll-abc",
+                                "options": [
+                                    {"text": "First", "persistent_id": "stable-a"},
+                                    {"text": "Second", "persistent_id": "stable-b"},
+                                ],
+                            },
                         },
                     },
                 )
@@ -511,6 +517,43 @@ def test_poll_message_and_close_use_exact_minimal_regular_poll_fields() -> None:
         {"chat_id": -10055, "message_id": 71},
         {"chat_id": -10055, "text": "Group message"},
     ]
+
+
+def test_send_poll_returns_persistent_option_ids_in_display_order() -> None:
+    class PersistentIdTransport(FakeTransport):
+        def post_json(
+            self,
+            url: str,
+            *,
+            timeout_seconds: int,
+            follow_redirects: bool,
+            json_body: Mapping[str, object] | None = None,
+        ) -> TelegramHttpResponse:
+            self.calls.append((url, timeout_seconds, follow_redirects))
+            self.bodies.append(json_body)
+            return response(
+                200,
+                {
+                    "ok": True,
+                    "result": {
+                        "message_id": 71,
+                        "chat": {"id": -10055},
+                        "poll": {
+                            "id": "poll-abc",
+                            "options": [
+                                {"text": "First", "persistent_id": "stable-a"},
+                                {"text": "Second", "persistent_id": "stable-b"},
+                            ],
+                        },
+                    },
+                },
+            )
+
+    poll = TelegramBotClient(settings(), PersistentIdTransport()).send_poll(
+        -10055, "Question?", ("First", "Second")
+    )
+
+    assert poll.option_persistent_ids == ("stable-a", "stable-b")
 
 
 @pytest.mark.parametrize(

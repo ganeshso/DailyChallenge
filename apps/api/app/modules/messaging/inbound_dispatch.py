@@ -1,4 +1,4 @@
-"""One-shot handler for private identity proofs; poll answers remain unclaimed."""
+"""One-shot identity and poll resolution; valid poll intents await DC-68."""
 
 import sys
 from collections.abc import Sequence
@@ -11,10 +11,11 @@ from app.modules.messaging.identity_service import process_private_start_claim
 from app.modules.messaging.inbound_repository import (
     claim_due_inbound_updates,
 )
+from app.modules.messaging.response_resolution import resolve_poll_answer_claim
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    """Consume due private start proofs without claiming poll-answer rows."""
+    """Consume private starts and resolve poll intents for DC-68."""
     arguments = list(sys.argv[1:] if argv is None else argv)
     if arguments:
         print("This command accepts no arguments.", file=sys.stderr)
@@ -40,6 +41,24 @@ def main(argv: Sequence[str] | None = None) -> int:
                     file=sys.stderr,
                 )
                 return 1
+        poll_claims = claim_due_inbound_updates(
+            sessions,
+            provider_account_id=str(settings.telegram_webhook_bot_id),
+            limit=100,
+            lease_seconds=settings.telegram_inbound_claim_lease_seconds,
+            event_kind="poll_answer",
+        )
+        intents_ready = 0
+        for claim in poll_claims:
+            resolution = resolve_poll_answer_claim(sessions, settings, claim)
+            if not resolution.claim_owned:
+                print(
+                    "Inbound poll claim ownership changed before resolution.",
+                    file=sys.stderr,
+                )
+                return 1
+            if resolution.disposition == "intent_ready":
+                intents_ready += 1
     except SQLAlchemyError as error:
         print(f"Inbound claim failed ({type(error).__name__}).", file=sys.stderr)
         return 1
@@ -47,7 +66,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(f"Inbound claim failed ({type(error).__name__}).", file=sys.stderr)
         return 1
 
-    print(f"Processed {len(claims)} private identity update(s).")
+    print(
+        f"Processed {len(claims)} private identity update(s); resolved "
+        f"{intents_ready} poll intent(s), left unresolved for DC-68."
+    )
     return 0
 
 

@@ -140,7 +140,15 @@ def test_dispatch_passes_context_only_after_claim_commit(monkeypatch) -> None:
             assert actual_request == request
             assert dispatch_context == context
             delivered.append(dispatch_context)
-            return PublishPollResult(poll_reference="telegram-poll:v1:valid")
+            return PublishPollResult(
+                poll_reference="fake-reference",
+                provider="fake",
+                provider_account_id="fake-account",
+                provider_poll_id="fake-poll",
+                provider_chat_id="fake-chat",
+                provider_message_id="fake-message",
+                option_id_order=tuple(option.option_id for option in request.options),
+            )
 
     def claim(*_args, **_kwargs):
         nonlocal committed

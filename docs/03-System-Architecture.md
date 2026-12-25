@@ -45,22 +45,24 @@ graph LR
 
 The adapter owns Telegram IDs, HTTP transport, Bot API response parsing, and the versioned provider reference. The challenge service and provider-neutral event payload retain only logical challenge/group/question IDs and student-visible poll content. DC-62 locks the learning group, then the approved mapping, before locking and claiming a publication outbox row. It passes the captured destination to the adapter in a call-scoped internal `TelegramDispatchContext` alongside the unchanged `PublishPollRequest`; the adapter does not re-resolve the mapping after claim commit. A close event is eligible only after publication is sent with a valid provider reference. If publication is terminally unsuccessful, stale, or ambiguous, closure stays blocked for explicit operator resolution. See [Telegram Integration](08-Telegram-Integration.md) for the detailed dispatch and closure rules.
 
-### Inbound identity and response flow (DC-65/DC-66 implemented in part)
+### Inbound identity and response flow (DC-65 through DC-67 implemented in part)
 
-The messaging boundary normalizes provider updates before any provider-neutral response service sees them. Telegram webhook authentication and Bot API identifiers remain in the messaging adapter. DC-66 implements Admin-issued private deep links and atomically consumes one-time proof into an active verified external identity. Poll association, participant resolution, and response persistence remain future work. The API-owned identity tables and inbound table are implemented; `provider_poll_associations`, `challenge_responses`, and `challenge_response_history` remain proposed.
+The messaging boundary normalizes provider updates before any provider-neutral response service sees them. Telegram webhook authentication and Bot API identifiers remain in the messaging adapter. DC-66 implements Admin-issued private deep links and atomically consumes one-time proof into an active verified external identity. DC-67 persists each original poll association atomically with publication finalization and resolves poll answers into provider-neutral validated intents under the established locks. Current response and history persistence remain DC-68 work. The API-owned identity, inbound, and poll-association tables are implemented; `challenge_responses` and `challenge_response_history` remain proposed.
 
-The webhook stores a minimized inbox event and commits before acknowledging. A separately invoked one-shot processor consumes private link proofs in a transaction; it leaves poll answers unclaimed. No worker, scheduler, or new infrastructure is added. Telegram remains disabled by default; webhook registration and any public HTTPS endpoint are outside DC-66. See [ADR-011](decisions/ADR-011-secure-inbound-responses-and-student-identity-linking.md).
+The webhook stores a minimized inbox event and commits before acknowledging. A separately invoked one-shot processor consumes private link proofs and resolves poll answers. Valid poll intents remain unresolved in the inbox until DC-68 atomically stores current response and history. An answer that arrives while publication is still processing returns to pending with bounded backoff; terminal missing/failed/ambiguous associations and invalid stored references are quarantined with their minimized payload. No worker, scheduler, or new infrastructure is added. Telegram remains disabled by default; webhook registration and any public HTTPS endpoint are outside this story. See [ADR-011](decisions/ADR-011-secure-inbound-responses-and-student-identity-linking.md).
 
 ```mermaid
 flowchart LR
-    TG[Telegram Bot API] -->|HTTPS Update + secret header| WH[Proposed Telegram webhook adapter]
+    TG[Telegram Bot API] -->|HTTPS Update + secret header| WH[Telegram webhook adapter]
     WH -->|normalized, deduplicated receipt| Inbox[(messaging_inbound_updates - implemented)]
-    Inbox -->|operator invokes one-shot processor| Proc[Private identity proof consumer - implemented]
-    Proc --> Assoc[(provider_poll_associations - proposed)]
+    Inbox -->|operator invokes one-shot processor| Proc[Identity and poll resolution - DC-67]
+    Dispatcher[Outbox dispatcher] -->|atomic publish result| Assoc[(provider_poll_associations - implemented)]
+    Proc --> Assoc
     Proc --> Identity[(student_external_identities - implemented)]
     Proc --> Snapshot[(challenge_participants - implemented)]
-    Proc --> Current[(challenge_responses - proposed)]
-    Proc --> History[(challenge_response_history - proposed)]
+    Proc --> Intent[Validated provider-neutral response intent]
+    Intent -.-> Current[(challenge_responses - DC-68)]
+    Intent -.-> History[(challenge_response_history - DC-68)]
 ```
 
 ## Background work

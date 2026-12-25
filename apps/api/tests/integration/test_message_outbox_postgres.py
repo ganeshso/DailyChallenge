@@ -840,6 +840,15 @@ def _create_dispatch_rows(
         with engine.begin() as connection:
             connection.execute(
                 text(
+                    "DELETE FROM provider_poll_associations "
+                    "WHERE publication_outbox_id IN ("
+                    "SELECT o.id FROM message_outbox o JOIN challenges c "
+                    "ON c.id=o.challenge_id JOIN questions q ON q.id=c.question_id "
+                    "WHERE q.question_text LIKE 'DC-62 %')"
+                )
+            )
+            connection.execute(
+                text(
                     "DELETE FROM message_outbox WHERE challenge_id IN ("
                     "SELECT c.id FROM challenges c JOIN questions q "
                     "ON q.id=c.question_id WHERE q.question_text LIKE 'DC-62 %')"
@@ -859,6 +868,14 @@ def _create_dispatch_rows(
         group_id = fixture.learning_group_id
         question_id = fixture.question_id
         with engine.begin() as connection:
+            connection.execute(
+                text(
+                    "DELETE FROM provider_poll_associations "
+                    "WHERE publication_outbox_id IN "
+                    "(SELECT id FROM message_outbox WHERE challenge_id=:challenge)"
+                ),
+                {"challenge": challenge_id},
+            )
             connection.execute(
                 text("DELETE FROM message_outbox WHERE challenge_id=:challenge"),
                 {"challenge": challenge_id},
@@ -1138,7 +1155,16 @@ class _MockTelegramTransport:
                 "result": {
                     "message_id": message_id,
                     "chat": {"id": chat_id},
-                    "poll": {"id": poll_id},
+                    "poll": {
+                        "id": poll_id,
+                        "options": [
+                            {
+                                "text": option["text"],
+                                "persistent_id": f"{poll_id}-option-{index}",
+                            }
+                            for index, option in enumerate(body["options"])
+                        ],
+                    },
                 },
             }
         elif method == "stopPoll":
@@ -1216,6 +1242,14 @@ def _make_due(engine: Engine, event_id: UUID) -> None:
 
 def _cleanup_dispatch_rows(engine: Engine, challenge_id: UUID) -> None:
     with engine.begin() as connection:
+        connection.execute(
+            text(
+                "DELETE FROM provider_poll_associations "
+                "WHERE publication_outbox_id IN "
+                "(SELECT id FROM message_outbox WHERE challenge_id=:id)"
+            ),
+            {"id": challenge_id},
+        )
         connection.execute(
             text("DELETE FROM message_outbox WHERE challenge_id=:id"),
             {"id": challenge_id},

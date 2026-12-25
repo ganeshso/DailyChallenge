@@ -70,7 +70,7 @@ def test_alembic_configuration_has_no_database_url() -> None:
     baseline = script.get_revision("0001_empty_baseline")
     assert baseline is not None
     assert baseline.down_revision is None
-    assert script.get_heads() == ["0014_identity_lifecycle"]
+    assert script.get_heads() == ["0015_provider_poll_associations"]
     assert script.get_revision("0002_user_profiles").down_revision == baseline.revision
     assert (
         script.get_revision("0003_students_and_classes").down_revision
@@ -118,6 +118,10 @@ def test_alembic_configuration_has_no_database_url() -> None:
     assert (
         script.get_revision("0014_identity_lifecycle").down_revision
         == "0013_student_identity_linking"
+    )
+    assert (
+        script.get_revision("0015_provider_poll_associations").down_revision
+        == "0014_identity_lifecycle"
     )
 
 
@@ -399,8 +403,11 @@ def test_offline_upgrade_and_downgrade_use_application_settings(
         assert "dc_student_external_identities_guard_assignment" in upgrade_sql
         assert "dc_student_external_identities_lifecycle" in upgrade_sql
         assert "dc_student_identity_link_requests_lifecycle" in upgrade_sql
-        assert upgrade_sql.count("ENABLE ROW LEVEL SECURITY") == 18
-        assert upgrade_sql.count("FROM PUBLIC, anon, authenticated") == 11
+        assert "CREATE TABLE provider_poll_associations" in upgrade_sql
+        assert "uq_provider_poll_associations_publication" in upgrade_sql
+        assert "uq_provider_poll_associations_provider_poll" in upgrade_sql
+        assert upgrade_sql.count("ENABLE ROW LEVEL SECURITY") == 19
+        assert upgrade_sql.count("FROM PUBLIC, anon, authenticated") == 12
         assert "FROM PUBLIC, anon, authenticated" in upgrade_sql
         assert "CREATE TABLE auth." not in upgrade_sql
         assert "DROP TABLE auth." not in upgrade_sql
