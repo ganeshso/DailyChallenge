@@ -1,6 +1,6 @@
 # Core Domain Database ERD
 
-This diagram shows implemented application tables, including DC-53 challenges, DC-55 participant snapshots, the DC-57 outbox, the DC-60 Telegram group mapping, the DC-65 inbound inbox, and DC-66 student external identities and link requests. `CHALLENGES` is implemented in revision `0007_challenges`; `CHALLENGE_PARTICIPANTS` in `0008_challenge_participants`; `MESSAGE_OUTBOX` in `0009_message_outbox` with provider-reference checks in `0010_outbox_refs`; `TELEGRAM_GROUP_MAPPINGS` in `0011_telegram_group_mappings`; `MESSAGING_INBOUND_UPDATES` in `0012_messaging_inbound_updates`; `STUDENT_EXTERNAL_IDENTITIES` and `STUDENT_IDENTITY_LINK_REQUESTS` in `0013_student_identity_linking` with one-way lifecycle guards in `0014_identity_lifecycle`. `auth_users` represents the externally managed Supabase `auth.users` table. Column types and constraints are detailed in [Database Design](04-Database-Design.md).
+This diagram shows implemented application tables, including DC-53 challenges, DC-55 participant snapshots, the DC-57 outbox, the DC-60 Telegram group mapping, the DC-65 inbound inbox, DC-66 identities, and the DC-67 original poll association. `CHALLENGES` is implemented in revision `0007_challenges`; `CHALLENGE_PARTICIPANTS` in `0008_challenge_participants`; `MESSAGE_OUTBOX` in `0009_message_outbox` with provider-reference checks in `0010_outbox_refs`; `TELEGRAM_GROUP_MAPPINGS` in `0011_telegram_group_mappings`; `MESSAGING_INBOUND_UPDATES` in `0012_messaging_inbound_updates`; `STUDENT_EXTERNAL_IDENTITIES` and `STUDENT_IDENTITY_LINK_REQUESTS` in `0013_student_identity_linking` with one-way lifecycle guards in `0014_identity_lifecycle`; `PROVIDER_POLL_ASSOCIATIONS` in `0015_provider_poll_associations`. `auth_users` represents the externally managed Supabase `auth.users` table. Column types and constraints are detailed in [Database Design](04-Database-Design.md).
 
 ```mermaid
 erDiagram
@@ -211,9 +211,9 @@ The Mermaid diagram below provides an editable representation of the same model.
 
 ## DC-64 inbound response architecture overlay
 
-This approved architecture overlay references existing `students`, `user_profiles`, `challenge_participants`, `question_options`, and `message_outbox`. DC-65 implements `messaging_inbound_updates`; DC-66 implements `student_external_identities` and `student_identity_link_requests`. Poll associations and response tables remain proposed. The response-to-participant relationship uses the exact composite `(challenge_id, student_id)` key, so an ineligible student cannot be represented. The poll association references the original sent publication event, not the current group mapping. Detailed keys, checks, indexes, retention, and RLS are in [Database Design](04-Database-Design.md#dc-64-inbound-response-schema-partially-implemented) and [ADR-011](decisions/ADR-011-secure-inbound-responses-and-student-identity-linking.md).
+This approved architecture overlay references existing `students`, `user_profiles`, `challenge_participants`, `question_options`, and `message_outbox`. DC-65 implements `messaging_inbound_updates`; DC-66 implements the two identity tables; DC-67 implements `provider_poll_associations`. Only current response and history tables remain proposed for DC-68. The response-to-participant relationship uses the exact composite `(challenge_id, student_id)` key, so an ineligible student cannot be represented. The poll association references the original sent publication event, not the current group mapping. Detailed keys, checks, indexes, retention, and RLS are in [Database Design](04-Database-Design.md#dc-64-inbound-response-schema-partially-implemented) and [ADR-011](decisions/ADR-011-secure-inbound-responses-and-student-identity-linking.md).
 
-![DC-64 approved inbound response and identity architecture snapshot](images/dc64-proposed-inbound-response-erd.svg)
+![DC-67 inbound identity and poll association snapshot, with DC-68 responses proposed](images/dc64-proposed-inbound-response-erd.svg)
 
 ```mermaid
 erDiagram
@@ -319,4 +319,4 @@ erDiagram
     }
 ```
 
-The visual overlay below shows the three ADR-011 entities that remain proposed after DC-66. The identity and inbound tables are implemented in the core diagram above and are omitted here to avoid presenting them as proposed.
+The visual snapshot retains the ADR-011 response and history tables as proposed DC-68 entities. Identity, inbound, and original poll association tables are implemented and shown in the core diagram above.

@@ -27,7 +27,9 @@ from app.modules.messaging.telegram_client import TelegramPollSent
 class _Client:
     def __init__(self) -> None:
         self.calls: list[tuple[object, ...]] = []
-        self.poll = TelegramPollSent(-10055, 71, "poll-abc")
+        self.poll = TelegramPollSent(
+            -10055, 71, "poll-abc", ("persistent-a", "persistent-b")
+        )
         self.bot_id = 12345
 
     def ensure_configured(self) -> None:
@@ -101,6 +103,14 @@ def test_publish_uses_captured_destination_and_stable_regular_poll_content() -> 
     )
 
     assert result.poll_reference.startswith("telegram-poll:v1:")
+    assert result.provider == "telegram"
+    assert result.option_id_order == tuple(
+        option.option_id for option in request.options
+    )
+    assert result.provider_option_id_map == {
+        "persistent-a": request.options[0].option_id,
+        "persistent-b": request.options[1].option_id,
+    }
     assert client.calls == [
         ("configured",),
         ("getMe",),

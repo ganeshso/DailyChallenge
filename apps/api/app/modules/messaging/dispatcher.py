@@ -7,6 +7,7 @@ from uuid import UUID
 
 from pydantic import ValidationError
 from sqlalchemy import and_, or_, select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, sessionmaker
 
 from app.modules.challenges.models import Challenge
@@ -19,7 +20,7 @@ from app.modules.messaging.contracts import (
     PublishPollResult,
 )
 from app.modules.messaging.errors import MessagingErrorCode, MessagingProviderError
-from app.modules.messaging.models import MessageOutbox
+from app.modules.messaging.models import MessageOutbox, ProviderPollAssociation
 from app.modules.messaging.provider import MessagingProvider
 from app.modules.messaging.providers.telegram import (
     TelegramDispatchContext,
@@ -493,12 +494,87 @@ def _record_success(
         )
         if event is None:
             return
-        event.delivery_status = "sent"
-        event.claimed_at = None
-        event.sent_at = datetime.now(UTC)
-        event.last_error = None
-        if isinstance(result, PublishPollResult):
-            event.provider_reference = result.poll_reference
+        _apply_success_in_session(session, event, result)
+
+
+def _apply_success_in_session(
+    session: Session,
+    event: MessageOutbox,
+    result: PublishPollResult | MessageResult | None,
+) -> None:
+    """Atomically persist publication association and successful outbox state."""
+    if event.event_type == "challenge_published":
+        if not isinstance(result, PublishPollResult):
+            _record_ambiguous_publication(event, None)
+            return
+        try:
+            request = PublishPollRequest.model_validate(event.payload)
+            if tuple(option.option_id for option in request.options) != (
+                result.option_id_order
+            ):
+                raise ValueError("publication_option_order_mismatch")
+            if not set(result.provider_option_id_map.values()) <= set(
+                result.option_id_order
+            ):
+                raise ValueError("publication_option_map_mismatch")
+            if result.provider == "telegram":
+                if len(result.provider_option_id_map) != len(
+                    result.option_id_order
+                ) or set(result.provider_option_id_map.values()) != set(
+                    result.option_id_order
+                ):
+                    raise ValueError("publication_persistent_option_ids_missing")
+                reference = validate_poll_reference(
+                    result.poll_reference, event.challenge_id
+                )
+                if (
+                    str(reference.bot_id) != result.provider_account_id
+                    or reference.poll_id != result.provider_poll_id
+                    or str(reference.chat_id) != result.provider_chat_id
+                    or str(reference.message_id) != result.provider_message_id
+                ):
+                    raise ValueError("publication_reference_mismatch")
+            association = ProviderPollAssociation(
+                publication_outbox_id=event.id,
+                provider=result.provider,
+                provider_account_id=result.provider_account_id,
+                provider_poll_id=result.provider_poll_id,
+                provider_chat_id=result.provider_chat_id,
+                provider_message_id=result.provider_message_id,
+                option_id_order=[
+                    str(option_id) for option_id in result.option_id_order
+                ],
+                provider_option_id_map={
+                    provider_id: str(option_id)
+                    for provider_id, option_id in result.provider_option_id_map.items()
+                },
+            )
+            with session.begin_nested():
+                session.add(association)
+                session.flush()
+        except (MessagingProviderError, ValueError, ValidationError):
+            _record_ambiguous_publication(event, result.poll_reference)
+            return
+        except IntegrityError:
+            _record_ambiguous_publication(event, result.poll_reference)
+            return
+    event.delivery_status = "sent"
+    event.claimed_at = None
+    event.sent_at = datetime.now(UTC)
+    event.last_error = None
+    if isinstance(result, PublishPollResult):
+        event.provider_reference = result.poll_reference
+
+
+def _record_ambiguous_publication(
+    event: MessageOutbox, provider_reference: str | None
+) -> None:
+    """Block automatic retry when delivery succeeded without safe correlation."""
+    event.delivery_status = "failed"
+    event.claimed_at = None
+    event.sent_at = None
+    event.provider_reference = provider_reference
+    event.last_error = MessagingErrorCode.UNKNOWN_DELIVERY_OUTCOME.value
 
 
 def _record_failure(

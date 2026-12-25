@@ -238,3 +238,66 @@ class MessagingInboundUpdate(Base):
         server_default=func.now(),
         server_onupdate=FetchedValue(),
     )
+
+
+class ProviderPollAssociation(Base):
+    """Immutable lookup from an original provider poll to its publication."""
+
+    __tablename__ = "provider_poll_associations"
+    __table_args__ = (
+        PrimaryKeyConstraint("id", name="pk_provider_poll_associations"),
+        UniqueConstraint(
+            "publication_outbox_id",
+            name="uq_provider_poll_associations_publication",
+        ),
+        UniqueConstraint(
+            "provider",
+            "provider_account_id",
+            "provider_poll_id",
+            name="uq_provider_poll_associations_provider_poll",
+        ),
+        CheckConstraint(
+            "length(btrim(provider)) > 0 AND "
+            "length(btrim(provider_account_id)) > 0 AND "
+            "length(btrim(provider_poll_id)) > 0 AND "
+            "length(btrim(provider_chat_id)) > 0 AND "
+            "length(btrim(provider_message_id)) > 0",
+            name="ck_provider_poll_associations_provider_identity",
+        ),
+        CheckConstraint(
+            "jsonb_typeof(option_id_order) = 'array' AND "
+            "jsonb_array_length(option_id_order) BETWEEN 2 AND 12",
+            name="ck_provider_poll_associations_option_order",
+        ),
+        CheckConstraint(
+            "jsonb_typeof(provider_option_id_map) = 'object'",
+            name="ck_provider_poll_associations_option_map",
+        ),
+    )
+
+    id: Mapped[UUID] = mapped_column(
+        Uuid(as_uuid=True), primary_key=True, server_default=text("gen_random_uuid()")
+    )
+    publication_outbox_id: Mapped[UUID] = mapped_column(
+        ForeignKey(
+            "message_outbox.id",
+            name="fk_provider_poll_associations_publication",
+            ondelete="RESTRICT",
+            onupdate="RESTRICT",
+        ),
+        nullable=False,
+    )
+    provider: Mapped[str] = mapped_column(Text, nullable=False)
+    provider_account_id: Mapped[str] = mapped_column(Text, nullable=False)
+    provider_poll_id: Mapped[str] = mapped_column(Text, nullable=False)
+    provider_chat_id: Mapped[str] = mapped_column(Text, nullable=False)
+    provider_message_id: Mapped[str] = mapped_column(Text, nullable=False)
+    option_id_order: Mapped[list[str]] = mapped_column(
+        JSON().with_variant(JSONB, "postgresql"), nullable=False
+    )
+    provider_option_id_map: Mapped[dict[str, str]] = mapped_column(
+        JSON().with_variant(JSONB, "postgresql"), nullable=False
+    )
+    published_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.clock_timestamp()
+    )

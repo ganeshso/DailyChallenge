@@ -181,7 +181,16 @@ class FakeMessagingProvider:
         digest = sha256(request.idempotency_key.encode()).hexdigest()[:24]
         reference = f"fake_{operation.value}_{digest}"
         if operation is FakeOperation.PUBLISH_POLL:
-            return PublishPollResult(poll_reference=reference)
+            assert isinstance(request, PublishPollRequest)
+            return PublishPollResult(
+                poll_reference=reference,
+                provider="fake",
+                provider_account_id="fake-account",
+                provider_poll_id=reference,
+                provider_chat_id="fake-chat",
+                provider_message_id=digest,
+                option_id_order=tuple(option.option_id for option in request.options),
+            )
         if operation is FakeOperation.CLOSE_POLL:
             assert isinstance(request, ClosePollRequest)
             return ClosePollResult(poll_reference=request.poll_reference)

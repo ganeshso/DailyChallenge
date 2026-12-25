@@ -106,7 +106,26 @@ class TelegramMessagingProvider:
             raise MessagingProviderError(
                 MessagingErrorCode.UNKNOWN_DELIVERY_OUTCOME
             ) from None
-        return PublishPollResult(poll_reference=reference)
+        option_id_map = (
+            {
+                persistent_id: option.option_id
+                for persistent_id, option in zip(
+                    sent.option_persistent_ids, request.options, strict=True
+                )
+            }
+            if sent.option_persistent_ids
+            else {}
+        )
+        return PublishPollResult(
+            poll_reference=reference,
+            provider="telegram",
+            provider_account_id=str(bot.bot_id),
+            provider_poll_id=sent.poll_id,
+            provider_chat_id=str(sent.chat_id),
+            provider_message_id=str(sent.message_id),
+            option_id_order=tuple(option.option_id for option in request.options),
+            provider_option_id_map=option_id_map,
+        )
 
     async def close_poll(self, request: ClosePollRequest) -> ClosePollResult:
         reference = validate_poll_reference(

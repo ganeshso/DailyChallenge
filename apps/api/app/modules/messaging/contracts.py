@@ -53,7 +53,28 @@ class PublishPollRequest(_Contract):
 
 class PublishPollResult(_Contract):
     poll_reference: NonBlank
+    provider: NonBlank
+    provider_account_id: NonBlank
+    provider_poll_id: NonBlank
+    provider_chat_id: NonBlank
+    provider_message_id: NonBlank
+    option_id_order: tuple[UUID, ...] = Field(min_length=2, max_length=12)
+    provider_option_id_map: dict[NonBlank, UUID] = Field(default_factory=dict)
     deduplicated: bool = False
+
+    @field_validator("option_id_order")
+    @classmethod
+    def unique_option_order(cls, value: tuple[UUID, ...]) -> tuple[UUID, ...]:
+        if len(value) != len(set(value)):
+            raise ValueError("Poll option order must contain unique identifiers.")
+        return value
+
+    @field_validator("provider_option_id_map")
+    @classmethod
+    def unique_provider_option_targets(cls, value: dict[str, UUID]) -> dict[str, UUID]:
+        if len(value.values()) != len(set(value.values())):
+            raise ValueError("Provider option IDs must map to unique options.")
+        return value
 
 
 class ClosePollRequest(_Contract):
