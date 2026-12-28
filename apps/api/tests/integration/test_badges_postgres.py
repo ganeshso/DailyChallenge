@@ -127,12 +127,20 @@ def _award_count(session: Session, code: str, student_id: UUID, group_id: UUID) 
     return session.scalar(statement) or 0
 
 
-def _assert_pg_state(session: Session, record: object, expected_state: str) -> None:
+def _assert_pg_state(
+    session: Session,
+    record: object,
+    expected_state: str,
+    *,
+    expected_constraint_name: str | None = None,
+) -> None:
     with pytest.raises(DBAPIError) as captured:
         with session.begin_nested():
             session.add(record)
             session.flush()
     assert getattr(captured.value.orig, "sqlstate", None) == expected_state
+    if expected_constraint_name is not None:
+        assert captured.value.orig.diag.constraint_name == expected_constraint_name
 
 
 def test_badge_definitions_are_seeded_exactly_and_idempotently(
@@ -258,6 +266,68 @@ def test_daily_star_and_maths_explorer_milestone_at_four_five_and_six(
             )
             assert explorer is not None
             assert explorer.triggering_settlement_id == result.settlement.id
+
+
+def test_maths_explorer_milestone_is_isolated_by_learning_group(
+    integration_session: Session, profile_identity: UUID
+) -> None:
+    first_a, _identity, inbox_a, _, _ = _scenario(integration_session, profile_identity)
+    group_a = first_a.learning_group_id
+    student_id = integration_session.scalar(
+        select(ChallengeParticipant.student_id).where(
+            ChallengeParticipant.challenge_id == first_a.id
+        )
+    )
+    assert student_id is not None
+    group_b_challenge, _, inbox_b, _, _ = _scenario(
+        integration_session,
+        profile_identity,
+        student_id=student_id,
+        challenge_date=first_a.challenge_date,
+    )
+    group_b = group_b_challenge.learning_group_id
+
+    next_date = first_a.challenge_date
+    group_a_challenges = [first_a]
+    group_a_inboxes = [inbox_a]
+    for _ in range(3):
+        next_date += timedelta(days=1)
+        challenge, _, inbox, _, _ = _scenario(
+            integration_session,
+            profile_identity,
+            group_id=group_a,
+            student_id=student_id,
+            challenge_date=next_date,
+        )
+        group_a_challenges.append(challenge)
+        group_a_inboxes.append(inbox)
+
+    _process(integration_session, inbox_b)
+    _settle(integration_session, profile_identity, group_b_challenge.id)
+    for challenge, inbox in zip(group_a_challenges, group_a_inboxes, strict=True):
+        _process(integration_session, inbox)
+        _settle(integration_session, profile_identity, challenge.id)
+
+    assert _award_count(integration_session, "maths_explorer", student_id, group_a) == 0
+    assert _award_count(integration_session, "maths_explorer", student_id, group_b) == 0
+    assert _award_count(integration_session, "daily_star", student_id, group_a) == 4
+    assert _award_count(integration_session, "daily_star", student_id, group_b) == 1
+
+    next_date += timedelta(days=1)
+    fifth_a, _, fifth_inbox, _, _ = _scenario(
+        integration_session,
+        profile_identity,
+        group_id=group_a,
+        student_id=student_id,
+        challenge_date=next_date,
+    )
+    _process(integration_session, fifth_inbox)
+    _settle(integration_session, profile_identity, fifth_a.id)
+
+    assert _award_count(integration_session, "maths_explorer", student_id, group_a) == 1
+    assert _award_count(integration_session, "maths_explorer", student_id, group_b) == 0
+    assert _award_count(integration_session, "daily_star", student_id, group_a) == 5
+    assert _award_count(integration_session, "daily_star", student_id, group_b) == 1
 
 
 def test_settlement_retry_reconciles_only_its_supported_award(
@@ -418,15 +488,46 @@ def test_badge_constraints_privileges_stable_code_uniqueness_and_immutability(
     integration_session: Session, profile_identity: UUID
 ) -> None:
     challenge, _identity, inbox, _, _ = _scenario(integration_session, profile_identity)
-    _process(integration_session, inbox)
-    result = _settle(integration_session, profile_identity, challenge.id)
+    first_challenge = challenge
+    first_settlement = None
+    student_id = integration_session.scalar(
+        select(ChallengeParticipant.student_id).where(
+            ChallengeParticipant.challenge_id == challenge.id
+        )
+    )
+    assert student_id is not None
+    next_date = challenge.challenge_date
+    for index in range(5):
+        if index:
+            next_date += timedelta(days=1)
+            challenge, _identity, inbox, _, _ = _scenario(
+                integration_session,
+                profile_identity,
+                group_id=first_challenge.learning_group_id,
+                student_id=student_id,
+                challenge_date=next_date,
+            )
+        _process(integration_session, inbox)
+        result = _settle(integration_session, profile_identity, challenge.id)
+        if index == 0:
+            first_settlement = result
+    assert first_settlement is not None
     star = integration_session.scalar(
         select(StudentBadge).where(
-            StudentBadge.triggering_settlement_id == result.settlement.id
+            StudentBadge.triggering_settlement_id == first_settlement.settlement.id,
+            StudentBadge.badge_code == "daily_star",
         )
     )
     definition = integration_session.get(Badge, star.badge_id) if star else None
     assert star is not None and definition is not None
+    explorer = integration_session.scalar(
+        select(StudentBadge).where(
+            StudentBadge.badge_code == "maths_explorer",
+            StudentBadge.student_id == student_id,
+            StudentBadge.learning_group_id == first_challenge.learning_group_id,
+        )
+    )
+    assert explorer is not None
 
     version_two = Badge(
         code="daily_star",
@@ -448,6 +549,29 @@ def test_badge_constraints_privileges_stable_code_uniqueness_and_immutability(
             triggering_settlement_id=star.triggering_settlement_id,
         ),
         "23505",
+    )
+
+    explorer_version_two = Badge(
+        code="maths_explorer",
+        definition_version="v2",
+        display_name="Maths Explorer version two",
+        award_scope="learning_group",
+    )
+    integration_session.add(explorer_version_two)
+    integration_session.flush()
+    _assert_pg_state(
+        integration_session,
+        StudentBadge(
+            badge_id=explorer_version_two.id,
+            badge_code="maths_explorer",
+            award_scope="learning_group",
+            student_id=explorer.student_id,
+            learning_group_id=explorer.learning_group_id,
+            challenge_id=None,
+            triggering_settlement_id=explorer.triggering_settlement_id,
+        ),
+        "23505",
+        expected_constraint_name="uq_student_badges_group_award",
     )
 
     for statement, row_id in (
