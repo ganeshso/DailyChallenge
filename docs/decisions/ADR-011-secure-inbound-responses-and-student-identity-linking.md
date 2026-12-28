@@ -1,6 +1,6 @@
 # ADR-011: Secure Inbound Responses and Student Identity Linking
 
-- Status: **Accepted** — design and POC policies approved; DC-65 through DC-68 implement inbound response handling, identity linking, persistence, and evaluation
+- Status: **Accepted** — design and POC policies approved; DC-65 through DC-68 implement inbound response handling, identity linking, persistence, and evaluation; DC-69 automated validation is complete, including guarded separate-process duplicate replay. Live inbound validation has not been performed and is a mandatory DC-70 pre-pilot gate, deferred with product-owner approval on 2026-12-28.
 - Date: 2026-12-24
 - Depends on: [ADR-002](ADR-002-messaging-abstraction.md), [ADR-005](ADR-005-core-domain-data-model.md), [ADR-006](ADR-006-profile-role-assignments.md), [ADR-008](ADR-008-postgresql-integration-tests.md), [ADR-009](ADR-009-challenge-lifecycle-and-outbox.md), [ADR-010](ADR-010-telegram-integration-and-external-identity-mapping.md)
 
@@ -126,6 +126,7 @@ Telegram exposes non-anonymous voter selections to group members, so disclose th
 
 - DC-64 defined the approved design. DC-65 and DC-66 implement the durable webhook inbox, private identity proof flow, and Admin identity routes. No worker or scheduler is added.
 - Jira-aligned story boundaries are: DC-65 webhook intake and durable deduplication; DC-66 identity linking and revocation; DC-67 poll association and participant resolution; DC-68 response persistence, history, and evaluation; DC-69 end-to-end inbound validation. No threshold evaluation or explanation delivery is included in DC-66.
+- DC-69 adds guarded end-to-end regression coverage for private proof receipt/consumption, mocked poll publication and association, answer changes, withdrawal, duplicate delivery, and stale ordering. A separate OS process validates the pinned dedicated local database, replays a terminal receipt through the existing inbound dispatch entry point, and verifies that response, correctness, history, timestamps, and terminal inbox state are unchanged. Committed synthetic fixtures are retained because response history is append-only. This does not alter the accepted transaction, authorization, provider, or retention design. Live inbound validation has not been performed. The product owner approved deferral to DC-70, a mandatory live validation gate before the student pilot; follow its prerequisites in [Telegram Integration](../08-Telegram-Integration.md#dc-69-automated-validation-and-dc-70-live-gate).
 - Real Telegram webhook validation requires a public HTTPS endpoint and approved setWebhook operation; neither is performed in DC-64. No public tunnel is proposed for local validation.
 - Database-only inbound processing is safely repeatable; ambiguous outbound delivery remains governed by ADR-009 and operator reconciliation.
 

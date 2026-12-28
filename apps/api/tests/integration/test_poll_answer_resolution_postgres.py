@@ -1,12 +1,17 @@
-"""Guarded PostgreSQL coverage for DC-67 poll association and resolution."""
+"""Guarded PostgreSQL coverage for DC-67 resolution and DC-69 flow validation."""
 
+import json
+import os
+import subprocess
+import sys
 from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, timedelta
 from threading import Event
 from uuid import UUID, uuid4
 
 import pytest
-from sqlalchemy import event, func, select, text
+from pydantic import SecretStr
+from sqlalchemy import Engine, event, func, select, text
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.orm import Session, sessionmaker
 
@@ -17,11 +22,23 @@ from app.modules.messaging.contracts import (
     PublishPollRequest,
     PublishPollResult,
 )
-from app.modules.messaging.dispatcher import _apply_success_in_session
-from app.modules.messaging.identity_models import StudentExternalIdentity
+from app.modules.messaging.dispatcher import (
+    _apply_success_in_session,
+    dispatch_telegram_outbox_events,
+)
+from app.modules.messaging.identity_models import (
+    StudentExternalIdentity,
+    StudentIdentityLinkRequest,
+)
+from app.modules.messaging.identity_service import (
+    issue_telegram_link,
+    process_private_start_claim,
+)
 from app.modules.messaging.inbound_repository import (
     InboundClaim,
     acquire_provider_sequence_lock,
+    claim_due_inbound_updates,
+    persist_inbound_update,
 )
 from app.modules.messaging.models import (
     ChallengeResponse,
@@ -30,12 +47,22 @@ from app.modules.messaging.models import (
     MessagingInboundUpdate,
     ProviderPollAssociation,
 )
-from app.modules.messaging.providers.telegram import _encode_reference, _PollReference
+from app.modules.messaging.providers.telegram import (
+    TelegramMessagingProvider,
+    _encode_reference,
+    _PollReference,
+)
 from app.modules.messaging.response_resolution import resolve_poll_answer_in_session
 from app.modules.messaging.response_service import (
     process_poll_answer_claim,
     process_poll_answer_in_session,
 )
+from app.modules.messaging.telegram_client import (
+    TelegramBotClient,
+    TelegramHttpResponse,
+)
+from app.modules.messaging.telegram_webhook import normalize_telegram_update
+from app.modules.questions.models import QuestionOption
 from app.modules.telegram_groups.models import TelegramGroupMapping
 
 pytestmark = pytest.mark.integration
@@ -54,6 +81,7 @@ def _make_scenario(
     *,
     participant: bool = True,
     account_id: str = _ACCOUNT_ID,
+    bot_id: int = _BOT_ID,
     option_ids: list[int] | None = None,
     persistent_ids: list[str] | None = None,
     with_association: bool = True,
@@ -64,7 +92,14 @@ def _make_scenario(
     receipt_at_deadline: bool = False,
     identity_verified_at: datetime | None = None,
     payload_provider_user_id: str | None = None,
-) -> tuple[Challenge, StudentExternalIdentity, MessagingInboundUpdate, UUID, UUID]:
+    link_identity: bool = True,
+) -> tuple[
+    Challenge,
+    StudentExternalIdentity | None,
+    MessagingInboundUpdate,
+    UUID,
+    UUID,
+]:
     now = session.scalar(select(func.clock_timestamp()))
     poll_id = f"dc67-{uuid4().hex}"
     chat_id = -(10_000_000_000 + uuid4().int % 1_000_000_000)
@@ -170,7 +205,7 @@ def _make_scenario(
         idempotency_key=f"dc67:{uuid4()}",
     )
     reference = _encode_reference(
-        _PollReference(_BOT_ID, chat_id, challenge.id, 71, poll_id)
+        _PollReference(bot_id, chat_id, challenge.id, 71, poll_id)
     )
     publication = MessageOutbox(
         challenge_id=challenge.id,
@@ -186,7 +221,7 @@ def _make_scenario(
     result = PublishPollResult(
         poll_reference=reference,
         provider="telegram",
-        provider_account_id=_ACCOUNT_ID,
+        provider_account_id=account_id,
         provider_poll_id=poll_id,
         provider_chat_id=str(chat_id),
         provider_message_id="71",
@@ -211,21 +246,23 @@ def _make_scenario(
         registered_by_user_profile_id=profile_id,
     )
     session.add(mapping)
-    identity = StudentExternalIdentity(
-        student_id=linked_student_id,
-        provider="telegram",
-        provider_account_id=_ACCOUNT_ID,
-        provider_user_id=str(7_000_000_000 + uuid4().int % 1_000_000_000),
-        status="active",
-        verified_at=identity_verified_at or now - timedelta(minutes=10),
-    )
-    session.add(identity)
-    session.flush()
-    if revoked_at is not None:
-        identity.status = "revoked"
-        identity.revoked_at = revoked_at
-        identity.revoked_by_user_profile_id = profile_id
+    identity = None
+    if link_identity:
+        identity = StudentExternalIdentity(
+            student_id=linked_student_id,
+            provider="telegram",
+            provider_account_id=account_id,
+            provider_user_id=str(7_000_000_000 + uuid4().int % 1_000_000_000),
+            status="active",
+            verified_at=identity_verified_at or now - timedelta(minutes=10),
+        )
+        session.add(identity)
         session.flush()
+        if revoked_at is not None:
+            identity.status = "revoked"
+            identity.revoked_at = revoked_at
+            identity.revoked_by_user_profile_id = profile_id
+            session.flush()
 
     received_at = challenge.closes_at if receipt_at_deadline else receipt_at or now
     inbound = MessagingInboundUpdate(
@@ -237,7 +274,8 @@ def _make_scenario(
         event_kind="poll_answer",
         normalized_payload={
             "poll_id": poll_id,
-            "provider_user_id": payload_provider_user_id or identity.provider_user_id,
+            "provider_user_id": payload_provider_user_id
+            or (identity.provider_user_id if identity is not None else "7000000001"),
             "option_ids": [0] if option_ids is None else option_ids,
             "option_persistent_ids": (
                 ["stable-first"] if persistent_ids is None else persistent_ids
@@ -275,6 +313,547 @@ def _process(session: Session, inbox: MessagingInboundUpdate):
         _settings(),
         InboundClaim(inbox.id, inbox.claim_token),
     )
+
+
+class _InboundFlowTelegramTransport:
+    """Synthetic Bot API responses for the DC-69 composite database flow."""
+
+    def __init__(self, bot_id: int = _BOT_ID) -> None:
+        self.bot_id = bot_id
+        self.methods: list[str] = []
+        self.poll_id = f"dc69-{uuid4().hex}"
+
+    def post_json(
+        self,
+        url: str,
+        *,
+        timeout_seconds: int,
+        follow_redirects: bool,
+        json_body: dict[str, object] | None = None,
+    ) -> TelegramHttpResponse:
+        del timeout_seconds
+        assert follow_redirects is False
+        method = url.rsplit("/", 1)[-1]
+        self.methods.append(method)
+        if method == "getMe":
+            result: dict[str, object] = {
+                "id": self.bot_id,
+                "is_bot": True,
+                "username": "daily_challenge_test_bot",
+            }
+        elif method == "sendPoll" and json_body is not None:
+            result = {
+                "message_id": 71,
+                "chat": {"id": json_body["chat_id"]},
+                "poll": {
+                    "id": self.poll_id,
+                    "options": [
+                        {"persistent_id": "dc69-option-first"},
+                        {"persistent_id": "dc69-option-second"},
+                    ],
+                },
+            }
+        else:
+            raise AssertionError("unexpected mocked Telegram method")
+        return TelegramHttpResponse(
+            status_code=200,
+            headers={"Content-Type": "application/json"},
+            body=json.dumps({"ok": True, "result": result}).encode(),
+        )
+
+
+def test_dc69_link_publication_and_response_flow_uses_mocked_transport(
+    integration_session: Session,
+    profile_identity: UUID,
+) -> None:
+    challenge, identity, template_inbox, first_option, second_option = _make_scenario(
+        integration_session,
+        profile_identity,
+        with_association=False,
+        link_identity=False,
+    )
+    assert identity is None
+    student_id = integration_session.scalar(
+        select(ChallengeParticipant.student_id).where(
+            ChallengeParticipant.challenge_id == challenge.id
+        )
+    )
+    assert student_id is not None
+
+    # All service sessions join the rollback-only integration transaction through
+    # savepoints. Commits inside the services therefore remain isolated to this test.
+    connection = integration_session.connection()
+    sessions = sessionmaker(
+        bind=connection,
+        class_=Session,
+        expire_on_commit=False,
+        join_transaction_mode="create_savepoint",
+    )
+    settings = Settings(
+        _env_file=None,
+        telegram_enabled=True,
+        telegram_bot_token=SecretStr(
+            f"{_BOT_ID}:dc69synthetictokenabcdefghijklmnopqrstuvwxyz"
+        ),
+        telegram_bot_username="daily_challenge_test_bot",
+        telegram_webhook_enabled=True,
+        telegram_webhook_bot_id=_BOT_ID,
+        telegram_webhook_secret_current=SecretStr("B" * 43),
+        telegram_link_token_pepper=SecretStr("A" * 43),
+        telegram_link_token_pepper_version="dc69-v1",
+    )
+
+    with sessions() as session:
+        issued = issue_telegram_link(
+            session,
+            settings,
+            student_id=student_id,
+            admin_profile_id=profile_identity,
+        )
+    link_token = issued.deep_link.partition("?start=")[2]
+    assert link_token
+
+    publication = integration_session.scalar(
+        select(MessageOutbox).where(
+            MessageOutbox.challenge_id == challenge.id,
+            MessageOutbox.event_type == "challenge_published",
+        )
+    )
+    assert publication is not None
+    publication.delivery_status = "pending"
+    publication.attempt_count = 0
+    publication.claimed_at = None
+    publication.sent_at = None
+    publication.provider_reference = None
+    integration_session.delete(template_inbox)
+    integration_session.flush()
+
+    transport = _InboundFlowTelegramTransport()
+    provider = TelegramMessagingProvider(
+        settings,
+        sessions,
+        TelegramBotClient(settings, transport),
+    )
+    assert dispatch_telegram_outbox_events(sessions, provider) == 1
+    assert transport.methods == ["getMe", "sendPoll"]
+    association = integration_session.scalar(
+        select(ProviderPollAssociation).where(
+            ProviderPollAssociation.publication_outbox_id == publication.id
+        )
+    )
+    integration_session.expire(publication)
+    assert association is not None
+    assert association.provider_poll_id == transport.poll_id
+    assert publication.provider_reference is not None
+
+    def receive(update: dict[str, object]):
+        normalized = normalize_telegram_update(update, settings)
+        assert normalized is not None
+        with sessions() as session:
+            result = persist_inbound_update(session, settings, normalized)
+            session.commit()
+            return result
+
+    def next_claim(event_kind: str) -> InboundClaim:
+        claims = claim_due_inbound_updates(
+            sessions,
+            provider_account_id=_ACCOUNT_ID,
+            limit=10,
+            lease_seconds=300,
+            event_kind=event_kind,
+        )
+        assert len(claims) == 1
+        return claims[0]
+
+    adult_telegram_user_id = 7_000_000_999
+    private_update = {
+        "update_id": 720_000_000,
+        "message": {
+            "message_id": 1,
+            "from": {"id": adult_telegram_user_id, "is_bot": False},
+            "chat": {"id": adult_telegram_user_id, "type": "private"},
+            "text": f"/start {link_token}",
+        },
+    }
+    private_receipt = receive(private_update)
+    assert private_receipt.accepted and not private_receipt.duplicate
+    assert receive(private_update).duplicate
+    private_claim = next_claim("private_identity_start")
+    assert process_private_start_claim(sessions, settings, private_claim)
+
+    linked_identity = integration_session.scalar(
+        select(StudentExternalIdentity).where(
+            StudentExternalIdentity.student_id == student_id,
+            StudentExternalIdentity.status == "active",
+        )
+    )
+    link_request = integration_session.scalar(
+        select(StudentIdentityLinkRequest).where(
+            StudentIdentityLinkRequest.student_id == student_id
+        )
+    )
+    private_inbox = integration_session.get(
+        MessagingInboundUpdate, private_claim.update_id
+    )
+    assert linked_identity is not None
+    assert linked_identity.provider_user_id == str(adult_telegram_user_id)
+    assert link_request is not None and link_request.status == "consumed"
+    assert private_inbox is not None
+    assert private_inbox.status == "processed"
+    assert private_inbox.normalized_payload is None
+    assert linked_identity.verified_at == private_inbox.received_at
+
+    poll_update = {
+        "update_id": 720_000_010,
+        "poll_answer": {
+            "poll_id": transport.poll_id,
+            "user": {"id": adult_telegram_user_id, "is_bot": False},
+            "option_ids": [0],
+            "option_persistent_ids": ["dc69-option-first"],
+        },
+    }
+    assert receive(poll_update).accepted
+    assert receive(poll_update).duplicate
+    first_result = process_poll_answer_claim(
+        sessions, settings, next_claim("poll_answer")
+    )
+    assert first_result.disposition == "accepted" and first_result.is_correct is True
+
+    changed_update = {
+        "update_id": 720_000_020,
+        "poll_answer": {
+            "poll_id": transport.poll_id,
+            "user": {"id": adult_telegram_user_id, "is_bot": False},
+            "option_ids": [1],
+            "option_persistent_ids": ["dc69-option-second"],
+        },
+    }
+    assert receive(changed_update).accepted
+    changed_result = process_poll_answer_claim(
+        sessions, settings, next_claim("poll_answer")
+    )
+    assert (
+        changed_result.disposition == "accepted" and changed_result.is_correct is False
+    )
+
+    withdrawal_update = {
+        "update_id": 720_000_030,
+        "poll_answer": {
+            "poll_id": transport.poll_id,
+            "user": {"id": adult_telegram_user_id, "is_bot": False},
+            "option_ids": [],
+            "option_persistent_ids": [],
+        },
+    }
+    assert receive(withdrawal_update).accepted
+    withdrawal_result = process_poll_answer_claim(
+        sessions, settings, next_claim("poll_answer")
+    )
+    assert withdrawal_result.disposition == "accepted"
+    assert withdrawal_result.is_correct is None
+
+    current_response = integration_session.scalar(
+        select(ChallengeResponse).where(ChallengeResponse.challenge_id == challenge.id)
+    )
+    history = integration_session.scalars(
+        select(ChallengeResponseHistory)
+        .where(ChallengeResponseHistory.challenge_id == challenge.id)
+        .order_by(ChallengeResponseHistory.provider_sequence)
+    ).all()
+    assert current_response is not None
+    assert current_response.status == "retracted"
+    assert current_response.selected_question_option_id is None
+    assert current_response.selected_option_index is None
+    assert [row.action for row in history] == ["answered", "answered", "retracted"]
+    assert [row.selected_question_option_id for row in history] == [
+        first_option,
+        second_option,
+        None,
+    ]
+    assert all(
+        row.status == "processed" and row.normalized_payload is None
+        for row in integration_session.scalars(
+            select(MessagingInboundUpdate).where(
+                MessagingInboundUpdate.provider_update_id.in_(
+                    ("720000010", "720000020", "720000030")
+                )
+            )
+        )
+    )
+
+    before_stale = (
+        current_response.last_inbound_update_id,
+        current_response.last_sequence_epoch,
+        current_response.last_provider_sequence,
+        current_response.received_at,
+        current_response.updated_at,
+    )
+    history_count = len(history)
+    stale_update = {
+        "update_id": 720_000_025,
+        "poll_answer": {
+            "poll_id": transport.poll_id,
+            "user": {"id": adult_telegram_user_id, "is_bot": False},
+            "option_ids": [0],
+            "option_persistent_ids": ["dc69-option-first"],
+        },
+    }
+    assert receive(stale_update).accepted
+    stale_result = process_poll_answer_claim(
+        sessions, settings, next_claim("poll_answer")
+    )
+    integration_session.expire(current_response)
+    assert stale_result.disposition == "stale"
+    assert (
+        current_response.last_inbound_update_id,
+        current_response.last_sequence_epoch,
+        current_response.last_provider_sequence,
+        current_response.received_at,
+        current_response.updated_at,
+    ) == before_stale
+    assert (
+        integration_session.scalar(
+            select(func.count())
+            .select_from(ChallengeResponseHistory)
+            .where(ChallengeResponseHistory.challenge_id == challenge.id)
+        )
+        == history_count
+    )
+
+    fresh_transport = _InboundFlowTelegramTransport()
+    fresh_sessions = sessionmaker(
+        bind=connection,
+        class_=Session,
+        expire_on_commit=False,
+        join_transaction_mode="create_savepoint",
+    )
+    fresh_provider = TelegramMessagingProvider(
+        settings,
+        fresh_sessions,
+        TelegramBotClient(settings, fresh_transport),
+    )
+    assert dispatch_telegram_outbox_events(fresh_sessions, fresh_provider) == 0
+    assert fresh_transport.methods == []
+
+
+def test_dc69_terminal_duplicate_replay_uses_separate_guarded_process(
+    migrated_integration_engine: Engine, integration_lock
+) -> None:
+    """A child process cannot replay a terminal receipt into changed response state."""
+    bot_id = 9_100_000_000 + uuid4().int % 900_000_000
+    account_id = str(bot_id)
+    settings = Settings(_env_file=None, telegram_webhook_bot_id=bot_id)
+    profile_id = uuid4()
+    with Session(migrated_integration_engine, expire_on_commit=False) as session:
+        session.execute(
+            text("""
+                INSERT INTO auth.users
+                    (id, aud, role, email, raw_app_meta_data, raw_user_meta_data,
+                     created_at, updated_at, is_anonymous)
+                VALUES
+                    (:id, 'authenticated', 'authenticated', :email,
+                     CAST('{}' AS jsonb), CAST('{}' AS jsonb), now(), now(), false)
+            """),
+            {"id": profile_id, "email": f"dc69-{profile_id}@example.test"},
+        )
+        session.execute(
+            text(
+                "INSERT INTO user_profiles(id,display_name) "
+                "VALUES (:id,'DC69 synthetic admin')"
+            ),
+            {"id": profile_id},
+        )
+        challenge, identity, inbox, first_option, _ = _make_scenario(
+            session,
+            profile_id,
+            bot_id=bot_id,
+            account_id=account_id,
+        )
+        assert identity is not None
+        challenge_id = challenge.id
+        inbox_id = inbox.id
+        inbox_claim_token = inbox.claim_token
+        update_id = inbox.provider_update_id
+        update_payload = inbox.normalized_payload
+        payload_json = json.dumps(update_payload)
+        session.commit()
+
+    sessions = sessionmaker(
+        bind=migrated_integration_engine, class_=Session, expire_on_commit=False
+    )
+    with sessions() as session:
+        assert inbox_claim_token is not None
+        claim = InboundClaim(inbox_id, inbox_claim_token)
+        result = process_poll_answer_claim(sessions, settings, claim)
+        assert result.disposition == "accepted" and result.is_correct is True
+
+    def read_snapshot() -> tuple[object, ...]:
+        with Session(migrated_integration_engine) as session:
+            response = session.scalar(
+                select(ChallengeResponse).where(
+                    ChallengeResponse.challenge_id == challenge_id
+                )
+            )
+            assert response is not None
+            correctness = session.scalar(
+                select(QuestionOption.is_correct).where(
+                    QuestionOption.id == response.selected_question_option_id
+                )
+            )
+            history_rows = session.scalars(
+                select(ChallengeResponseHistory)
+                .where(ChallengeResponseHistory.challenge_id == challenge_id)
+                .order_by(ChallengeResponseHistory.recorded_at)
+            ).all()
+            terminal_inbox = session.get(MessagingInboundUpdate, inbox_id)
+            assert terminal_inbox is not None
+            return (
+                (
+                    response.id,
+                    response.status,
+                    response.selected_question_option_id,
+                    response.selected_option_index,
+                    response.last_inbound_update_id,
+                    response.last_sequence_epoch,
+                    response.last_provider_sequence,
+                    response.received_at,
+                    response.created_at,
+                    response.updated_at,
+                    correctness,
+                ),
+                tuple(
+                    (
+                        row.id,
+                        row.action,
+                        row.selected_question_option_id,
+                        row.selected_option_index,
+                        row.inbound_update_id,
+                        row.sequence_epoch,
+                        row.provider_sequence,
+                        row.received_at,
+                        row.recorded_at,
+                        (
+                            session.scalar(
+                                select(QuestionOption.is_correct).where(
+                                    QuestionOption.id == row.selected_question_option_id
+                                )
+                            )
+                            if row.selected_question_option_id is not None
+                            else None
+                        ),
+                    )
+                    for row in history_rows
+                ),
+                (
+                    terminal_inbox.status,
+                    terminal_inbox.normalized_payload,
+                    terminal_inbox.attempt_count,
+                    terminal_inbox.available_at,
+                    terminal_inbox.claim_token,
+                    terminal_inbox.claimed_at,
+                    terminal_inbox.lease_expires_at,
+                    terminal_inbox.processed_at,
+                    terminal_inbox.last_error_code,
+                    terminal_inbox.received_at,
+                    terminal_inbox.created_at,
+                    terminal_inbox.updated_at,
+                ),
+            )
+
+    before = read_snapshot()
+    assert before[0][2] == first_option
+    assert before[0][-1] is True
+    assert before[2][0] == "processed" and before[2][1] is None
+
+    parent_backend_pid = integration_lock.execute(
+        text("SELECT pg_backend_pid()")
+    ).scalar_one()
+    integration_lock.rollback()
+
+    child_code = f"""
+import json
+import sys
+from sqlalchemy import event
+from sqlalchemy.orm import Session, sessionmaker
+from app.core.config import Settings
+from app.modules.messaging.inbound_repository import persist_inbound_update
+from app.modules.messaging.telegram_webhook import NormalizedInboundUpdate
+from sqlalchemy import text
+from tests.integration_support.database import (
+    create_integration_engine, load_integration_target, verify_integration_database,
+)
+
+target = load_integration_target(__import__('os').environ)
+engine = create_integration_engine(target)
+
+def check_parent_lock_before_write(
+    _connection, cursor, statement, _parameters, _context, _executemany
+):
+    words = statement.lstrip().split(maxsplit=1)
+    first_word = words[0].upper() if words else ''
+    if first_word in {{
+        'INSERT', 'UPDATE', 'DELETE', 'MERGE', 'CREATE', 'ALTER', 'DROP',
+        'TRUNCATE', 'GRANT', 'REVOKE',
+    }}:
+        cursor.execute('''SELECT EXISTS (
+            SELECT 1 FROM pg_locks
+            WHERE locktype = 'advisory' AND granted
+              AND pid = %s
+              AND classid = 0 AND objid = 420042 AND objsubid = 1
+        )''', ({parent_backend_pid},))
+        held = cursor.fetchone()
+        if held is None or not held[0]:
+            raise RuntimeError('parent integration lock is not held')
+
+event.listen(engine, 'before_cursor_execute', check_parent_lock_before_write)
+with engine.connect() as connection:
+    verify_integration_database(connection, target)
+    parent_lock_held = connection.execute(
+        text('''SELECT EXISTS (
+            SELECT 1 FROM pg_locks
+            WHERE locktype = 'advisory' AND granted
+              AND pid = :parent_pid
+              AND classid = 0 AND objid = 420042 AND objsubid = 1
+        )'''),
+        {{'parent_pid': {parent_backend_pid}}},
+    ).scalar_one()
+    connection.rollback()
+if not parent_lock_held:
+    raise SystemExit('parent integration lock is not held')
+bot_id = {bot_id}
+settings = Settings(_env_file=None, telegram_webhook_bot_id=bot_id)
+factory = sessionmaker(bind=engine, class_=Session, expire_on_commit=False)
+duplicate = NormalizedInboundUpdate(
+    provider_update_id={update_id!r}, provider_sequence=77,
+    event_kind='poll_answer',
+    normalized_payload=json.loads({payload_json!r}),
+    rate_limit_subject_digest=b'',
+)
+with factory() as session:
+    receipt = persist_inbound_update(session, settings, duplicate)
+    session.commit()
+if not receipt.duplicate:
+    raise SystemExit(3)
+import app.modules.messaging.inbound_dispatch as dispatch
+dispatch.get_settings = lambda: settings
+dispatch.get_session_factory = lambda _settings: factory
+raise SystemExit(dispatch.main([]))
+"""
+    child = subprocess.run(
+        [sys.executable, "-c", child_code],
+        cwd=os.path.dirname(os.path.dirname(os.path.dirname(__file__))),
+        env=os.environ.copy(),
+        capture_output=True,
+        text=True,
+        timeout=45,
+        check=False,
+    )
+    assert child.returncode == 0, "guarded child process replay failed"
+    assert child.stdout.strip() == (
+        "Processed 0 private identity update(s); persisted 0 poll response(s), "
+        "ignored 0 stale update(s)."
+    )
+    assert read_snapshot() == before
 
 
 def _add_poll_answer(
