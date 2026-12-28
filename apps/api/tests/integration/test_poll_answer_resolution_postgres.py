@@ -95,6 +95,9 @@ def _make_scenario(
     payload_provider_user_id: str | None = None,
     link_identity: bool = True,
     publication_at: datetime | None = None,
+    learning_group_id: UUID | None = None,
+    eligible_student_id: UUID | None = None,
+    challenge_date: date | None = None,
 ) -> tuple[
     Challenge,
     StudentExternalIdentity | None,
@@ -108,7 +111,7 @@ def _make_scenario(
     grade_id = session.scalar(
         text("SELECT id FROM academic_classes WHERE grade_level=3 LIMIT 1")
     )
-    group_id = session.scalar(
+    group_id = learning_group_id or session.scalar(
         text(
             "INSERT INTO learning_groups(name,owner_user_profile_id) "
             "VALUES (:name,:owner) RETURNING id"
@@ -150,14 +153,15 @@ def _make_scenario(
     session.execute(
         text("UPDATE questions SET status='published' WHERE id=:id"), {"id": question}
     )
-    eligible_student_id = uuid4()
-    session.execute(
-        text(
-            "INSERT INTO students(id,display_name,academic_class_id) "
-            "VALUES (:id,'DC67 eligible student',:grade)"
-        ),
-        {"id": eligible_student_id, "grade": grade_id},
-    )
+    if eligible_student_id is None:
+        eligible_student_id = uuid4()
+        session.execute(
+            text(
+                "INSERT INTO students(id,display_name,academic_class_id) "
+                "VALUES (:id,'DC67 eligible student',:grade)"
+            ),
+            {"id": eligible_student_id, "grade": grade_id},
+        )
     linked_student_id = eligible_student_id
     if not participant:
         linked_student_id = uuid4()
@@ -172,7 +176,7 @@ def _make_scenario(
         learning_group_id=group_id,
         question_id=question,
         created_by_user_profile_id=profile_id,
-        challenge_date=date.today(),
+        challenge_date=challenge_date or date.today(),
         time_zone="Asia/Kolkata",
         closes_at=now + timedelta(days=1),
     )
@@ -262,13 +266,24 @@ def _make_scenario(
         publication.sent_at = now
         publication.provider_reference = reference
 
-    mapping = TelegramGroupMapping(
-        learning_group_id=group_id,
-        telegram_chat_id=chat_id,
-        registration_status="active",
-        registered_by_user_profile_id=profile_id,
-    )
-    session.add(mapping)
+    mapping = None
+    if (
+        session.scalar(
+            text(
+                "SELECT id FROM telegram_group_mappings "
+                "WHERE learning_group_id=:group_id"
+            ),
+            {"group_id": group_id},
+        )
+        is None
+    ):
+        mapping = TelegramGroupMapping(
+            learning_group_id=group_id,
+            telegram_chat_id=chat_id,
+            registration_status="active",
+            registered_by_user_profile_id=profile_id,
+        )
+        session.add(mapping)
     identity = None
     if link_identity:
         identity = StudentExternalIdentity(
@@ -314,7 +329,7 @@ def _make_scenario(
     )
     session.add(inbound)
     session.flush()
-    if with_association:
+    if with_association and mapping is not None:
         mapping.telegram_chat_id = -(20_000_000_000 + uuid4().int % 1_000_000_000)
         session.flush()
     return challenge, identity, inbound, first_option, second_option

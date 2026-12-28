@@ -21,6 +21,11 @@ from app.modules.messaging.models import (
 )
 from app.modules.messaging.providers.telegram import validate_poll_reference
 from app.modules.questions.models import QuestionOption
+from app.modules.scoring.badges import (
+    BadgeDefinitionMismatch,
+    BadgeEvidenceMismatch,
+    evaluate_settlement_badges,
+)
 from app.modules.scoring.models import ChallengeScoreSettlement, PointTransaction
 from app.modules.users.models import ApplicationRole
 from app.modules.users.services import ActiveUserProfile
@@ -131,7 +136,30 @@ def settle_challenge(
             )
         )
         if existing is not None:
+            group = session.scalar(
+                select(LearningGroup)
+                .where(LearningGroup.id == initial.learning_group_id)
+                .execution_options(populate_existing=True)
+                .with_for_update()
+            )
+            challenge = session.scalar(
+                select(Challenge)
+                .where(Challenge.id == challenge_id)
+                .execution_options(populate_existing=True)
+                .with_for_update()
+            )
+            if group is None or challenge is None:
+                raise _not_found()
+            _authorize_group(current, group)
+            if (
+                challenge.status != "closed"
+                or challenge.learning_group_id != initial.learning_group_id
+                or existing.provider_poll_association_id != association.id
+            ):
+                raise _not_ready()
+            evaluate_settlement_badges(session, existing.id, group.id)
             session.commit()
+            session.refresh(existing)
             return SettlementResult(existing, False)
         if not _readiness_is_clear(session, initial, association):
             raise _not_ready()
@@ -214,12 +242,21 @@ def settle_challenge(
             for item in outcomes
         )
         session.flush()
+        evaluate_settlement_badges(session, settlement.id, group.id)
         session.commit()
         session.refresh(settlement)
         return SettlementResult(settlement, True)
     except HTTPException:
         session.rollback()
         raise
+    except BadgeEvidenceMismatch:
+        session.rollback()
+        raise _not_ready() from None
+    except BadgeDefinitionMismatch:
+        session.rollback()
+        raise HTTPException(
+            status.HTTP_503_SERVICE_UNAVAILABLE, "Database is unavailable."
+        ) from None
     except SQLAlchemyError:
         session.rollback()
         raise HTTPException(
