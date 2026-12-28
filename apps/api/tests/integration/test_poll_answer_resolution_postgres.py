@@ -637,7 +637,7 @@ def test_dc69_link_publication_and_response_flow_uses_mocked_transport(
 
 
 def test_dc69_terminal_duplicate_replay_uses_separate_guarded_process(
-    migrated_integration_engine: Engine,
+    migrated_integration_engine: Engine, integration_lock
 ) -> None:
     """A child process cannot replay a terminal receipt into changed response state."""
     bot_id = 9_100_000_000 + uuid4().int % 900_000_000
@@ -747,6 +747,8 @@ def test_dc69_terminal_duplicate_replay_uses_separate_guarded_process(
                 (
                     terminal_inbox.status,
                     terminal_inbox.normalized_payload,
+                    terminal_inbox.attempt_count,
+                    terminal_inbox.available_at,
                     terminal_inbox.claim_token,
                     terminal_inbox.claimed_at,
                     terminal_inbox.lease_expires_at,
@@ -763,6 +765,11 @@ def test_dc69_terminal_duplicate_replay_uses_separate_guarded_process(
     assert before[0][-1] is True
     assert before[2][0] == "processed" and before[2][1] is None
 
+    parent_backend_pid = integration_lock.execute(
+        text("SELECT pg_backend_pid()")
+    ).scalar_one()
+    integration_lock.rollback()
+
     child_code = f"""
 import json
 import sys
@@ -770,6 +777,7 @@ from sqlalchemy.orm import Session, sessionmaker
 from app.core.config import Settings
 from app.modules.messaging.inbound_repository import persist_inbound_update
 from app.modules.messaging.telegram_webhook import NormalizedInboundUpdate
+from sqlalchemy import text
 from tests.integration_support.database import (
     create_integration_engine, load_integration_target, verify_integration_database,
 )
@@ -778,6 +786,18 @@ target = load_integration_target(__import__('os').environ)
 engine = create_integration_engine(target)
 with engine.connect() as connection:
     verify_integration_database(connection, target)
+    parent_lock_held = connection.execute(
+        text('''SELECT EXISTS (
+            SELECT 1 FROM pg_locks
+            WHERE locktype = 'advisory' AND granted
+              AND pid = :parent_pid
+              AND classid = 0 AND objid = 420042 AND objsubid = 1
+        )'''),
+        {{'parent_pid': {parent_backend_pid}}},
+    ).scalar_one()
+    connection.rollback()
+if not parent_lock_held:
+    raise SystemExit('parent integration lock is not held')
 bot_id = {bot_id}
 settings = Settings(_env_file=None, telegram_webhook_bot_id=bot_id)
 factory = sessionmaker(bind=engine, class_=Session, expire_on_commit=False)
