@@ -6,7 +6,11 @@ from uuid import UUID
 from fastapi import APIRouter, Depends, Response, status
 from sqlalchemy.orm import Session
 
-from app.modules.scoring import services
+from app.modules.scoring import read_models, services
+from app.modules.scoring.read_schemas import (
+    GroupLeaderboardResponse,
+    StudentProgressResponse,
+)
 from app.modules.scoring.schemas import SettlementResponse
 from app.modules.users.models import ApplicationRole
 from app.modules.users.services import (
@@ -44,3 +48,30 @@ def settle_challenge(
         correct_count=settlement.correct_count,
         settled_at=settlement.settled_at,
     )
+
+
+@router.get(
+    "/groups/{group_id}/leaderboard",
+    response_model=GroupLeaderboardResponse,
+)
+def get_group_leaderboard(
+    group_id: UUID,
+    current: Annotated[ActiveUserProfile, Depends(_staff)],
+    session: Annotated[Session, Depends(get_user_session)],
+) -> GroupLeaderboardResponse:
+    """Read all-time settled rankings for an authorized learning group."""
+    return read_models.get_group_leaderboard(session, current, group_id)
+
+
+@router.get(
+    "/groups/{group_id}/students/{student_id}/progress",
+    response_model=StudentProgressResponse,
+)
+def get_student_progress(
+    group_id: UUID,
+    student_id: UUID,
+    current: Annotated[ActiveUserProfile, Depends(_staff)],
+    session: Annotated[Session, Depends(get_user_session)],
+) -> StudentProgressResponse:
+    """Read authorized all-time progress from settled ledger evidence."""
+    return read_models.get_student_progress(session, current, group_id, student_id)
