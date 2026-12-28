@@ -7,7 +7,7 @@ from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 from sqlalchemy import exists, func, or_, select
-from sqlalchemy.orm import Session, sessionmaker
+from sqlalchemy.orm import Session
 
 from app.core.config import Settings
 from app.modules.challenges.models import Challenge, ChallengeParticipant
@@ -19,6 +19,7 @@ from app.modules.messaging.inbound_repository import (
     SEQUENCE_BOUNDARY_AMBIGUOUS,
     SEQUENCE_BOUNDARY_UNRESOLVED,
     InboundClaim,
+    acquire_provider_sequence_lock,
 )
 from app.modules.messaging.models import (
     MessageOutbox,
@@ -92,25 +93,50 @@ class _ResolutionFailure(Exception):
         self.retryable = retryable
 
 
-def resolve_poll_answer_claim(
-    session_factory: sessionmaker[Session],
-    settings: Settings,
-    claim: InboundClaim,
-) -> PollAnswerResolution:
-    """Validate one claimed update without persisting response/history state."""
-    with session_factory() as session:
-        result = resolve_poll_answer_in_session(session, settings, claim)
-        if not result.claim_owned:
-            session.rollback()
-            return result
-        session.commit()
-        return result
-
-
 def resolve_poll_answer_in_session(
     session: Session, settings: Settings, claim: InboundClaim
 ) -> PollAnswerResolution:
     """Resolve within a caller-owned transaction for DC-68 atomic handoff."""
+    if settings.telegram_webhook_bot_id is not None:
+        acquire_provider_sequence_lock(
+            session,
+            provider=PROVIDER_TELEGRAM,
+            provider_account_id=str(settings.telegram_webhook_bot_id),
+        )
+    claim_hint = session.execute(
+        select(
+            MessagingInboundUpdate.provider,
+            MessagingInboundUpdate.provider_account_id,
+            MessagingInboundUpdate.event_kind,
+            MessagingInboundUpdate.normalized_payload,
+        ).where(
+            MessagingInboundUpdate.id == claim.update_id,
+            MessagingInboundUpdate.status == "processing",
+            MessagingInboundUpdate.claim_token == claim.claim_token,
+        )
+    ).one_or_none()
+    if claim_hint is not None:
+        hint_provider, hint_account, hint_kind, hint_payload = claim_hint
+        hint_poll_id = (
+            hint_payload.get("poll_id") if isinstance(hint_payload, dict) else None
+        )
+        if (
+            hint_provider == PROVIDER_TELEGRAM
+            and hint_kind == "poll_answer"
+            and isinstance(hint_poll_id, str)
+        ):
+            session.execute(
+                select(ProviderPollAssociation.id, MessageOutbox.id)
+                .join(
+                    MessageOutbox,
+                    MessageOutbox.id == ProviderPollAssociation.publication_outbox_id,
+                )
+                .where(
+                    ProviderPollAssociation.provider == hint_provider,
+                    ProviderPollAssociation.provider_account_id == hint_account,
+                    ProviderPollAssociation.provider_poll_id == hint_poll_id,
+                )
+            ).first()
     inbox = session.scalar(
         select(MessagingInboundUpdate)
         .where(

@@ -40,6 +40,17 @@ class InboundClaim:
     claim_token: UUID
 
 
+def acquire_provider_sequence_lock(
+    session: Session, *, provider: str, provider_account_id: str
+) -> None:
+    """Serialize receipt and response processing for one provider account."""
+    lock_key = f"{provider}:{provider_account_id}"
+    session.execute(
+        text("SELECT pg_advisory_xact_lock(hashtextextended(:lock_key, 0))"),
+        {"lock_key": lock_key},
+    )
+
+
 def persist_inbound_update(
     session: Session,
     settings: Settings,
@@ -49,10 +60,8 @@ def persist_inbound_update(
     if settings.telegram_webhook_bot_id is None:
         raise ValueError("webhook_configuration_missing")
     account_id = str(settings.telegram_webhook_bot_id)
-    lock_key = f"{PROVIDER_TELEGRAM}:{account_id}"
-    session.execute(
-        text("SELECT pg_advisory_xact_lock(hashtextextended(:lock_key, 0))"),
-        {"lock_key": lock_key},
+    acquire_provider_sequence_lock(
+        session, provider=PROVIDER_TELEGRAM, provider_account_id=account_id
     )
 
     existing_id = session.scalar(

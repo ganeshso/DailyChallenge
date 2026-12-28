@@ -211,9 +211,9 @@ The Mermaid diagram below provides an editable representation of the same model.
 
 ## DC-64 inbound response architecture overlay
 
-This approved architecture overlay references existing `students`, `user_profiles`, `challenge_participants`, `question_options`, and `message_outbox`. DC-65 implements `messaging_inbound_updates`; DC-66 implements the two identity tables; DC-67 implements `provider_poll_associations`. Only current response and history tables remain proposed for DC-68. The response-to-participant relationship uses the exact composite `(challenge_id, student_id)` key, so an ineligible student cannot be represented. The poll association references the original sent publication event, not the current group mapping. Detailed keys, checks, indexes, retention, and RLS are in [Database Design](04-Database-Design.md#dc-64-inbound-response-schema-partially-implemented) and [ADR-011](decisions/ADR-011-secure-inbound-responses-and-student-identity-linking.md).
+This approved architecture overlay references existing `students`, `user_profiles`, `challenge_participants`, `question_options`, and `message_outbox`. DC-65 implements `messaging_inbound_updates`; DC-66 implements the two identity tables; DC-67 implements `provider_poll_associations`. DC-68 implements current response and append-only history tables in revision `0016_challenge_responses_history`. The response-to-participant relationship uses the exact composite `(challenge_id, student_id)` key, so an ineligible student cannot be represented. The poll association references the original sent publication event, not the current group mapping. Detailed keys, checks, indexes, retention, and RLS are in [Database Design](04-Database-Design.md#dc-64-inbound-response-schema-implemented-through-dc-68) and [ADR-011](decisions/ADR-011-secure-inbound-responses-and-student-identity-linking.md).
 
-![DC-67 inbound identity and poll association snapshot, with DC-68 responses proposed](images/dc64-proposed-inbound-response-erd.svg)
+![DC-68 inbound response, identity, and poll association tables](images/dc64-inbound-response-erd.svg)
 
 ```mermaid
 erDiagram
@@ -319,4 +319,4 @@ erDiagram
     }
 ```
 
-The visual snapshot retains the ADR-011 response and history tables as proposed DC-68 entities. Identity, inbound, and original poll association tables are implemented and shown in the core diagram above.
+The visual snapshot includes the implemented DC-68 response and history tables alongside identity, inbound, and original poll association tables.
