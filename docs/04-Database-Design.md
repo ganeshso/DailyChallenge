@@ -561,6 +561,8 @@ Daily Star is earned once per correct settled challenge and can repeat across ch
 
 Settlement, ledger, badge-definition, and award tables are API-owned. All enable RLS, create no browser policies, and revoke direct `PUBLIC`, `anon`, and `authenticated` privileges. Only trusted API operations after verified role and resource authorization may read/write them. All references are historical and restrictive; no cascade deletion or cleanup job is proposed. Settlement/ledger/award rows and badge definitions are immutable and audit times are persisted; there is no mutable point total.
 
+DC-76 validates the persisted evidence path without changing the schema: a guarded rollback-isolated synthetic workflow processes final responses, blocks settlement on an unresolved timely receipt, settles the complete participant ledger, awards eligible badges, and reads group-scoped leaderboard/progress results through their HTTP routes. Existing focused tests continue to cover PostgreSQL constraints, cross-version badge uniqueness, concurrent settlement, rollback, and single-statement read snapshots. The expected Alembic head remains `0019_badges`; no migration or pagination schema is part of DC-76.
+
 ## Open questions for later stories
 
 - Confirm whether future school or section entities are needed; `academic_classes` currently means a canonical grade level, not a school-specific classroom.
