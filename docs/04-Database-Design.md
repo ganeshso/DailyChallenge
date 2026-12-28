@@ -512,7 +512,7 @@ DC-68 derives response correctness server-side by joining the selected option to
 
 ## DC-71 accepted scoring and rewards design entities; DC-72 persistence implementation
 
-This design reuses the implemented `challenges`, `challenge_participants`, `provider_poll_associations`, `challenge_responses`, and `challenge_response_history`. It does not add another response or answer evaluation table. The accepted design relationships are shown in the [DC-71 ERD](05-Database-ERD.md#dc-71-accepted-scoring-and-rewards-design-not-implemented) and its [scalable SVG](images/dc71-scoring-rewards-domain-erd.svg). The accepted decision, readiness algorithm, API contracts, ranking and blocker policy are in [ADR-012](decisions/ADR-012-scoring-and-rewards-architecture.md).
+This design reuses the implemented `challenges`, `challenge_participants`, `provider_poll_associations`, `challenge_responses`, and `challenge_response_history`. It does not add another response or answer evaluation table. The accepted design relationships are shown in the [DC-71 ERD](05-Database-ERD.md#dc-71-accepted-scoring-and-rewards-design-dc-72-persistence-implemented) and its [scalable SVG](images/dc71-scoring-rewards-domain-erd.svg). The accepted decision, readiness algorithm, API contracts, ranking and blocker policy are in [ADR-012](decisions/ADR-012-scoring-and-rewards-architecture.md).
 
 ### `challenge_score_settlements` (implemented in revision 0017)
 
