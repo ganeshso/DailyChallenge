@@ -1,0 +1,119 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1500" height="960" viewBox="0 0 1500 960" role="img" aria-labelledby="title description">
+  <title id="title">Proposed DC-71 scoring and rewards domain ERD</title>
+  <desc id="description">Implemented challenge, participant, poll association, response, student and group context tables are gray. Proposed immutable settlement, point ledger, badge definition and award tables are blue.</desc>
+  <defs>
+    <marker id="arrow" markerWidth="10" markerHeight="8" refX="9" refY="4" orient="auto">
+      <path d="M0,0 L10,4 L0,8 z" fill="#536273"/>
+    </marker>
+    <style>
+      .title { font: 700 28px Arial, sans-serif; fill: #172b4d; }
+      .subtitle { font: 15px Arial, sans-serif; fill: #44546f; }
+      .box-title { font: 700 16px Arial, sans-serif; fill: #172b4d; }
+      .field { font: 13px Arial, sans-serif; fill: #253858; }
+      .note { font: 12px Arial, sans-serif; fill: #44546f; }
+      .implemented { fill: #f4f5f7; stroke: #7a869a; stroke-width: 2; }
+      .proposed { fill: #e9f2ff; stroke: #0052cc; stroke-width: 2.5; }
+      .rel { fill: none; stroke: #536273; stroke-width: 1.8; marker-end: url(#arrow); }
+      .rel-label { font: 12px Arial, sans-serif; fill: #344563; }
+    </style>
+  </defs>
+  <rect width="1500" height="960" fill="#ffffff"/>
+  <text x="42" y="48" class="title">Proposed scoring and rewards domain - DC-71</text>
+  <text x="42" y="76" class="subtitle">Gray = implemented source evidence; blue = proposed only, not in the current database</text>
+
+  <path class="rel" d="M245 225 C245 260 430 260 430 305"/>
+  <text x="265" y="254" class="rel-label">challenge_id</text>
+  <path class="rel" d="M625 205 C625 250 545 255 545 305"/>
+  <text x="580" y="250" class="rel-label">original successful poll</text>
+  <path class="rel" d="M430 460 C430 500 370 510 370 555"/>
+  <text x="385" y="510" class="rel-label">one per participant</text>
+  <path class="rel" d="M930 190 C930 410 590 470 590 555"/>
+  <text x="760" y="390" class="rel-label">exact latest accepted response/history</text>
+  <path class="rel" d="M760 390 C875 390 900 470 980 555"/>
+  <text x="866" y="455" class="rel-label">triggering settlement</text>
+  <path class="rel" d="M1210 225 C1210 365 1145 450 1105 555"/>
+  <text x="1190" y="400" class="rel-label">definition</text>
+  <path class="rel" d="M245 755 C520 900 820 900 980 700"/>
+  <text x="510" y="886" class="rel-label">student</text>
+  <path class="rel" d="M620 755 C760 810 890 790 980 700"/>
+  <text x="790" y="796" class="rel-label">learning group</text>
+  <path class="rel" d="M245 225 C530 430 810 625 980 640"/>
+  <text x="665" y="548" class="rel-label">challenge scope: Daily Star</text>
+
+  <g transform="translate(42 112)">
+    <rect class="implemented" width="300" height="145" rx="10"/>
+    <text x="16" y="27" class="box-title">challenges - implemented</text>
+    <text x="16" y="56" class="field">id PK</text>
+    <text x="16" y="78" class="field">learning_group_id FK</text>
+    <text x="16" y="100" class="field">status, closes_at, closed_at</text>
+    <text x="16" y="122" class="field">DC-53 / lifecycle and cutoff source</text>
+  </g>
+  <g transform="translate(480 112)">
+    <rect class="implemented" width="300" height="145" rx="10"/>
+    <text x="16" y="27" class="box-title">provider_poll_associations</text>
+    <text x="16" y="56" class="field">id PK, publication_outbox_id FK</text>
+    <text x="16" y="78" class="field">original provider/account/poll</text>
+    <text x="16" y="100" class="field">frozen option mapping</text>
+    <text x="16" y="122" class="field">DC-67 / immutable sent poll evidence</text>
+  </g>
+  <g transform="translate(880 112)">
+    <rect class="implemented" width="300" height="145" rx="10"/>
+    <text x="16" y="27" class="box-title">responses and history</text>
+    <text x="16" y="56" class="field">challenge_responses</text>
+    <text x="16" y="78" class="field">challenge_response_history</text>
+    <text x="16" y="100" class="field">current accepted state + audit trail</text>
+    <text x="16" y="122" class="field">DC-68 / correctness source</text>
+  </g>
+  <g transform="translate(1240 112)">
+    <rect class="implemented" width="220" height="145" rx="10"/>
+    <text x="16" y="27" class="box-title">existing scope</text>
+    <text x="16" y="58" class="field">challenge_participants</text>
+    <text x="16" y="80" class="field">students</text>
+    <text x="16" y="102" class="field">learning_groups</text>
+    <text x="16" y="124" class="field">immutable eligibility</text>
+  </g>
+
+  <g transform="translate(325 305)">
+    <rect class="proposed" width="430" height="155" rx="10"/>
+    <text x="18" y="30" class="box-title">challenge_score_settlements - proposed</text>
+    <text x="18" y="58" class="field">id PK; challenge_id FK + UNIQUE</text>
+    <text x="18" y="80" class="field">original poll association; policy_version</text>
+    <text x="18" y="102" class="field">strict effective cutoff; participant/outcome counts</text>
+    <text x="18" y="124" class="field">settled_by; settled_at; immutable</text>
+  </g>
+  <g transform="translate(1000 305)">
+    <rect class="proposed" width="330" height="155" rx="10"/>
+    <text x="18" y="30" class="box-title">badges - proposed</text>
+    <text x="18" y="58" class="field">id PK; code + version UNIQUE</text>
+    <text x="18" y="80" class="field">display name; award scope</text>
+    <text x="18" y="102" class="field">Daily Star: per challenge</text>
+    <text x="18" y="124" class="field">Maths Explorer: per learning group</text>
+  </g>
+
+  <g transform="translate(230 555)">
+    <rect class="proposed" width="500" height="200" rx="10"/>
+    <text x="18" y="30" class="box-title">point_transactions - proposed append-only ledger</text>
+    <text x="18" y="60" class="field">id PK; settlement_id + challenge_id FK</text>
+    <text x="18" y="84" class="field">challenge_id + student_id composite participant FK</text>
+    <text x="18" y="108" class="field">optional final response + exact history evidence</text>
+    <text x="18" y="132" class="field">outcome: correct / incorrect / retracted / unanswered</text>
+    <text x="18" y="156" class="field">points: 10 or explicit zero under scoring-v1</text>
+    <text x="18" y="180" class="field">UNIQUE (settlement_id, student_id); no balance counter</text>
+  </g>
+  <g transform="translate(980 555)">
+    <rect class="proposed" width="350" height="200" rx="10"/>
+    <text x="18" y="30" class="box-title">student_badges - proposed</text>
+    <text x="18" y="60" class="field">id PK; badge_id + award scope FK</text>
+    <text x="18" y="84" class="field">student_id; learning_group_id</text>
+    <text x="18" y="108" class="field">optional challenge_id; triggering settlement</text>
+    <text x="18" y="132" class="field">awarded_at; created_at</text>
+    <text x="18" y="156" class="field">partial unique challenge/group award indexes</text>
+    <text x="18" y="180" class="field">No bonus points; immutable award evidence</text>
+  </g>
+
+  <rect x="42" y="812" width="28" height="20" rx="4" class="implemented"/>
+  <text x="80" y="827" class="note">Implemented source evidence</text>
+  <rect x="285" y="812" width="28" height="20" rx="4" class="proposed"/>
+  <text x="323" y="827" class="note">Proposed only - no current models, migrations, or tables</text>
+  <text x="42" y="930" class="subtitle">All point totals are derived from committed ledger rows; zero outcomes are explicit rows. See ADR-012 for constraints, readiness, locks, APIs, and staff-only access.</text>
+</svg>

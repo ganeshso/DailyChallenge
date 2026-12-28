@@ -320,3 +320,112 @@ erDiagram
 ```
 
 The visual snapshot includes the implemented DC-68 response and history tables alongside identity, inbound, and original poll association tables.
+
+## DC-71 proposed scoring and rewards overlay
+
+The following entities and relations are proposed by [ADR-012](decisions/ADR-012-scoring-and-rewards-architecture.md). The current PostgreSQL schema stops at revision `0016_challenge_responses_history`; these blue entities are not implemented. The settlement points back to the original successful poll association and the immutable participant snapshot, and the ledger can retain the exact final response/history evidence without duplicating response data.
+
+![Proposed DC-71 scoring and rewards domain ERD](images/dc71-scoring-rewards-domain-erd.svg)
+
+[View scalable proposed scoring and rewards ERD](images/dc71-scoring-rewards-domain-erd.svg)
+
+```mermaid
+erDiagram
+    CHALLENGES ||--o| CHALLENGE_SCORE_SETTLEMENTS : "one immutable settlement"
+    PROVIDER_POLL_ASSOCIATIONS ||--o| CHALLENGE_SCORE_SETTLEMENTS : "original sent poll evidence"
+    CHALLENGE_SCORE_SETTLEMENTS ||--|{ POINT_TRANSACTIONS : "one result per snapshot student"
+    CHALLENGE_PARTICIPANTS ||--o| POINT_TRANSACTIONS : "composite eligible student FK"
+    CHALLENGE_RESPONSES o|--o| POINT_TRANSACTIONS : "final accepted current state"
+    CHALLENGE_RESPONSE_HISTORY o|--o| POINT_TRANSACTIONS : "exact final history evidence"
+    BADGES ||--o{ STUDENT_BADGES : "versioned definition"
+    STUDENTS ||--o{ STUDENT_BADGES : "earned by"
+    LEARNING_GROUPS ||--o{ STUDENT_BADGES : "award scope"
+    CHALLENGES o|--o{ STUDENT_BADGES : "Daily Star challenge scope"
+    CHALLENGE_SCORE_SETTLEMENTS ||--o{ STUDENT_BADGES : "triggering settlement"
+
+    CHALLENGES {
+        uuid id PK
+        uuid learning_group_id FK
+        text status
+        timestamptz closes_at
+        timestamptz closed_at
+    }
+    PROVIDER_POLL_ASSOCIATIONS {
+        uuid id PK
+        uuid publication_outbox_id FK
+        text provider_account_id
+        text provider_poll_id
+    }
+    CHALLENGE_PARTICIPANTS {
+        uuid challenge_id PK
+        uuid student_id PK
+    }
+    CHALLENGE_RESPONSES {
+        uuid id PK
+        uuid challenge_id FK
+        uuid student_id FK
+        text status
+        uuid last_inbound_update_id FK
+    }
+    CHALLENGE_RESPONSE_HISTORY {
+        uuid id PK
+        uuid challenge_response_id FK
+        uuid challenge_id FK
+        uuid student_id FK
+        uuid selected_question_option_id FK
+    }
+    STUDENTS {
+        uuid id PK
+    }
+    LEARNING_GROUPS {
+        uuid id PK
+    }
+    CHALLENGE_SCORE_SETTLEMENTS {
+        uuid id PK
+        uuid challenge_id UK
+        uuid provider_poll_association_id FK
+        text policy_version
+        timestamptz closes_at_snapshot
+        timestamptz closed_at_snapshot
+        timestamptz effective_cutoff
+        integer participant_count
+        integer answered_count
+        integer correct_count
+        uuid settled_by_user_profile_id FK
+        timestamptz settled_at
+        timestamptz created_at
+    }
+    POINT_TRANSACTIONS {
+        uuid id PK
+        uuid settlement_id FK
+        uuid challenge_id FK
+        uuid student_id FK
+        uuid final_response_id FK
+        uuid final_response_history_id FK
+        text outcome
+        integer points
+        timestamptz created_at
+    }
+    BADGES {
+        uuid id PK
+        text code
+        text definition_version
+        text display_name
+        text award_scope
+        timestamptz created_at
+    }
+    STUDENT_BADGES {
+        uuid id PK
+        uuid badge_id FK
+        text award_scope FK
+        uuid student_id FK
+        uuid learning_group_id FK
+        uuid challenge_id FK
+        uuid triggering_settlement_id FK
+        timestamptz awarded_at
+        timestamptz created_at
+    }
+
+```
+
+`point_transactions` has one row for every participant in a settlement, including zero-point outcomes. The participant relationship is the existing composite `(challenge_id, student_id)` key. Badge awards are repeatable per challenge for Daily Star and unique per student/group for Maths Explorer; neither creates points. Full column constraints, immutable evidence rules, indexes, and access controls remain proposed and are documented in [Database Design](04-Database-Design.md#dc-71-proposed-scoring-and-rewards-entities-not-implemented).
