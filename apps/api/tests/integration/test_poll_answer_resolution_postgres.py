@@ -966,7 +966,7 @@ def test_duplicate_and_stale_sequences_do_not_touch_current_response_or_history(
         integration_session,
         first_inbox,
         payload_template=payload_template,
-        sequence=77,
+        sequence=79,
         option_ids=[1],
         persistent_ids=["stable-second"],
     )
@@ -1021,6 +1021,103 @@ def test_duplicate_and_stale_sequences_do_not_touch_current_response_or_history(
         is out_of_order.normalized_payload
         is None
     )
+
+
+def test_concurrent_newer_response_refreshes_locked_identity_map_state(
+    integration_session: Session,
+    profile_identity: UUID,
+    migrated_integration_engine,
+) -> None:
+    challenge, _, first_inbox, _, _ = _make_scenario(
+        integration_session, profile_identity
+    )
+    payload_template = dict(first_inbox.normalized_payload)
+    assert _process(integration_session, first_inbox).disposition == "accepted"
+
+    response = integration_session.scalar(
+        select(ChallengeResponse).where(ChallengeResponse.challenge_id == challenge.id)
+    )
+    assert response is not None
+    assert response.last_provider_sequence == 77
+    integration_session.commit()
+
+    # Session A deliberately retains the sequence 77 instance in its identity map.
+    with Session(migrated_integration_engine, expire_on_commit=False) as session_a:
+        stale_response = session_a.scalar(
+            select(ChallengeResponse).where(
+                ChallengeResponse.challenge_id == challenge.id
+            )
+        )
+        assert stale_response is not None
+        assert stale_response.last_provider_sequence == 77
+
+        with Session(migrated_integration_engine) as session_b:
+            newer_inbox = _add_poll_answer(
+                session_b,
+                first_inbox,
+                payload_template=payload_template,
+                sequence=79,
+                option_ids=[1],
+                persistent_ids=["stable-second"],
+            )
+            assert _process(session_b, newer_inbox).disposition == "accepted"
+            session_b.commit()
+
+        with Session(migrated_integration_engine) as verify_session:
+            current_response = verify_session.scalar(
+                select(ChallengeResponse).where(
+                    ChallengeResponse.challenge_id == challenge.id
+                )
+            )
+            assert current_response is not None
+            current_before = (
+                current_response.last_inbound_update_id,
+                current_response.last_sequence_epoch,
+                current_response.last_provider_sequence,
+                current_response.received_at,
+                current_response.updated_at,
+            )
+            history_count = verify_session.scalar(
+                select(func.count())
+                .select_from(ChallengeResponseHistory)
+                .where(ChallengeResponseHistory.challenge_id == challenge.id)
+            )
+
+        stale_inbox = _add_poll_answer(
+            session_a,
+            first_inbox,
+            payload_template=payload_template,
+            sequence=78,
+            option_ids=[0],
+            persistent_ids=["stable-first"],
+        )
+        result = _process(session_a, stale_inbox)
+        session_a.commit()
+
+    assert result.disposition == "stale"
+    with Session(migrated_integration_engine) as verify_session:
+        current_response = verify_session.scalar(
+            select(ChallengeResponse).where(
+                ChallengeResponse.challenge_id == challenge.id
+            )
+        )
+        assert current_response is not None
+        assert current_response.last_provider_sequence == 79
+        assert (
+            current_response.last_inbound_update_id,
+            current_response.last_sequence_epoch,
+            current_response.last_provider_sequence,
+            current_response.received_at,
+            current_response.updated_at,
+        ) == current_before
+        assert (
+            verify_session.scalar(
+                select(func.count())
+                .select_from(ChallengeResponseHistory)
+                .where(ChallengeResponseHistory.challenge_id == challenge.id)
+            )
+            == history_count
+        )
 
 
 @pytest.mark.parametrize(

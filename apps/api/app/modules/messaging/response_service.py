@@ -84,6 +84,7 @@ def _persist_intent(
             ChallengeResponse.challenge_id == intent.challenge_id,
             ChallengeResponse.student_id == intent.student_id,
         )
+        .execution_options(populate_existing=True)
         .with_for_update()
     )
     incoming_sequence = (intent.sequence_epoch, intent.provider_sequence)
