@@ -8,7 +8,7 @@ The entity relationship diagram is in [Database ERD](05-Database-ERD.md). Table 
 
 DC-65 adds `messaging_inbound_updates` in revision `0012_messaging_inbound_updates`. DC-66 adds `student_external_identities` and `student_identity_link_requests` in revision `0013_student_identity_linking`, with lifecycle guards in `0014_identity_lifecycle`. DC-67 adds `provider_poll_associations` in revision `0015_provider_poll_associations`. DC-68 implements `challenge_responses` and append-only `challenge_response_history` in revision `0016_challenge_responses_history`.
 
-DC-71 records the accepted [ADR-012](decisions/ADR-012-scoring-and-rewards-architecture.md) design below. The scoring, ledger, badge definitions, and awards remain **unimplemented**; no metadata or database objects are added. Current Alembic head remains `0016_challenge_responses_history`. ADR-012 records the approved DC-73 dependency for an immutable internal association reference on poll inbox rows and concurrency-safe earlier-identity-proof processing; DC-73 Jira acceptance criteria include this dependency. Both private-proof and poll-answer processors must take the existing per-account coordination lock before inbox row locks. This remains unimplemented by DC-71 and adds no current schema object; its purpose is to preserve timely potentially eligible votes and scope readiness evidence to the original challenge.
+DC-71 records the accepted [ADR-012](decisions/ADR-012-scoring-and-rewards-architecture.md) design below. DC-72 implements the settlement and points-ledger tables in revision `0017_scoring_ledger`; badge definitions, awards, settlement orchestration, and scoring APIs remain **unimplemented**. ADR-012 records the approved DC-73 dependency for an immutable internal association reference on poll inbox rows and concurrency-safe earlier-identity-proof processing; DC-73 Jira acceptance criteria include this dependency. Both private-proof and poll-answer processors must take the existing per-account coordination lock before inbox row locks. This remains unimplemented by DC-72 and adds no current schema object; its purpose is to preserve timely potentially eligible votes and scope readiness evidence to the original challenge.
 
 ## Shared conventions
 
@@ -510,11 +510,11 @@ All response writes require an identity valid at `received_at` and the existing 
 
 DC-68 derives response correctness server-side by joining the selected option to `question_options.is_correct`; correctness is not stored in the inbox or exposed in student/webhook projections, logs, or provider messages. The approved POC rule is a configurable 60% default participation threshold with the calculation and retraction behavior described above; a final explanation remains required at closure. Threshold evaluation/events and explanation delivery are approved policies but implementation is deferred to future stories beyond DC-69.
 
-## DC-71 accepted scoring and rewards design entities (not implemented)
+## DC-71 accepted scoring and rewards design entities; DC-72 persistence implementation
 
 This design reuses the implemented `challenges`, `challenge_participants`, `provider_poll_associations`, `challenge_responses`, and `challenge_response_history`. It does not add another response or answer evaluation table. The accepted design relationships are shown in the [DC-71 ERD](05-Database-ERD.md#dc-71-accepted-scoring-and-rewards-design-not-implemented) and its [scalable SVG](images/dc71-scoring-rewards-domain-erd.svg). The accepted decision, readiness algorithm, API contracts, ranking and blocker policy are in [ADR-012](decisions/ADR-012-scoring-and-rewards-architecture.md).
 
-### `challenge_score_settlements` (accepted design; not implemented)
+### `challenge_score_settlements` (implemented in revision 0017)
 
 One immutable row means one challenge is fully settled. A closed challenge can remain unsettled until all potentially relevant pre-cutoff work is complete or reviewed.
 
@@ -533,7 +533,7 @@ One immutable row means one challenge is fully settled. A closed challenge can r
 
 Named constraints: `pk_challenge_score_settlements`, `uq_challenge_score_settlements_challenge`, `uq_challenge_score_settlements_id_challenge`, `fk_challenge_score_settlements_challenge`, `fk_challenge_score_settlements_poll_association`, `fk_challenge_score_settlements_actor`, `ck_challenge_score_settlements_policy`, `ck_challenge_score_settlements_cutoff`, and `ck_challenge_score_settlements_counts`. The unique challenge index enforces one settlement per challenge. Index the association FK for restrictive-reference checks. Row updates/deletes are prohibited by application policy and a database immutability guard.
 
-### `point_transactions` (accepted design; not implemented)
+### `point_transactions` (implemented in revision 0017)
 
 Append-only ledger with one row per participant per settlement. Explicit zero rows represent incorrect, retracted, absent, invalid, or ineligible final outcomes; a missing row is an incomplete settlement.
 
