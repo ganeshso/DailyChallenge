@@ -321,13 +321,13 @@ erDiagram
 
 The visual snapshot includes the implemented DC-68 response and history tables alongside identity, inbound, and original poll association tables.
 
-## DC-71 proposed scoring and rewards overlay
+## DC-71 accepted scoring and rewards design (not implemented)
 
-The scoring/reward entities and optional `provider_poll_association_id` inbox reference shown here are proposals in [ADR-012](decisions/ADR-012-scoring-and-rewards-architecture.md); the inbox reference and proof/poll lock coordination are DC-73 dependencies requiring explicit approval. The current PostgreSQL schema stops at revision `0016_challenge_responses_history`; none of these proposed columns or entities are implemented. Before association validation, retained minimized provider/account/poll routing evidence is matched conservatively inside `challenge.published_at <= received_at < effective_cutoff`; outside that interval, historical rows cannot block the target challenge. The settlement points back to the original successful poll association and the immutable participant snapshot, and the ledger can retain exact final response/history evidence without duplicating response data.
+The scoring/reward entities and optional `provider_poll_association_id` inbox reference shown here are accepted design in [ADR-012](decisions/ADR-012-scoring-and-rewards-architecture.md); the inbox reference and proof/poll lock coordination are approved DC-73 dependencies, with updated DC-73 Jira acceptance criteria. The current PostgreSQL schema stops at revision `0016_challenge_responses_history`; the accepted design columns and entities are not implemented. Before association validation, retained minimized provider/account/poll routing evidence is matched conservatively inside `challenge.published_at <= received_at < effective_cutoff`; outside that interval, historical rows cannot block the target challenge. The settlement points back to the original successful poll association and the immutable participant snapshot, and the ledger can retain exact final response/history evidence without duplicating response data.
 
-![Proposed DC-71 scoring and rewards domain ERD](images/dc71-scoring-rewards-domain-erd.svg)
+![Accepted DC-71 scoring and rewards design ERD; not implemented](images/dc71-scoring-rewards-domain-erd.svg)
 
-[View scalable proposed scoring and rewards ERD](images/dc71-scoring-rewards-domain-erd.svg)
+[View scalable accepted scoring and rewards design ERD](images/dc71-scoring-rewards-domain-erd.svg)
 
 ```mermaid
 erDiagram
@@ -439,4 +439,4 @@ erDiagram
 
 ```
 
-`point_transactions` has one row for every participant in a settlement, including zero-point outcomes. The participant relationship is the existing composite `(challenge_id, student_id)` key. Badge awards are unique by stable badge code across definition versions: `(badge_code, student_id, challenge_id)` for Daily Star and `(badge_code, student_id, learning_group_id)` for Maths Explorer. Both award paths validate settlement, group, participant, and correct ledger evidence under the learning-group row lock; neither creates points. The proposed inbox reference scopes identity-readiness evidence to the original poll/challenge; the relationship does not imply that raw payload or provider-user IDs are retained. Full column constraints, immutable evidence rules, indexes, and access controls remain proposed and are documented in [Database Design](04-Database-Design.md#dc-71-proposed-scoring-and-rewards-entities-not-implemented).
+`point_transactions` has one row for every participant in a settlement, including zero-point outcomes. The participant relationship is the existing composite `(challenge_id, student_id)` key. Badge awards are unique by stable badge code across definition versions: `(badge_code, student_id, challenge_id)` for Daily Star and `(badge_code, student_id, learning_group_id)` for Maths Explorer. Both award paths validate settlement, group, participant, and correct ledger evidence under the learning-group row lock; neither creates points. The accepted inbox-reference design scopes identity-readiness evidence to the original poll/challenge; the relationship does not imply that raw payload or provider-user IDs are retained. Full column constraints, immutable evidence rules, indexes, and access controls are accepted design and documented in [Database Design](04-Database-Design.md#dc-71-accepted-scoring-and-rewards-design-entities-not-implemented).

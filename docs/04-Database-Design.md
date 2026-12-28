@@ -8,7 +8,7 @@ The entity relationship diagram is in [Database ERD](05-Database-ERD.md). Table 
 
 DC-65 adds `messaging_inbound_updates` in revision `0012_messaging_inbound_updates`. DC-66 adds `student_external_identities` and `student_identity_link_requests` in revision `0013_student_identity_linking`, with lifecycle guards in `0014_identity_lifecycle`. DC-67 adds `provider_poll_associations` in revision `0015_provider_poll_associations`. DC-68 implements `challenge_responses` and append-only `challenge_response_history` in revision `0016_challenge_responses_history`.
 
-DC-71 adds only the proposed [ADR-012](decisions/ADR-012-scoring-and-rewards-architecture.md) design below. The scoring, ledger, badge definitions, and awards remain **unimplemented**; no metadata or database objects are added. Current Alembic head remains `0016_challenge_responses_history`. ADR-012 also records a DC-73 dependency requiring explicit approval for an immutable internal association reference on poll inbox rows and concurrency-safe earlier-identity-proof processing. Both private-proof and poll-answer processors must take the existing per-account coordination lock before inbox row locks. This is not part of DC-71 and adds no current schema object; its purpose is to preserve timely potentially eligible votes and scope readiness evidence to the original challenge.
+DC-71 records the accepted [ADR-012](decisions/ADR-012-scoring-and-rewards-architecture.md) design below. The scoring, ledger, badge definitions, and awards remain **unimplemented**; no metadata or database objects are added. Current Alembic head remains `0016_challenge_responses_history`. ADR-012 records the approved DC-73 dependency for an immutable internal association reference on poll inbox rows and concurrency-safe earlier-identity-proof processing; DC-73 Jira acceptance criteria include this dependency. Both private-proof and poll-answer processors must take the existing per-account coordination lock before inbox row locks. This remains unimplemented by DC-71 and adds no current schema object; its purpose is to preserve timely potentially eligible votes and scope readiness evidence to the original challenge.
 
 ## Shared conventions
 
@@ -510,11 +510,11 @@ All response writes require an identity valid at `received_at` and the existing 
 
 DC-68 derives response correctness server-side by joining the selected option to `question_options.is_correct`; correctness is not stored in the inbox or exposed in student/webhook projections, logs, or provider messages. The approved POC rule is a configurable 60% default participation threshold with the calculation and retraction behavior described above; a final explanation remains required at closure. Threshold evaluation/events and explanation delivery are approved policies but implementation is deferred to future stories beyond DC-69.
 
-## DC-71 proposed scoring and rewards entities (not implemented)
+## DC-71 accepted scoring and rewards design entities (not implemented)
 
-This design reuses the implemented `challenges`, `challenge_participants`, `provider_poll_associations`, `challenge_responses`, and `challenge_response_history`. It does not add another response or answer evaluation table. The proposed entity relationships are shown in the [DC-71 ERD](05-Database-ERD.md#dc-71-proposed-scoring-and-rewards-overlay) and its [scalable SVG](images/dc71-scoring-rewards-domain-erd.svg). The full decision, readiness algorithm, API contracts, ranking and blocker policy are in [ADR-012](decisions/ADR-012-scoring-and-rewards-architecture.md).
+This design reuses the implemented `challenges`, `challenge_participants`, `provider_poll_associations`, `challenge_responses`, and `challenge_response_history`. It does not add another response or answer evaluation table. The accepted design relationships are shown in the [DC-71 ERD](05-Database-ERD.md#dc-71-accepted-scoring-and-rewards-design-not-implemented) and its [scalable SVG](images/dc71-scoring-rewards-domain-erd.svg). The accepted decision, readiness algorithm, API contracts, ranking and blocker policy are in [ADR-012](decisions/ADR-012-scoring-and-rewards-architecture.md).
 
-### `challenge_score_settlements` (proposed)
+### `challenge_score_settlements` (accepted design; not implemented)
 
 One immutable row means one challenge is fully settled. A closed challenge can remain unsettled until all potentially relevant pre-cutoff work is complete or reviewed.
 
@@ -533,7 +533,7 @@ One immutable row means one challenge is fully settled. A closed challenge can r
 
 Named constraints: `pk_challenge_score_settlements`, `uq_challenge_score_settlements_challenge`, `uq_challenge_score_settlements_id_challenge`, `fk_challenge_score_settlements_challenge`, `fk_challenge_score_settlements_poll_association`, `fk_challenge_score_settlements_actor`, `ck_challenge_score_settlements_policy`, `ck_challenge_score_settlements_cutoff`, and `ck_challenge_score_settlements_counts`. The unique challenge index enforces one settlement per challenge. Index the association FK for restrictive-reference checks. Row updates/deletes are prohibited by application policy and a database immutability guard.
 
-### `point_transactions` (proposed)
+### `point_transactions` (accepted design; not implemented)
 
 Append-only ledger with one row per participant per settlement. Explicit zero rows represent incorrect, retracted, absent, invalid, or ineligible final outcomes; a missing row is an incomplete settlement.
 
@@ -550,7 +550,7 @@ Append-only ledger with one row per participant per settlement. Explicit zero ro
 
 Named constraints: `pk_point_transactions`, `uq_point_transactions_settlement_student`, `fk_point_transactions_settlement_challenge`, `fk_point_transactions_participant`, `fk_point_transactions_final_response`, `fk_point_transactions_final_history`, and `ck_point_transactions_outcome_evidence`. Evidence check requires current-response and history references for correct/incorrect/retracted rows and null references for unanswered rows. The service validates history/current-response agreement and derives correctness from the immutable question option. The unique `(settlement_id, student_id)` prevents repeat awards. Index `(student_id, settlement_id)` for progress and `(challenge_id, student_id)` for evidence. Rows cannot be updated or deleted; totals are always derived from this ledger and never stored in a mutable counter.
 
-### `badges` and `student_badges` (proposed)
+### `badges` and `student_badges` (accepted design; not implemented)
 
 `badges` is a versioned immutable definition table. Columns are `id uuid PK`, `code text`, `definition_version text`, `display_name text`, `award_scope text`, and `created_at timestamptz`. Check nonblank code/version/name and that `daily_star` maps only to `challenge` while `maths_explorer` maps only to `learning_group`; named unique `uq_badges_code_version` and `uq_badges_id_code_scope (id, code, award_scope)` for exact-version composite references. A repeatable seed inserts the approved `daily_star`/challenge-scope and `maths_explorer`/learning-group-scope definitions only if absent, then verifies the existing definition exactly; it never updates an existing definition or award. A changed rule receives a new definition version.
 
@@ -558,7 +558,7 @@ Named constraints: `pk_point_transactions`, `uq_point_transactions_settlement_st
 
 Daily Star is earned once per correct settled challenge and can repeat across challenges. Maths Explorer is earned once per student per learning group after five distinct correct settled challenges in that group. Neither badge changes points. An already-settled result may have its badge rows reconciled idempotently in DC-74 without rewriting its settlement/ledger; no bulk historical scoring is approved. Before initial award or reconciliation, validate the triggering settlement, challenge, group, student snapshot, and corresponding `correct`/10-point ledger evidence. Maths Explorer additionally requires five distinct correct settled challenge ledger rows for that student/group. Both initial evaluation and reconciliation hold the learning-group row lock while checking eligibility and inserting awards; multi-group work locks group UUIDs in sorted order. The stable-code unique indexes are the final concurrency guard across definition versions.
 
-All four proposed tables are API-owned. Enable RLS, create no browser policies, and revoke direct `PUBLIC`, `anon`, and `authenticated` privileges. Only trusted API operations after verified role and resource authorization may read/write them. All references are historical and restrictive; no cascade deletion or cleanup job is proposed. Settlement/ledger/award rows are immutable and audit times are persisted; there is no mutable point total.
+All four accepted-design tables are API-owned. Enable RLS, create no browser policies, and revoke direct `PUBLIC`, `anon`, and `authenticated` privileges. Only trusted API operations after verified role and resource authorization may read/write them. All references are historical and restrictive; no cascade deletion or cleanup job is proposed. Settlement/ledger/award rows are immutable and audit times are persisted; there is no mutable point total.
 
 ## Open questions for later stories
 

@@ -46,15 +46,15 @@ Draft PATCH operations validate against an initial read, acquire context locks i
 
 Publication revalidates the group, question, local challenge date, deadline, and complete eligible roster under the established lock order. It inserts the immutable participant snapshot, changes the challenge to `published`, and writes one `challenge_published` outbox event in a single transaction. Empty eligibility returns `422`; any persistence failure rolls back all three components. Repeating publication returns the existing published challenge without rebuilding the snapshot or event and does not revalidate the current roster, question status, or publication deadline. The response confirms database publication; it does not confirm provider delivery. First-time closure changes the lifecycle state and inserts one `challenge_closed` event atomically. Repeating closure returns the existing closed challenge without changing its timestamp or adding another event. Outbox delivery is explicit and manual through the injected messaging provider; delivery failures do not change challenge lifecycle state.
 
-## Proposed scoring and rewards API (DC-71; not implemented)
+## Accepted scoring and rewards API design (DC-71; not implemented)
 
-The contracts below are proposed in [ADR-012](decisions/ADR-012-scoring-and-rewards-architecture.md) and are not registered in FastAPI/OpenAPI. No scoring routes, tables, or response schemas exist yet.
+The accepted contracts below are defined in [ADR-012](decisions/ADR-012-scoring-and-rewards-architecture.md) and are not registered in FastAPI/OpenAPI. No scoring routes, tables, or response schemas exist yet; implementation is assigned to DC-72 through DC-76.
 
 All operations require a verified Supabase JWT subject, active application profile, and stored Admin or Teacher role. Admins may access any group. Teachers may settle and read only owned groups. The server derives the actor and all scoring evidence; no request accepts an acting profile, role, correctness, points, totals, or badge count.
 
 ### `POST /api/v1/challenges/{challenge_id}/settle`
 
-Manual, empty-body operation. It succeeds only after database closure and a fail-closed readiness proof that the original successful poll association and publication participant snapshot are intact and every potentially relevant strictly pre-cutoff inbound event is processed or reviewed. Correctness is derived from the final accepted current response. The cutoff is `received_at < min(closes_at, closed_at)`; a timely response may finish processing after closure. It does not wait for the Telegram close message delivery.
+Manual, empty-body operation. It succeeds only after database closure and a fail-closed readiness proof that the original successful poll association and publication participant snapshot are intact and every potentially relevant strictly pre-cutoff inbound event is processed or reviewed. Correctness is derived from the final accepted current response. The relevance window is `published_at <= received_at < effective_cutoff`, where `effective_cutoff = min(closes_at, closed_at)`; a timely response may finish processing after closure. It does not wait for the Telegram close message delivery.
 
 First success returns `201 Created`; an idempotent retry returns `200 OK` with the existing settlement and policy version. Example:
 
@@ -74,7 +74,7 @@ Return sanitized `409 settlement_not_ready` when evidence is pending, processing
 
 ### `GET /api/v1/groups/{group_id}/leaderboard`
 
-Staff-only all-time settled group results. Proposed bounded `limit` and `offset` pagination; there is no month filter, global leaderboard, or student/public access. Return the group ID, read `as_of`, and entries containing authorized `student_id`, display label, `total_points`, competition `rank`, and badge counts by code. The population is the distinct union of participants in settled challenge snapshots, so students with zero points remain visible even if current membership changed. Empty settlement history returns an empty list. Rank uses points only; stable display label and student UUID order entries within a shared rank without changing it.
+Staff-only all-time settled group results. Accepted bounded `limit` and `offset` pagination; there is no month filter, global leaderboard, or student/public access. Return the group ID, read `as_of`, and entries containing authorized `student_id`, display label, `total_points`, competition `rank`, and badge counts by code. The population is the distinct union of participants in settled challenge snapshots, so students with zero points remain visible even if current membership changed. Empty settlement history returns an empty list. Rank uses points only; stable display label and student UUID order entries within a shared rank without changing it.
 
 Example response:
 
