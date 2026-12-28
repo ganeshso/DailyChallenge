@@ -773,6 +773,7 @@ def test_dc69_terminal_duplicate_replay_uses_separate_guarded_process(
     child_code = f"""
 import json
 import sys
+from sqlalchemy import event
 from sqlalchemy.orm import Session, sessionmaker
 from app.core.config import Settings
 from app.modules.messaging.inbound_repository import persist_inbound_update
@@ -784,6 +785,27 @@ from tests.integration_support.database import (
 
 target = load_integration_target(__import__('os').environ)
 engine = create_integration_engine(target)
+
+def check_parent_lock_before_write(
+    _connection, cursor, statement, _parameters, _context, _executemany
+):
+    words = statement.lstrip().split(maxsplit=1)
+    first_word = words[0].upper() if words else ''
+    if first_word in {{
+        'INSERT', 'UPDATE', 'DELETE', 'MERGE', 'CREATE', 'ALTER', 'DROP',
+        'TRUNCATE', 'GRANT', 'REVOKE',
+    }}:
+        cursor.execute('''SELECT EXISTS (
+            SELECT 1 FROM pg_locks
+            WHERE locktype = 'advisory' AND granted
+              AND pid = %s
+              AND classid = 0 AND objid = 420042 AND objsubid = 1
+        )''', ({parent_backend_pid},))
+        held = cursor.fetchone()
+        if held is None or not held[0]:
+            raise RuntimeError('parent integration lock is not held')
+
+event.listen(engine, 'before_cursor_execute', check_parent_lock_before_write)
 with engine.connect() as connection:
     verify_integration_database(connection, target)
     parent_lock_held = connection.execute(
