@@ -320,3 +320,123 @@ erDiagram
 ```
 
 The visual snapshot includes the implemented DC-68 response and history tables alongside identity, inbound, and original poll association tables.
+
+## DC-71 accepted scoring and rewards design (not implemented)
+
+The scoring/reward entities and optional `provider_poll_association_id` inbox reference shown here are accepted design in [ADR-012](decisions/ADR-012-scoring-and-rewards-architecture.md); the inbox reference and proof/poll lock coordination are approved DC-73 dependencies, with updated DC-73 Jira acceptance criteria. The current PostgreSQL schema stops at revision `0016_challenge_responses_history`; the accepted design columns and entities are not implemented. Before association validation, retained minimized provider/account/poll routing evidence is matched conservatively inside `challenge.published_at <= received_at < effective_cutoff`; outside that interval, historical rows cannot block the target challenge. The settlement points back to the original successful poll association and the immutable participant snapshot, and the ledger can retain exact final response/history evidence without duplicating response data.
+
+![Accepted DC-71 scoring and rewards design ERD; not implemented](images/dc71-scoring-rewards-domain-erd.svg)
+
+[View scalable accepted scoring and rewards design ERD](images/dc71-scoring-rewards-domain-erd.svg)
+
+```mermaid
+erDiagram
+    CHALLENGES ||--o| CHALLENGE_SCORE_SETTLEMENTS : "one immutable settlement"
+    PROVIDER_POLL_ASSOCIATIONS ||--o| CHALLENGE_SCORE_SETTLEMENTS : "original sent poll evidence"
+    PROVIDER_POLL_ASSOCIATIONS ||--o{ MESSAGING_INBOUND_UPDATES : "optional DC-73 relevance reference"
+    CHALLENGE_SCORE_SETTLEMENTS ||--|{ POINT_TRANSACTIONS : "one result per snapshot student"
+    CHALLENGE_PARTICIPANTS ||--o| POINT_TRANSACTIONS : "composite eligible student FK"
+    CHALLENGE_RESPONSES o|--o| POINT_TRANSACTIONS : "final accepted current state"
+    CHALLENGE_RESPONSE_HISTORY o|--o| POINT_TRANSACTIONS : "exact final history evidence"
+    BADGES ||--o{ STUDENT_BADGES : "versioned definition"
+    STUDENTS ||--o{ STUDENT_BADGES : "earned by"
+    LEARNING_GROUPS ||--o{ STUDENT_BADGES : "award scope"
+    CHALLENGES o|--o{ STUDENT_BADGES : "Daily Star challenge scope"
+    CHALLENGE_SCORE_SETTLEMENTS ||--o{ STUDENT_BADGES : "triggering settlement"
+
+    CHALLENGES {
+        uuid id PK
+        uuid learning_group_id FK
+        text status
+        timestamptz closes_at
+        timestamptz closed_at
+    }
+    PROVIDER_POLL_ASSOCIATIONS {
+        uuid id PK
+        uuid publication_outbox_id FK
+        text provider_account_id
+        text provider_poll_id
+    }
+    CHALLENGE_PARTICIPANTS {
+        uuid challenge_id PK
+        uuid student_id PK
+    }
+    MESSAGING_INBOUND_UPDATES {
+        uuid id PK
+        text provider
+        text provider_account_id
+        text status
+        uuid provider_poll_association_id FK
+        timestamptz received_at
+        text last_error_code
+    }
+    CHALLENGE_RESPONSES {
+        uuid id PK
+        uuid challenge_id FK
+        uuid student_id FK
+        text status
+        uuid last_inbound_update_id FK
+    }
+    CHALLENGE_RESPONSE_HISTORY {
+        uuid id PK
+        uuid challenge_response_id FK
+        uuid challenge_id FK
+        uuid student_id FK
+        uuid selected_question_option_id FK
+    }
+    STUDENTS {
+        uuid id PK
+    }
+    LEARNING_GROUPS {
+        uuid id PK
+    }
+    CHALLENGE_SCORE_SETTLEMENTS {
+        uuid id PK
+        uuid challenge_id UK
+        uuid provider_poll_association_id FK
+        text policy_version
+        timestamptz closes_at_snapshot
+        timestamptz closed_at_snapshot
+        timestamptz effective_cutoff
+        integer participant_count
+        integer answered_count
+        integer correct_count
+        uuid settled_by_user_profile_id FK
+        timestamptz settled_at
+        timestamptz created_at
+    }
+    POINT_TRANSACTIONS {
+        uuid id PK
+        uuid settlement_id FK
+        uuid challenge_id FK
+        uuid student_id FK
+        uuid final_response_id FK
+        uuid final_response_history_id FK
+        text outcome
+        integer points
+        timestamptz created_at
+    }
+    BADGES {
+        uuid id PK
+        text code
+        text definition_version
+        text display_name
+        text award_scope
+        timestamptz created_at
+    }
+    STUDENT_BADGES {
+        uuid id PK
+        uuid badge_id FK
+        text badge_code FK
+        text award_scope FK
+        uuid student_id FK
+        uuid learning_group_id FK
+        uuid challenge_id FK
+        uuid triggering_settlement_id FK
+        timestamptz awarded_at
+        timestamptz created_at
+    }
+
+```
+
+`point_transactions` has one row for every participant in a settlement, including zero-point outcomes. The participant relationship is the existing composite `(challenge_id, student_id)` key. Badge awards are unique by stable badge code across definition versions: `(badge_code, student_id, challenge_id)` for Daily Star and `(badge_code, student_id, learning_group_id)` for Maths Explorer. Both award paths validate settlement, group, participant, and correct ledger evidence under the learning-group row lock; neither creates points. The accepted inbox-reference design scopes identity-readiness evidence to the original poll/challenge; the relationship does not imply that raw payload or provider-user IDs are retained. Full column constraints, immutable evidence rules, indexes, and access controls are accepted design and documented in [Database Design](04-Database-Design.md#dc-71-accepted-scoring-and-rewards-design-entities-not-implemented).
