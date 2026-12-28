@@ -125,7 +125,7 @@ def test_read_routes_reject_inactive_application_profiles(
 
 def test_service_database_errors_are_sanitized_as_503() -> None:
     session = Mock(spec=Session)
-    session.scalar.side_effect = OperationalError("query", {}, RuntimeError("secret"))
+    session.execute.side_effect = OperationalError("query", {}, RuntimeError("secret"))
     with pytest.raises(HTTPException) as failure:
         read_models.get_group_leaderboard(
             session, _current(ApplicationRole.ADMIN), uuid4()

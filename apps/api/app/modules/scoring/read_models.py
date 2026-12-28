@@ -1,10 +1,10 @@
-"""Read-only, group-scoped leaderboard and student progress queries."""
+"""Consistent, read-only group leaderboard and student progress queries."""
 
 from decimal import ROUND_HALF_UP, Decimal
 from uuid import UUID
 
 from fastapi import HTTPException, status
-from sqlalchemy import func, select
+from sqlalchemy import and_, exists, false, func, or_, select, true
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
@@ -24,33 +24,32 @@ from app.modules.scoring.read_schemas import (
 from app.modules.users.models import ApplicationRole
 from app.modules.users.services import ActiveUserProfile
 
+_BADGE_CODES = ("daily_star", "maths_explorer")
+
 
 def get_group_leaderboard(
     session: Session, current: ActiveUserProfile, group_id: UUID
 ) -> GroupLeaderboardResponse:
-    """Return every eligible historical participant, ranked by settled points."""
+    """Return a complete leaderboard from one PostgreSQL statement snapshot."""
     try:
-        _require_group_access(session, current, group_id)
-        _ensure_complete_ledgers(session, group_id)
-
+        settlements, control = _read_context(current, group_id)
         totals = (
             select(
                 PointTransaction.student_id.label("student_id"),
                 func.sum(PointTransaction.points).label("total_points"),
             )
+            .select_from(PointTransaction)
             .join(
-                ChallengeScoreSettlement,
-                ChallengeScoreSettlement.id == PointTransaction.settlement_id,
+                settlements,
+                settlements.c.settlement_id == PointTransaction.settlement_id,
             )
-            .join(Challenge, Challenge.id == PointTransaction.challenge_id)
-            .where(Challenge.learning_group_id == group_id)
             .group_by(PointTransaction.student_id)
-            .subquery("student_totals")
+            .cte("student_totals")
         )
-        latest_snapshot = _latest_snapshot_query(group_id).subquery("latest_snapshot")
-        badges = _badge_counts_query(group_id).subquery("badge_counts")
+        latest_snapshot = _latest_snapshot_query(settlements).cte("latest_snapshot")
+        badges = _badge_counts_query(group_id, current).cte("badge_counts")
         rank = func.rank().over(order_by=totals.c.total_points.desc()).label("rank")
-        rows = session.execute(
+        ranked = (
             select(
                 totals.c.student_id,
                 latest_snapshot.c.display_name,
@@ -59,33 +58,48 @@ def get_group_leaderboard(
                 func.coalesce(badges.c.daily_star, 0).label("daily_star"),
                 func.coalesce(badges.c.maths_explorer, 0).label("maths_explorer"),
             )
-            .join(
-                latest_snapshot,
-                latest_snapshot.c.student_id == totals.c.student_id,
-            )
+            .select_from(totals)
+            .join(latest_snapshot, latest_snapshot.c.student_id == totals.c.student_id)
             .outerjoin(badges, badges.c.student_id == totals.c.student_id)
+            .cte("ranked_students")
+        )
+        rows = session.execute(
+            select(
+                control.c.authorized,
+                control.c.integrity_ok,
+                control.c.as_of,
+                ranked.c.student_id,
+                ranked.c.display_name,
+                ranked.c.total_points,
+                ranked.c.rank,
+                ranked.c.daily_star,
+                ranked.c.maths_explorer,
+            )
+            .select_from(control.outerjoin(ranked, true()))
             .order_by(
-                rank,
-                func.lower(latest_snapshot.c.display_name),
-                totals.c.student_id,
+                ranked.c.rank,
+                func.lower(ranked.c.display_name),
+                ranked.c.student_id,
             )
         ).all()
-        as_of = session.scalar(select(func.clock_timestamp()))
+        first = rows[0]
+        _validate_read_control(first.authorized, first.integrity_ok)
         return GroupLeaderboardResponse(
             learning_group_id=group_id,
-            as_of=as_of,
+            as_of=first.as_of,
             entries=[
                 LeaderboardEntryResponse(
                     student_id=row.student_id,
                     display_name=row.display_name,
                     total_points=row.total_points,
-                    rank=row._mapping["rank"],
+                    rank=row.rank,
                     badge_counts=BadgeCounts(
                         daily_star=row.daily_star,
                         maths_explorer=row.maths_explorer,
                     ),
                 )
                 for row in rows
+                if row.student_id is not None
             ],
         )
     except HTTPException:
@@ -100,11 +114,10 @@ def get_student_progress(
     group_id: UUID,
     student_id: UUID,
 ) -> StudentProgressResponse:
-    """Return settled ledger aggregates for a historical group participant."""
+    """Return one student's aggregates from a single statement snapshot."""
     try:
-        _require_group_access(session, current, group_id)
-        _ensure_complete_ledgers(session, group_id)
-        aggregate = session.execute(
+        settlements, control = _read_context(current, group_id)
+        aggregate = (
             select(
                 func.count(PointTransaction.id).label("settled_count"),
                 func.count(PointTransaction.id)
@@ -123,51 +136,60 @@ def get_student_progress(
                     "total_points"
                 ),
             )
+            .select_from(PointTransaction)
             .join(
-                ChallengeScoreSettlement,
-                ChallengeScoreSettlement.id == PointTransaction.settlement_id,
+                settlements,
+                settlements.c.settlement_id == PointTransaction.settlement_id,
             )
-            .join(Challenge, Challenge.id == PointTransaction.challenge_id)
-            .where(
-                Challenge.learning_group_id == group_id,
-                PointTransaction.student_id == student_id,
+            .where(PointTransaction.student_id == student_id)
+            .cte("student_progress")
+        )
+        latest_snapshot = _latest_snapshot_query(
+            settlements, student_id=student_id
+        ).cte("latest_student_snapshot")
+        badges = _badge_counts_query(group_id, current, student_id=student_id).cte(
+            "student_badge_counts"
+        )
+        row = session.execute(
+            select(
+                control.c.authorized,
+                control.c.integrity_ok,
+                aggregate.c.settled_count,
+                aggregate.c.correct_count,
+                aggregate.c.incorrect_count,
+                aggregate.c.retracted_count,
+                aggregate.c.no_response_count,
+                aggregate.c.total_points,
+                latest_snapshot.c.display_name,
+                func.coalesce(badges.c.daily_star, 0).label("daily_star"),
+                func.coalesce(badges.c.maths_explorer, 0).label("maths_explorer"),
+            ).select_from(
+                control.outerjoin(aggregate, true())
+                .outerjoin(latest_snapshot, true())
+                .outerjoin(badges, true())
             )
         ).one()
-        if aggregate.settled_count == 0:
+        _validate_read_control(row.authorized, row.integrity_ok)
+        if row.settled_count == 0 or row.display_name is None:
             raise _progress_not_found()
-
-        latest_snapshot = _latest_snapshot_query(
-            group_id, student_id=student_id
-        ).subquery("latest_student_snapshot")
-        display_name = session.scalar(select(latest_snapshot.c.display_name).limit(1))
-        if display_name is None:
-            raise _progress_not_found()
-
-        badge_counts = session.execute(
-            _badge_counts_query(group_id, student_id=student_id)
-        ).one_or_none()
-        correct_count = aggregate.correct_count
-        incorrect_count = aggregate.incorrect_count
-        answered_count = correct_count + incorrect_count
-        retracted_count = aggregate.retracted_count
-        no_response_count = aggregate.no_response_count
+        answered_count = row.correct_count + row.incorrect_count
         return StudentProgressResponse(
             learning_group_id=group_id,
             student_id=student_id,
-            display_name=display_name,
-            settled_challenges_count=aggregate.settled_count,
+            display_name=row.display_name,
+            settled_challenges_count=row.settled_count,
             answered_count=answered_count,
-            correct_count=correct_count,
-            incorrect_count=incorrect_count,
-            retracted_count=retracted_count,
-            no_response_count=no_response_count,
-            unanswered_count=retracted_count + no_response_count,
-            answer_rate=_percentage(answered_count, aggregate.settled_count),
-            correctness_rate=_percentage(correct_count, answered_count),
-            total_points=aggregate.total_points,
+            correct_count=row.correct_count,
+            incorrect_count=row.incorrect_count,
+            retracted_count=row.retracted_count,
+            no_response_count=row.no_response_count,
+            unanswered_count=row.retracted_count + row.no_response_count,
+            answer_rate=_percentage(answered_count, row.settled_count),
+            correctness_rate=_percentage(row.correct_count, answered_count),
+            total_points=row.total_points,
             badge_counts=BadgeCounts(
-                daily_star=badge_counts.daily_star if badge_counts else 0,
-                maths_explorer=badge_counts.maths_explorer if badge_counts else 0,
+                daily_star=row.daily_star,
+                maths_explorer=row.maths_explorer,
             ),
         )
     except HTTPException:
@@ -176,8 +198,91 @@ def get_student_progress(
         raise _unavailable() from None
 
 
-def _latest_snapshot_query(group_id: UUID, *, student_id: UUID | None = None):
-    """Select latest settled participant snapshots without current roster joins."""
+def _read_context(current: ActiveUserProfile, group_id: UUID):
+    """Build CTEs that authorize and validate all group evidence in one query."""
+    if ApplicationRole.ADMIN in current.roles:
+        access_predicate = LearningGroup.id == group_id
+    elif ApplicationRole.TEACHER in current.roles:
+        access_predicate = and_(
+            LearningGroup.id == group_id,
+            LearningGroup.owner_user_profile_id == current.profile.id,
+        )
+    else:
+        access_predicate = false()
+    authorized_group = (
+        select(LearningGroup.id.label("group_id"))
+        .where(access_predicate)
+        .cte("authorized_group")
+    )
+    settlements = (
+        select(
+            ChallengeScoreSettlement.id.label("settlement_id"),
+            ChallengeScoreSettlement.challenge_id.label("challenge_id"),
+            ChallengeScoreSettlement.participant_count.label("participant_count"),
+        )
+        .select_from(ChallengeScoreSettlement)
+        .join(Challenge, Challenge.id == ChallengeScoreSettlement.challenge_id)
+        .join(
+            authorized_group, authorized_group.c.group_id == Challenge.learning_group_id
+        )
+        .cte("group_settlements")
+    )
+    ledger_counts = (
+        select(
+            settlements.c.settlement_id,
+            func.count(PointTransaction.id).label("ledger_count"),
+        )
+        .select_from(settlements)
+        .outerjoin(
+            PointTransaction,
+            PointTransaction.settlement_id == settlements.c.settlement_id,
+        )
+        .group_by(settlements.c.settlement_id)
+        .cte("settlement_ledger_counts")
+    )
+    snapshot_counts = (
+        select(
+            ChallengeParticipant.challenge_id.label("challenge_id"),
+            func.count(ChallengeParticipant.student_id).label("snapshot_count"),
+        )
+        .select_from(ChallengeParticipant)
+        .join(
+            settlements,
+            settlements.c.challenge_id == ChallengeParticipant.challenge_id,
+        )
+        .group_by(ChallengeParticipant.challenge_id)
+        .cte("settlement_snapshot_counts")
+    )
+    mismatched_settlements = (
+        select(settlements.c.settlement_id)
+        .select_from(settlements)
+        .outerjoin(
+            ledger_counts,
+            ledger_counts.c.settlement_id == settlements.c.settlement_id,
+        )
+        .outerjoin(
+            snapshot_counts,
+            snapshot_counts.c.challenge_id == settlements.c.challenge_id,
+        )
+        .where(
+            or_(
+                func.coalesce(ledger_counts.c.ledger_count, 0)
+                != settlements.c.participant_count,
+                func.coalesce(snapshot_counts.c.snapshot_count, 0)
+                != settlements.c.participant_count,
+            )
+        )
+        .cte("mismatched_settlements")
+    )
+    control = select(
+        exists(select(1).select_from(authorized_group)).label("authorized"),
+        ~exists(select(1).select_from(mismatched_settlements)).label("integrity_ok"),
+        func.statement_timestamp().label("as_of"),
+    ).cte("read_control")
+    return settlements, control
+
+
+def _latest_snapshot_query(settlements, *, student_id: UUID | None = None):
     row_number = (
         func.row_number()
         .over(
@@ -196,12 +301,9 @@ def _latest_snapshot_query(group_id: UUID, *, student_id: UUID | None = None):
             ChallengeParticipant.display_name_snapshot.label("display_name"),
             row_number,
         )
+        .select_from(ChallengeParticipant)
         .join(Challenge, Challenge.id == ChallengeParticipant.challenge_id)
-        .join(
-            ChallengeScoreSettlement,
-            ChallengeScoreSettlement.challenge_id == Challenge.id,
-        )
-        .where(Challenge.learning_group_id == group_id)
+        .join(settlements, settlements.c.challenge_id == Challenge.id)
     )
     if student_id is not None:
         statement = statement.where(ChallengeParticipant.student_id == student_id)
@@ -211,85 +313,51 @@ def _latest_snapshot_query(group_id: UUID, *, student_id: UUID | None = None):
     )
 
 
-def _badge_counts_query(group_id: UUID, *, student_id: UUID | None = None):
-    statement = select(
-        StudentBadge.student_id.label("student_id"),
-        func.count(StudentBadge.id)
-        .filter(StudentBadge.badge_code == "daily_star")
-        .label("daily_star"),
-        func.count(StudentBadge.id)
-        .filter(StudentBadge.badge_code == "maths_explorer")
-        .label("maths_explorer"),
-    ).where(
-        StudentBadge.learning_group_id == group_id,
-        StudentBadge.badge_code.in_(_BADGE_CODES),
+def _badge_counts_query(
+    group_id: UUID, current: ActiveUserProfile, *, student_id: UUID | None = None
+):
+    authorized_group = (
+        select(LearningGroup.id.label("group_id"))
+        .where(_group_access_predicate(current, group_id))
+        .cte("badge_authorized_group")
+    )
+    statement = (
+        select(
+            StudentBadge.student_id.label("student_id"),
+            func.count(StudentBadge.id)
+            .filter(StudentBadge.badge_code == "daily_star")
+            .label("daily_star"),
+            func.count(StudentBadge.id)
+            .filter(StudentBadge.badge_code == "maths_explorer")
+            .label("maths_explorer"),
+        )
+        .select_from(StudentBadge)
+        .join(
+            authorized_group,
+            authorized_group.c.group_id == StudentBadge.learning_group_id,
+        )
+        .where(StudentBadge.badge_code.in_(_BADGE_CODES))
     )
     if student_id is not None:
         statement = statement.where(StudentBadge.student_id == student_id)
     return statement.group_by(StudentBadge.student_id)
 
 
-_BADGE_CODES = ("daily_star", "maths_explorer")
-
-
-def _require_group_access(
-    session: Session, current: ActiveUserProfile, group_id: UUID
-) -> LearningGroup:
-    group = session.scalar(select(LearningGroup).where(LearningGroup.id == group_id))
-    if group is None or (
-        ApplicationRole.ADMIN not in current.roles
-        and (
-            ApplicationRole.TEACHER not in current.roles
-            or group.owner_user_profile_id != current.profile.id
+def _group_access_predicate(current: ActiveUserProfile, group_id: UUID):
+    if ApplicationRole.ADMIN in current.roles:
+        return LearningGroup.id == group_id
+    if ApplicationRole.TEACHER in current.roles:
+        return and_(
+            LearningGroup.id == group_id,
+            LearningGroup.owner_user_profile_id == current.profile.id,
         )
-    ):
+    return false()
+
+
+def _validate_read_control(authorized: bool, integrity_ok: bool) -> None:
+    if not authorized:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Group not found.")
-    return group
-
-
-def _ensure_complete_ledgers(session: Session, group_id: UUID) -> None:
-    ledger_counts = session.execute(
-        select(
-            ChallengeScoreSettlement.id,
-            ChallengeScoreSettlement.participant_count,
-            func.count(PointTransaction.id),
-        )
-        .join(
-            Challenge,
-            Challenge.id == ChallengeScoreSettlement.challenge_id,
-        )
-        .outerjoin(
-            PointTransaction,
-            PointTransaction.settlement_id == ChallengeScoreSettlement.id,
-        )
-        .where(Challenge.learning_group_id == group_id)
-        .group_by(
-            ChallengeScoreSettlement.id,
-            ChallengeScoreSettlement.participant_count,
-        )
-    ).all()
-    snapshot_counts = dict(
-        session.execute(
-            select(
-                ChallengeScoreSettlement.id,
-                func.count(ChallengeParticipant.student_id),
-            )
-            .join(
-                Challenge,
-                Challenge.id == ChallengeScoreSettlement.challenge_id,
-            )
-            .outerjoin(
-                ChallengeParticipant,
-                ChallengeParticipant.challenge_id == Challenge.id,
-            )
-            .where(Challenge.learning_group_id == group_id)
-            .group_by(ChallengeScoreSettlement.id)
-        ).all()
-    )
-    if any(
-        expected != ledger_count or expected != snapshot_counts.get(settlement_id)
-        for settlement_id, expected, ledger_count in ledger_counts
-    ):
+    if not integrity_ok:
         raise _unavailable()
 
 

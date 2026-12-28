@@ -6,14 +6,15 @@ from uuid import UUID, uuid4
 import pytest
 from fastapi import FastAPI, HTTPException
 from fastapi.testclient import TestClient
-from sqlalchemy import select, update
-from sqlalchemy.orm import Session
+from sqlalchemy import event, select, text, update
+from sqlalchemy.orm import Session, sessionmaker
 
-from app.modules.challenges.models import ChallengeParticipant
+from app.modules.challenges.models import Challenge, ChallengeParticipant
 from app.modules.groups.models import GroupMembership
 from app.modules.scoring import read_models
 from app.modules.scoring.models import ChallengeScoreSettlement
 from app.modules.scoring.routes import router as scoring_router
+from app.modules.scoring.services import settle_challenge
 from app.modules.students.models import Student
 from app.modules.users.models import ApplicationRole
 from app.modules.users.services import (
@@ -406,3 +407,109 @@ def test_incomplete_ledger_evidence_fails_closed_without_inventing_zero_points(
         )
     assert failure.value.status_code == 503
     assert failure.value.detail == "Database is unavailable."
+
+
+def test_progress_uses_one_snapshot_during_concurrent_settlement_commit(
+    integration_session: Session,
+    profile_identity: UUID,
+    migrated_integration_engine,
+) -> None:
+    first, _, first_answer, _, _ = _scenario(
+        integration_session, profile_identity, correct=False, closed=False
+    )
+    group_id = first.learning_group_id
+    student_id = integration_session.scalar(
+        select(ChallengeParticipant.student_id).where(
+            ChallengeParticipant.challenge_id == first.id
+        )
+    )
+    assert student_id is not None
+    _process(integration_session, first_answer)
+    integration_session.commit()
+
+    independent_sessions = sessionmaker(
+        bind=migrated_integration_engine,
+        class_=Session,
+        expire_on_commit=False,
+    )
+    with independent_sessions() as writer:
+        challenge = writer.get(Challenge, first.id)
+        assert challenge is not None
+        challenge.closed_at = writer.scalar(
+            select(text("clock_timestamp() + interval '1 hour'"))
+        )
+        challenge.status = "closed"
+        writer.flush()
+        assert settle_challenge(writer, _teacher(profile_identity), first.id).created
+        writer.commit()
+
+    pending, _, pending_answer, _, _ = _scenario(
+        integration_session,
+        profile_identity,
+        group_id=group_id,
+        student_id=student_id,
+        challenge_date=first.challenge_date + timedelta(days=1),
+        closed=False,
+    )
+    _process(integration_session, pending_answer)
+    integration_session.commit()
+    settlement_committed = False
+    read_connection = None
+    read_statement_count = 0
+
+    def commit_after_read_statement(
+        connection, cursor, statement, parameters, context, executemany
+    ) -> None:
+        nonlocal read_statement_count, settlement_committed
+        del cursor, parameters, context, executemany
+        normalized = statement.lower()
+        if connection is read_connection:
+            read_statement_count += 1
+        if not settlement_committed and "sum(point_transactions.points)" in normalized:
+            settlement_committed = True
+            with independent_sessions() as writer:
+                challenge = writer.get(Challenge, pending.id)
+                assert challenge is not None
+                challenge.closed_at = writer.scalar(
+                    select(text("clock_timestamp() + interval '1 hour'"))
+                )
+                challenge.status = "closed"
+                writer.flush()
+                result = settle_challenge(
+                    writer, _teacher(profile_identity), pending.id
+                )
+                assert result.created
+                writer.commit()
+
+    event.listen(
+        migrated_integration_engine,
+        "after_cursor_execute",
+        commit_after_read_statement,
+    )
+    try:
+        with independent_sessions() as reader:
+            read_connection = reader.connection()
+            during_commit = read_models.get_student_progress(
+                reader, _teacher(profile_identity), group_id, student_id
+            )
+    finally:
+        event.remove(
+            migrated_integration_engine,
+            "after_cursor_execute",
+            commit_after_read_statement,
+        )
+
+    assert settlement_committed
+    assert read_statement_count == 1
+    assert (during_commit.settled_challenges_count, during_commit.total_points) == (
+        1,
+        0,
+    )
+    assert during_commit.badge_counts.daily_star == 0
+
+    with independent_sessions() as after:
+        after_commit = read_models.get_student_progress(
+            after, _teacher(profile_identity), group_id, student_id
+        )
+    assert (after_commit.settled_challenges_count, after_commit.total_points) == (2, 10)
+    assert after_commit.badge_counts.daily_star == 1
