@@ -323,7 +323,7 @@ The visual snapshot includes the implemented DC-68 response and history tables a
 
 ## DC-71 proposed scoring and rewards overlay
 
-The scoring/reward entities and the optional `provider_poll_association_id` inbox reference shown here are proposals in [ADR-012](decisions/ADR-012-scoring-and-rewards-architecture.md); the inbox reference is a DC-73 dependency requiring explicit approval. The current PostgreSQL schema stops at revision `0016_challenge_responses_history`; none of these proposed columns or entities are implemented. The settlement points back to the original successful poll association and the immutable participant snapshot, and the ledger can retain the exact final response/history evidence without duplicating response data.
+The scoring/reward entities and optional `provider_poll_association_id` inbox reference shown here are proposals in [ADR-012](decisions/ADR-012-scoring-and-rewards-architecture.md); the inbox reference and proof/poll lock coordination are DC-73 dependencies requiring explicit approval. The current PostgreSQL schema stops at revision `0016_challenge_responses_history`; none of these proposed columns or entities are implemented. Before association validation, retained minimized provider/account/poll routing evidence is matched conservatively inside `challenge.published_at <= received_at < effective_cutoff`; outside that interval, historical rows cannot block the target challenge. The settlement points back to the original successful poll association and the immutable participant snapshot, and the ledger can retain exact final response/history evidence without duplicating response data.
 
 ![Proposed DC-71 scoring and rewards domain ERD](images/dc71-scoring-rewards-domain-erd.svg)
 
