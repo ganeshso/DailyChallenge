@@ -46,9 +46,9 @@ Draft PATCH operations validate against an initial read, acquire context locks i
 
 Publication revalidates the group, question, local challenge date, deadline, and complete eligible roster under the established lock order. It inserts the immutable participant snapshot, changes the challenge to `published`, and writes one `challenge_published` outbox event in a single transaction. Empty eligibility returns `422`; any persistence failure rolls back all three components. Repeating publication returns the existing published challenge without rebuilding the snapshot or event and does not revalidate the current roster, question status, or publication deadline. The response confirms database publication; it does not confirm provider delivery. First-time closure changes the lifecycle state and inserts one `challenge_closed` event atomically. Repeating closure returns the existing closed challenge without changing its timestamp or adding another event. Outbox delivery is explicit and manual through the injected messaging provider; delivery failures do not change challenge lifecycle state.
 
-## Scoring and rewards API (DC-73 settlement implemented; DC-74 through DC-76 follow-up)
+## Scoring and rewards API (DC-73 through DC-75 implemented; DC-76 validation follow-up)
 
-The accepted contracts below are defined in [ADR-012](decisions/ADR-012-scoring-and-rewards-architecture.md). DC-73 registers the settlement route and response schema in FastAPI/OpenAPI. Settlement and ledger persistence are implemented; leaderboard, progress, and badge APIs remain future work.
+The accepted contracts below are defined in [ADR-012](decisions/ADR-012-scoring-and-rewards-architecture.md). DC-73 registers the settlement route and response schema; DC-75 registers the leaderboard and progress read routes. Settlement, ledger, badge persistence, and staff read APIs are implemented. No student-facing badge or leaderboard API is provided.
 
 All operations require a verified Supabase JWT subject, active application profile, and stored Admin or Teacher role. Admins may access any group. Teachers may settle and read only owned groups. The server derives the actor and all scoring evidence; no request accepts an acting profile, role, correctness, points, totals, or badge count.
 
@@ -74,9 +74,9 @@ The implementation maps the persisted settlement primary key explicitly to `sett
 
 Return sanitized `409 settlement_not_ready` when evidence is pending, processing, quarantined, ambiguous, or indeterminate; `409 challenge_not_settleable` for a challenge that is not closed; `404` for a missing challenge; `403` for missing role/ownership; and sanitized `503` on database failure. Do not disclose which student, poll, provider, identity, inbox row, or error caused a readiness hold.
 
-### `GET /api/v1/groups/{group_id}/leaderboard`
+### `GET /api/v1/groups/{group_id}/leaderboard` (implemented by DC-75)
 
-Staff-only all-time settled group results. Accepted bounded `limit` and `offset` pagination; there is no month filter, global leaderboard, or student/public access. Return the group ID, read `as_of`, and entries containing authorized `student_id`, display label, `total_points`, competition `rank`, and badge counts by code. The population is the distinct union of participants in settled challenge snapshots, so students with zero points remain visible even if current membership changed. Empty settlement history returns an empty list. Rank uses points only; stable display label and student UUID order entries within a shared rank without changing it.
+Staff-only all-time settled group results. DC-75 returns the full population without pagination; there is no month filter, global leaderboard, or student/public access. Return the group ID, read `as_of`, and entries containing authorized `student_id`, the most recent participant display-name snapshot, `total_points`, competition `rank`, and badge counts by approved code. The population is the distinct union of participants in settled challenge snapshots, so students with zero points remain visible even if current membership changed. Empty settlement history returns an empty `entries` array. Rank uses points only; case-insensitive display label and student UUID order entries within a shared rank without changing it. The service checks that every committed settlement has its full immutable participant ledger before returning results. Totals, display labels, badge counts, and that completeness check are evaluated in one PostgreSQL statement snapshot.
 
 Example response:
 
@@ -93,9 +93,9 @@ Example response:
 }
 ```
 
-### `GET /api/v1/groups/{group_id}/students/{student_id}/progress`
+### `GET /api/v1/groups/{group_id}/students/{student_id}/progress` (implemented by DC-75)
 
-Staff-only all-time summary for a student eligible in at least one settled challenge snapshot in the group. Return settled-challenge count, answered, correct, incorrect, retracted, no-response, unanswered, answer rate, correctness rate, total points, and scoped badge counts. `no_response_count` means no accepted current response, including missing, invalid, or ineligible updates. `answered = correct + incorrect`; `unanswered = retracted + no-response`, so retracted is an explicitly documented subset. Answer rate is answered / settled participant challenges and is `null` when the denominator is zero; correctness rate is correct / answered and is `null` when no answers exist. Do not return selected options, provider identifiers, or answer-key data. A student outside the group's settled snapshot population receives a sanitized `404`.
+Staff-only all-time summary for a student eligible in at least one settled challenge snapshot in the group. Return the group/student IDs, latest authorized display-name snapshot, settled-challenge count, answered, correct, incorrect, retracted, no-response, unanswered, answer rate, correctness rate, total points, and scoped badge counts. `no_response_count` means no accepted current response, including missing, invalid, or ineligible updates. `answered = correct + incorrect`; `unanswered = retracted + no-response`, so retracted is an explicitly documented subset. Answer rate is answered / settled participant challenges and is `null` when the denominator is zero; correctness rate is correct / answered and is `null` when no answers exist. Percentages are rounded to one decimal place. The aggregates, participant label, badge counts, and ledger-completeness check use one PostgreSQL statement snapshot. Do not return selected options, provider identifiers, or answer-key data. A student outside the group's settled snapshot population receives a sanitized `404`.
 
 Example response for two settled participant challenges with one correct answer and one withdrawal:
 
@@ -103,6 +103,7 @@ Example response for two settled participant challenges with one correct answer 
 {
   "learning_group_id": "00000000-0000-0000-0000-000000000000",
   "student_id": "00000000-0000-0000-0000-000000000001",
+  "display_name": "Asha",
   "settled_challenges_count": 2,
   "answered_count": 1,
   "correct_count": 1,
@@ -110,8 +111,8 @@ Example response for two settled participant challenges with one correct answer 
   "retracted_count": 1,
   "no_response_count": 0,
   "unanswered_count": 1,
-  "answer_rate_percent": 50.0,
-  "correctness_rate_percent": 100.0,
+  "answer_rate": 50.0,
+  "correctness_rate": 100.0,
   "total_points": 10,
   "badge_counts": {"daily_star": 1, "maths_explorer": 0}
 }

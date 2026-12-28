@@ -10,7 +10,7 @@
 
 DC-68 already supplies the authoritative current accepted response, its append-only accepted-change history, the original successful provider poll association, the immutable publication participant snapshot, and a durable inbox with immutable first-receipt times. Scoring must reuse those records. It must not create a second answer/response model, infer correctness from a client or provider payload, or settle on the assumption that `challenge.status = 'closed'` means all eligible inbound work is finished.
 
-This ADR accepts the design of four API-owned tables, a manual settlement operation, and staff-only read models. DC-71 was documentation-only. DC-72 implements `challenge_score_settlements` and `point_transactions` in revision `0017_scoring_ledger`, including their immutable evidence and database access protections. DC-73 implements settlement readiness, service-level evidence validation/scoring, the staff settlement route, the validated inbox association reference in revision `0018_inbound_poll_association`, and concurrency-safe proof/poll processing. DC-74 implements badge definitions and awards in revision `0019_badges`, including settlement-integrated award evaluation and authorized retry reconciliation. Leaderboard and progress read models remain unimplemented.
+This ADR accepts the design of four API-owned tables, a manual settlement operation, and staff-only read models. DC-71 was documentation-only. DC-72 implements `challenge_score_settlements` and `point_transactions` in revision `0017_scoring_ledger`, including their immutable evidence and database access protections. DC-73 implements settlement readiness, service-level evidence validation/scoring, the staff settlement route, the validated inbox association reference in revision `0018_inbound_poll_association`, and concurrency-safe proof/poll processing. DC-74 implements badge definitions and awards in revision `0019_badges`, including settlement-integrated award evaluation and authorized retry reconciliation. DC-75 implements staff-only group leaderboard and student progress reads from committed settlement, ledger, participant-snapshot, and badge-award evidence. No schema migration or student-facing read API was added.
 
 ## Approved scoring policy
 
@@ -186,9 +186,9 @@ Example after two settled challenges, each with the same four-snapshot participa
 
 In this example, Asha has two Daily Stars and no Maths Explorer yet. Bina has one Daily Star. Charu has one Daily Star; the withdrawn challenge receives no Daily Star. Dev has no award. When a student reaches five distinct correct settled challenges in the same group, Maths Explorer is awarded once. A correct answer changed to incorrect earns zero for that challenge; incorrect changed to correct earns 10 once; duplicate/stale delivery does not create another transaction or badge.
 
-## Accepted API contracts and authorization (not implemented)
+## Accepted API contracts and authorization (settlement and DC-75 reads implemented)
 
-The settlement contract below is registered in FastAPI/OpenAPI by DC-73. The leaderboard and progress contracts remain accepted design and are not implemented.
+The settlement contract below is registered in FastAPI/OpenAPI by DC-73. DC-75 registers the accepted leaderboard and progress contracts as read-only staff routes.
 
 ### `POST /api/v1/challenges/{challenge_id}/settle`
 
@@ -210,11 +210,11 @@ Do not return answer keys, selected options, provider IDs, raw inbox data, or pr
 
 ### `GET /api/v1/groups/{group_id}/leaderboard`
 
-All-time staff-only view of committed settlements in one group; no monthly filter, public access, or student-facing route. An accepted bounded `limit`/`offset` query may paginate without changing rank. Return `learning_group_id`, `as_of`, and entries with `student_id`, authorized display label, `total_points`, competition `rank`, and per-code badge counts. Students are drawn from settled participant snapshots, including zero-point students; no settlements means an empty entries array. Display ordering is rank then stable display label/UUID, not a scoring tiebreaker.
+Implemented as an all-time staff-only view of committed settlements in one group; no monthly filter, public access, or student-facing route. DC-75 returns the complete population without pagination. Return `learning_group_id`, `as_of`, and entries with `student_id`, authorized display label, `total_points`, competition `rank`, and per-code badge counts. Students are drawn from settled participant snapshots, including zero-point students; no settlements means an empty entries array. Display ordering is rank then case-insensitive display label and student UUID, not a scoring tiebreaker. Ranks are calculated over the complete group population.
 
 ### `GET /api/v1/groups/{group_id}/students/{student_id}/progress`
 
-All-time staff-only group-scoped summary. Return only minimal student identity/display label, `settled_challenges_count`, `answered_count`, `correct_count`, `incorrect_count`, `retracted_count`, `no_response_count`, `unanswered_count`, `answer_rate`, `correctness_rate`, `total_points`, and badge counts by code. `unanswered_count` includes retracted and no-response outcomes; `retracted_count` is a subset. A student not present in any settled challenge snapshot is not eligible for this historical summary and receives a sanitized not-found result. Do not include selected options, answer correctness per question before settlement, provider identifiers, or unrelated groups/students.
+Implemented as an all-time staff-only group-scoped summary. Return only the group and student IDs, the latest authorized participant display-name snapshot, `settled_challenges_count`, `answered_count`, `correct_count`, `incorrect_count`, `retracted_count`, `no_response_count`, `unanswered_count`, `answer_rate`, `correctness_rate`, `total_points`, and badge counts by approved code. `unanswered_count` includes retracted and no-response outcomes; `retracted_count` is a subset. Percentages are rounded to one decimal place and are null when their denominator is zero. A student not present in any settled challenge snapshot is not eligible for this historical summary and receives a sanitized not-found result. Do not include selected options, answer correctness per question before settlement, provider identifiers, or unrelated groups/students.
 
 For all three endpoints, derive identity only from verified Supabase JWT `sub`, require active profile and stored application role, and query resource ownership on the server. Admins may access all groups; Teachers may access and settle only owned groups. Never trust body/query actor, role, correctness, points, totals, badge counts, or membership claims. Do not disclose pending blockers' identities or event details. There is no public or student-facing leaderboard in Sprint 7.
 

@@ -97,6 +97,7 @@ def _make_scenario(
     publication_at: datetime | None = None,
     learning_group_id: UUID | None = None,
     eligible_student_id: UUID | None = None,
+    eligible_display_name_snapshot: str = "DC67 eligible student",
     challenge_date: date | None = None,
 ) -> tuple[
     Challenge,
@@ -186,7 +187,7 @@ def _make_scenario(
         ChallengeParticipant(
             challenge_id=challenge.id,
             student_id=eligible_student_id,
-            display_name_snapshot="DC67 eligible student",
+            display_name_snapshot=eligible_display_name_snapshot,
             grade_level_snapshot=3,
         )
     )

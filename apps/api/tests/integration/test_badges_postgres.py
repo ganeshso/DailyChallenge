@@ -67,6 +67,7 @@ def _scenario(
     correct: bool = True,
     link_identity: bool = True,
     challenge_date: date | None = None,
+    display_name_snapshot: str = "DC67 eligible student",
     closed: bool = True,
 ):
     bot_id = 8_000_000_000 + uuid4().int % 900_000_000
@@ -77,6 +78,7 @@ def _scenario(
         bot_id=bot_id,
         learning_group_id=group_id,
         eligible_student_id=student_id,
+        eligible_display_name_snapshot=display_name_snapshot,
         challenge_status="closed" if closed else "published",
         challenge_date=challenge_date,
         option_ids=[0] if correct else [1],
