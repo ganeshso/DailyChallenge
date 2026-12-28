@@ -80,6 +80,7 @@ def _make_scenario(
     profile_id: UUID,
     *,
     participant: bool = True,
+    extra_participants: int = 0,
     account_id: str = _ACCOUNT_ID,
     bot_id: int = _BOT_ID,
     option_ids: list[int] | None = None,
@@ -184,6 +185,27 @@ def _make_scenario(
             grade_level_snapshot=3,
         )
     )
+    for index in range(extra_participants):
+        extra_student_id = uuid4()
+        session.execute(
+            text(
+                "INSERT INTO students (id,display_name,academic_class_id) "
+                "VALUES (:id,:name,:grade)"
+            ),
+            {
+                "id": extra_student_id,
+                "name": f"DC67 extra synthetic student {index + 1}",
+                "grade": grade_id,
+            },
+        )
+        session.add(
+            ChallengeParticipant(
+                challenge_id=challenge.id,
+                student_id=extra_student_id,
+                display_name_snapshot=f"DC67 extra synthetic student {index + 1}",
+                grade_level_snapshot=3,
+            )
+        )
     session.flush()
     challenge.status = "published"
     challenge.published_at = now - timedelta(minutes=5)
@@ -478,6 +500,21 @@ def test_dc69_link_publication_and_response_flow_uses_mocked_transport(
     private_receipt = receive(private_update)
     assert private_receipt.accepted and not private_receipt.duplicate
     assert receive(private_update).duplicate
+    poll_update = {
+        "update_id": 720_000_010,
+        "poll_answer": {
+            "poll_id": transport.poll_id,
+            "user": {"id": adult_telegram_user_id, "is_bot": False},
+            "option_ids": [0],
+            "option_persistent_ids": ["dc69-option-first"],
+        },
+    }
+    assert receive(poll_update).accepted
+    assert receive(poll_update).duplicate
+    first_attempt = process_poll_answer_claim(
+        sessions, settings, next_claim("poll_answer")
+    )
+    assert first_attempt.disposition == "deferred"
     private_claim = next_claim("private_identity_start")
     assert process_private_start_claim(sessions, settings, private_claim)
 
@@ -502,18 +539,18 @@ def test_dc69_link_publication_and_response_flow_uses_mocked_transport(
     assert private_inbox.status == "processed"
     assert private_inbox.normalized_payload is None
     assert linked_identity.verified_at == private_inbox.received_at
-
-    poll_update = {
-        "update_id": 720_000_010,
-        "poll_answer": {
-            "poll_id": transport.poll_id,
-            "user": {"id": adult_telegram_user_id, "is_bot": False},
-            "option_ids": [0],
-            "option_persistent_ids": ["dc69-option-first"],
-        },
-    }
-    assert receive(poll_update).accepted
-    assert receive(poll_update).duplicate
+    deferred_inbox = integration_session.scalar(
+        select(MessagingInboundUpdate).where(
+            MessagingInboundUpdate.provider_update_id == "720000010"
+        )
+    )
+    assert deferred_inbox is not None
+    assert deferred_inbox.status == "pending"
+    assert deferred_inbox.normalized_payload is not None
+    deferred_inbox.available_at = integration_session.scalar(
+        select(func.clock_timestamp())
+    )
+    integration_session.flush()
     first_result = process_poll_answer_claim(
         sessions, settings, next_claim("poll_answer")
     )
@@ -552,6 +589,7 @@ def test_dc69_link_publication_and_response_flow_uses_mocked_transport(
     assert withdrawal_result.disposition == "accepted"
     assert withdrawal_result.is_correct is None
 
+    integration_session.expire_all()
     current_response = integration_session.scalar(
         select(ChallengeResponse).where(ChallengeResponse.challenge_id == challenge.id)
     )
@@ -1267,7 +1305,7 @@ def test_identity_revocation_boundary_and_nonparticipant_are_enforced(
     )
     revoked = _resolve(integration_session, at_revocation)
     assert revoked.disposition == "rejected"
-    assert at_revocation.last_error_code == "poll_identity_unresolved"
+    assert at_revocation.last_error_code == "poll_identity_definitive_rejection"
 
     _, _, nonparticipant, _, _ = _make_scenario(
         integration_session, profile_identity, participant=False
@@ -1303,7 +1341,7 @@ def test_unknown_and_not_yet_verified_identity_are_rejected(
     )
     unknown_result = _resolve(integration_session, unknown)
     assert unknown_result.disposition == "rejected"
-    assert unknown.last_error_code == "poll_identity_unresolved"
+    assert unknown.last_error_code == "poll_identity_definitive_rejection"
 
     receipt_at = integration_session.scalar(select(func.clock_timestamp()))
     _, _, early, _, _ = _make_scenario(
@@ -1314,7 +1352,7 @@ def test_unknown_and_not_yet_verified_identity_are_rejected(
     )
     early_result = _resolve(integration_session, early)
     assert early_result.disposition == "rejected"
-    assert early.last_error_code == "poll_identity_unresolved"
+    assert early.last_error_code == "poll_identity_definitive_rejection"
 
 
 def test_deadline_equality_rejects_but_timely_early_close_receipt_is_eligible(
@@ -1703,7 +1741,7 @@ def test_concurrent_newer_response_refreshes_locked_identity_map_state(
     ("scenario", "expected_code"),
     [
         ("nonparticipant", "poll_participant_ineligible"),
-        ("revoked", "poll_identity_unresolved"),
+        ("revoked", "poll_identity_definitive_rejection"),
         ("deadline", "poll_challenge_ineligible"),
     ],
 )

@@ -70,7 +70,7 @@ def test_alembic_configuration_has_no_database_url() -> None:
     baseline = script.get_revision("0001_empty_baseline")
     assert baseline is not None
     assert baseline.down_revision is None
-    assert script.get_heads() == ["0017_scoring_ledger"]
+    assert script.get_heads() == ["0018_inbound_poll_association"]
     assert script.get_revision("0002_user_profiles").down_revision == baseline.revision
     assert (
         script.get_revision("0003_students_and_classes").down_revision
@@ -184,7 +184,9 @@ def test_inbound_update_model_has_durable_receipt_and_claim_fields() -> None:
         "ck_messaging_inbound_updates_lifecycle",
     } <= {constraint.name for constraint in table.constraints}
     assert table.c.received_at.server_default is not None
-    assert not table.foreign_keys
+    assert {foreign_key.constraint.name for foreign_key in table.foreign_keys} == {
+        "fk_messaging_inbound_updates_poll_association"
+    }
 
 
 def test_challenge_model_is_registered_with_approved_constraints() -> None:

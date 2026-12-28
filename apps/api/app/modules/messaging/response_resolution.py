@@ -103,6 +103,8 @@ def resolve_poll_answer_in_session(
             provider=PROVIDER_TELEGRAM,
             provider_account_id=str(settings.telegram_webhook_bot_id),
         )
+    else:
+        return PollAnswerResolution(False, "claim_lost")
     claim_hint = session.execute(
         select(
             MessagingInboundUpdate.provider,
@@ -153,7 +155,12 @@ def resolve_poll_answer_in_session(
     except _ResolutionFailure as failure:
         if failure.retryable:
             if inbox.attempt_count >= ASSOCIATION_RETRY_LIMIT:
-                _finish_inbox(inbox, "poll_association_unresolved", quarantine=True)
+                error_code = (
+                    "poll_identity_proof_retry_exhausted"
+                    if failure.code == "poll_identity_proof_pending"
+                    else "poll_association_unresolved"
+                )
+                _finish_inbox(inbox, error_code, quarantine=True)
                 return PollAnswerResolution(True, "quarantined")
             _defer_inbox(inbox, failure.code)
             return PollAnswerResolution(True, "deferred")
@@ -213,25 +220,30 @@ def _build_intent(
     ):
         raise _ResolutionFailure("poll_payload_invalid")
 
-    association_id = (
-        select(ProviderPollAssociation.id)
-        .where(
-            ProviderPollAssociation.provider == inbox.provider,
-            ProviderPollAssociation.provider_account_id == inbox.provider_account_id,
-            ProviderPollAssociation.provider_poll_id == poll_id,
+    if inbox.provider_poll_association_id is not None:
+        association_id = inbox.provider_poll_association_id
+        publication_may_finalize = False
+    else:
+        association_id_query = (
+            select(ProviderPollAssociation.id)
+            .where(
+                ProviderPollAssociation.provider == inbox.provider,
+                ProviderPollAssociation.provider_account_id
+                == inbox.provider_account_id,
+                ProviderPollAssociation.provider_poll_id == poll_id,
+            )
+            .limit(1)
+            .scalar_subquery()
         )
-        .limit(1)
-        .scalar_subquery()
-    )
-    publication_in_flight = exists(
-        select(MessageOutbox.id).where(
-            MessageOutbox.event_type == "challenge_published",
-            MessageOutbox.delivery_status == "processing",
+        publication_in_flight = exists(
+            select(MessageOutbox.id).where(
+                MessageOutbox.event_type == "challenge_published",
+                MessageOutbox.delivery_status == "processing",
+            )
         )
-    )
-    association_id, publication_may_finalize = session.execute(
-        select(association_id, publication_in_flight)
-    ).one()
+        association_id, publication_may_finalize = session.execute(
+            select(association_id_query, publication_in_flight)
+        ).one()
     if association_id is None:
         if publication_may_finalize:
             raise _ResolutionFailure("poll_publication_pending", retryable=True)
@@ -263,10 +275,18 @@ def _build_intent(
     if (
         str(reference.bot_id) != association.provider_account_id
         or reference.poll_id != association.provider_poll_id
+        or poll_id != association.provider_poll_id
         or str(reference.chat_id) != association.provider_chat_id
         or str(reference.message_id) != association.provider_message_id
     ):
         raise _ResolutionFailure("poll_reference_mismatch", quarantine=True)
+
+    if inbox.provider_poll_association_id is not None:
+        if inbox.provider_poll_association_id != association.id:
+            raise _ResolutionFailure("poll_association_mismatch", quarantine=True)
+    else:
+        inbox.provider_poll_association_id = association.id
+        session.flush()
 
     challenge_hint = session.get(Challenge, publication.challenge_id)
     if challenge_hint is None:
@@ -284,15 +304,36 @@ def _build_intent(
             ),
         )
     ).all()
+    if not valid_identities:
+        proof_statuses = session.scalars(
+            select(MessagingInboundUpdate.status).where(
+                MessagingInboundUpdate.provider == inbox.provider,
+                MessagingInboundUpdate.provider_account_id == inbox.provider_account_id,
+                MessagingInboundUpdate.event_kind == "private_identity_start",
+                MessagingInboundUpdate.status.in_(
+                    ("pending", "processing", "quarantined")
+                ),
+                MessagingInboundUpdate.received_at < inbox.received_at,
+                MessagingInboundUpdate.normalized_payload[
+                    "provider_user_id"
+                ].as_string()
+                == provider_user_id,
+            )
+        ).all()
+        if "quarantined" in proof_statuses:
+            raise _ResolutionFailure("poll_identity_proof_quarantined", quarantine=True)
+        if proof_statuses:
+            raise _ResolutionFailure("poll_identity_proof_pending", retryable=True)
+        raise _ResolutionFailure("poll_identity_definitive_rejection")
     if len(valid_identities) != 1:
-        raise _ResolutionFailure("poll_identity_unresolved")
+        raise _ResolutionFailure("poll_identity_ambiguous", quarantine=True)
     identity_hint = valid_identities[0]
 
     student = session.scalar(
         select(Student).where(Student.id == identity_hint.student_id).with_for_update()
     )
     if student is None:
-        raise _ResolutionFailure("poll_identity_unresolved")
+        raise _ResolutionFailure("poll_identity_inconsistent", quarantine=True)
     identity = session.scalar(
         select(StudentExternalIdentity)
         .where(StudentExternalIdentity.id == identity_hint.id)
@@ -309,7 +350,7 @@ def _build_intent(
             identity.revoked_at is not None and inbox.received_at >= identity.revoked_at
         )
     ):
-        raise _ResolutionFailure("poll_identity_unresolved")
+        raise _ResolutionFailure("poll_identity_inconsistent", quarantine=True)
 
     group = session.scalar(
         select(LearningGroup)

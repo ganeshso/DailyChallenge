@@ -10,6 +10,7 @@ from app.modules.groups.routes import router as groups_router
 from app.modules.messaging.identity_routes import router as messaging_identity_router
 from app.modules.messaging.webhook_routes import router as messaging_webhook_router
 from app.modules.questions.routes import router as questions_router
+from app.modules.scoring.routes import router as scoring_router
 from app.modules.students.routes import router as students_router
 from app.modules.subjects.routes import router as subjects_router
 from app.modules.telegram_groups.routes import router as telegram_groups_router
@@ -27,4 +28,5 @@ router.include_router(messaging_identity_router, tags=["student identities"])
 router.include_router(students_router, tags=["students"])
 router.include_router(subjects_router)
 router.include_router(questions_router)
+router.include_router(scoring_router)
 router.include_router(health_router, tags=["health"])

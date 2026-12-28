@@ -1,0 +1,37 @@
+"""Authenticated manual scoring operations."""
+
+from typing import Annotated
+from uuid import UUID
+
+from fastapi import APIRouter, Depends, Response, status
+from sqlalchemy.orm import Session
+
+from app.modules.scoring import services
+from app.modules.scoring.schemas import SettlementResponse
+from app.modules.users.models import ApplicationRole
+from app.modules.users.services import (
+    ActiveUserProfile,
+    get_user_session,
+    require_roles,
+)
+
+router = APIRouter(tags=["scoring"])
+_staff = require_roles(ApplicationRole.ADMIN, ApplicationRole.TEACHER)
+
+
+@router.post(
+    "/challenges/{challenge_id}/settle",
+    response_model=SettlementResponse,
+    status_code=status.HTTP_201_CREATED,
+)
+def settle_challenge(
+    challenge_id: UUID,
+    response: Response,
+    current: Annotated[ActiveUserProfile, Depends(_staff)],
+    session: Annotated[Session, Depends(get_user_session)],
+) -> SettlementResponse:
+    """Settle a closed challenge once, after all relevant inbound work is safe."""
+    result = services.settle_challenge(session, current, challenge_id)
+    if not result.created:
+        response.status_code = status.HTTP_200_OK
+    return SettlementResponse.model_validate(result.settlement)
