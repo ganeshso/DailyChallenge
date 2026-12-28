@@ -94,6 +94,7 @@ def _make_scenario(
     identity_verified_at: datetime | None = None,
     payload_provider_user_id: str | None = None,
     link_identity: bool = True,
+    publication_at: datetime | None = None,
 ) -> tuple[
     Challenge,
     StudentExternalIdentity | None,
@@ -208,7 +209,7 @@ def _make_scenario(
         )
     session.flush()
     challenge.status = "published"
-    challenge.published_at = now - timedelta(minutes=5)
+    challenge.published_at = publication_at or now - timedelta(minutes=5)
     session.flush()
     if challenge_status == "closed":
         challenge.status = "closed"
@@ -1373,6 +1374,54 @@ def test_deadline_equality_rejects_but_timely_early_close_receipt_is_eligible(
     )
     timely_result = _resolve(integration_session, timely)
     assert timely_result.disposition == "intent_ready"
+
+
+def test_receipt_window_includes_publication_and_excludes_effective_cutoff(
+    integration_session: Session, profile_identity: UUID
+) -> None:
+    anchor = integration_session.scalar(
+        select(func.clock_timestamp() + text("interval '1 hour'"))
+    )
+    before_publication = anchor - timedelta(microseconds=1)
+    _, _, early, _, _ = _make_scenario(
+        integration_session,
+        profile_identity,
+        publication_at=anchor,
+        receipt_at=before_publication,
+    )
+    assert _resolve(integration_session, early).disposition == "rejected"
+    assert early.last_error_code == "poll_challenge_ineligible"
+
+    _, _, at_publication, _, _ = _make_scenario(
+        integration_session,
+        profile_identity,
+        publication_at=anchor,
+        receipt_at=anchor,
+    )
+    assert _resolve(integration_session, at_publication).disposition == "intent_ready"
+
+    publication_at = anchor - timedelta(hours=1)
+    before_cutoff = anchor - timedelta(microseconds=1)
+    _, _, timely, _, _ = _make_scenario(
+        integration_session,
+        profile_identity,
+        challenge_status="closed",
+        closed_at=anchor,
+        publication_at=publication_at,
+        receipt_at=before_cutoff,
+    )
+    assert _resolve(integration_session, timely).disposition == "intent_ready"
+
+    _, _, at_cutoff, _, _ = _make_scenario(
+        integration_session,
+        profile_identity,
+        challenge_status="closed",
+        closed_at=anchor,
+        publication_at=publication_at,
+        receipt_at=anchor,
+    )
+    assert _resolve(integration_session, at_cutoff).disposition == "rejected"
+    assert at_cutoff.last_error_code == "poll_challenge_ineligible"
 
 
 def test_sequence_ambiguity_marker_keeps_later_poll_unresolved(

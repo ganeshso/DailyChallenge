@@ -10,6 +10,7 @@ from sqlalchemy.orm import Session
 
 from app.modules.challenges.models import Challenge, ChallengeParticipant
 from app.modules.groups.models import LearningGroup
+from app.modules.messaging.errors import MessagingProviderError
 from app.modules.messaging.inbound_repository import acquire_provider_sequence_lock
 from app.modules.messaging.models import (
     ChallengeResponse,
@@ -18,6 +19,7 @@ from app.modules.messaging.models import (
     MessagingInboundUpdate,
     ProviderPollAssociation,
 )
+from app.modules.messaging.providers.telegram import validate_poll_reference
 from app.modules.questions.models import QuestionOption
 from app.modules.scoring.models import ChallengeScoreSettlement, PointTransaction
 from app.modules.users.models import ApplicationRole
@@ -70,15 +72,14 @@ def settle_challenge(
         initial = session.scalar(select(Challenge).where(Challenge.id == challenge_id))
         if initial is None:
             raise HTTPException(status.HTTP_404_NOT_FOUND, "Challenge not found.")
-        if initial.status != "closed" or initial.closed_at is None:
-            raise _not_settleable()
-
         initial_group = session.scalar(
             select(LearningGroup).where(LearningGroup.id == initial.learning_group_id)
         )
         if initial_group is None:
             raise _not_found()
         _authorize_group(current, initial_group)
+        if initial.status != "closed" or initial.closed_at is None:
+            raise _not_settleable()
 
         publication_rows = session.execute(
             select(ProviderPollAssociation, MessageOutbox)
@@ -101,6 +102,21 @@ def settle_challenge(
             or not association.provider
             or not association.provider_account_id
             or association.publication_outbox_id != publication.id
+        ):
+            raise _not_ready()
+        if association.provider != "telegram":
+            raise _not_ready()
+        try:
+            reference = validate_poll_reference(
+                publication.provider_reference, initial.id
+            )
+        except MessagingProviderError:
+            raise _not_ready() from None
+        if (
+            str(reference.bot_id) != association.provider_account_id
+            or reference.poll_id != association.provider_poll_id
+            or str(reference.chat_id) != association.provider_chat_id
+            or str(reference.message_id) != association.provider_message_id
         ):
             raise _not_ready()
 
@@ -274,14 +290,50 @@ def _readiness_is_clear(
             if isinstance(user_id, str):
                 candidate_user_ids.add(user_id)
 
-    evidence_filter = [
-        MessagingInboundUpdate.last_error_code.in_(SEQUENCE_BOUNDARY_CODES)
-    ]
-    if relevant_ids:
-        evidence_filter.append(MessagingInboundUpdate.id.in_(relevant_ids))
     relevant_poll_receipts = [
         row.received_at for row in candidates if row.id in relevant_ids
     ]
+    evidence_filter = []
+    ambiguity_routes = [
+        and_(
+            MessagingInboundUpdate.event_kind == "poll_answer",
+            MessagingInboundUpdate.provider_poll_association_id == association.id,
+        ),
+        and_(
+            MessagingInboundUpdate.event_kind == "poll_answer",
+            MessagingInboundUpdate.normalized_payload["poll_id"].as_string()
+            == association.provider_poll_id,
+        ),
+    ]
+    if candidate_user_ids:
+        ambiguity_routes.append(
+            and_(
+                MessagingInboundUpdate.event_kind == "poll_answer",
+                MessagingInboundUpdate.normalized_payload["provider_user_id"]
+                .as_string()
+                .in_(candidate_user_ids),
+            )
+        )
+        if relevant_poll_receipts:
+            ambiguity_routes.append(
+                and_(
+                    MessagingInboundUpdate.event_kind == "private_identity_start",
+                    MessagingInboundUpdate.received_at < max(relevant_poll_receipts),
+                    MessagingInboundUpdate.normalized_payload["provider_user_id"]
+                    .as_string()
+                    .in_(candidate_user_ids),
+                )
+            )
+    evidence_filter.append(
+        and_(
+            MessagingInboundUpdate.last_error_code.in_(SEQUENCE_BOUNDARY_CODES),
+            MessagingInboundUpdate.received_at >= challenge.published_at,
+            MessagingInboundUpdate.received_at < cutoff,
+            or_(*ambiguity_routes),
+        )
+    )
+    if relevant_ids:
+        evidence_filter.append(MessagingInboundUpdate.id.in_(relevant_ids))
     if candidate_user_ids and relevant_poll_receipts:
         evidence_filter.append(
             and_(
@@ -382,6 +434,9 @@ def _validate_and_score_responses(
     participant_ids = {participant.student_id for participant in participants}
     if not set(response_by_student) <= participant_ids:
         raise _not_ready()
+    if challenge.published_at is None or challenge.closed_at is None:
+        raise _not_ready()
+    effective_cutoff = min(challenge.closes_at, challenge.closed_at)
     for participant in participants:
         response = response_by_student.get(participant.student_id)
         if response is None:
@@ -409,6 +464,8 @@ def _validate_and_score_responses(
             or history.sequence_epoch != response.last_sequence_epoch
             or history.provider_sequence != response.last_provider_sequence
             or history.received_at != response.received_at
+            or not challenge.published_at <= response.received_at < effective_cutoff
+            or not challenge.published_at <= history.received_at < effective_cutoff
             or history.selected_option_index != response.selected_option_index
             or history.selected_question_option_id
             != response.selected_question_option_id

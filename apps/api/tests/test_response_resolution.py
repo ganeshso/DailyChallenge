@@ -83,6 +83,7 @@ def test_receipt_cutoff_and_close_policy(
     now = datetime.now(UTC)
     challenge = SimpleNamespace(
         status=status,
+        published_at=now - timedelta(seconds=2),
         closes_at=now + timedelta(seconds=5),
         closed_at=now + closed_at if closed_at is not None else None,
     )

@@ -34,4 +34,13 @@ def settle_challenge(
     result = services.settle_challenge(session, current, challenge_id)
     if not result.created:
         response.status_code = status.HTTP_200_OK
-    return SettlementResponse.model_validate(result.settlement)
+    settlement = result.settlement
+    return SettlementResponse(
+        settlement_id=settlement.id,
+        challenge_id=settlement.challenge_id,
+        policy_version=settlement.policy_version,
+        participant_count=settlement.participant_count,
+        answered_count=settlement.answered_count,
+        correct_count=settlement.correct_count,
+        settled_at=settlement.settled_at,
+    )

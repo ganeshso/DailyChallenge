@@ -448,15 +448,16 @@ def _build_intent(
 
 
 def _receipt_is_eligible(challenge: Challenge, received_at: datetime) -> bool:
-    if challenge.status == "cancelled" or received_at >= challenge.closes_at:
+    if challenge.status == "cancelled" or challenge.published_at is None:
         return False
-    if challenge.status == "published":
-        return True
-    return (
-        challenge.status == "closed"
-        and challenge.closed_at is not None
-        and received_at < challenge.closed_at
-    )
+    cutoff = challenge.closes_at
+    if challenge.status == "closed":
+        if challenge.closed_at is None:
+            return False
+        cutoff = min(cutoff, challenge.closed_at)
+    elif challenge.status != "published":
+        return False
+    return challenge.published_at <= received_at < cutoff
 
 
 def _parse_uuid_list(value: object) -> tuple[UUID, ...] | None:

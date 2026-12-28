@@ -58,6 +58,8 @@ Manual, empty-body operation. It succeeds only after database closure and a fail
 
 First success returns `201 Created`; an idempotent retry returns `200 OK` with the existing settlement and policy version. Example:
 
+The implementation maps the persisted settlement primary key explicitly to `settlement_id`. Ownership authorization precedes lifecycle-specific errors, and HTTP regressions cover first settlement, idempotent retry, unauthorized Teacher access, invalid lifecycle, and sanitized not-ready responses.
+
 ```json
 {
   "settlement_id": "00000000-0000-0000-0000-000000000000",
