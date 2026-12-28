@@ -323,7 +323,7 @@ The visual snapshot includes the implemented DC-68 response and history tables a
 
 ## DC-71 proposed scoring and rewards overlay
 
-The following entities and relations are proposed by [ADR-012](decisions/ADR-012-scoring-and-rewards-architecture.md). The current PostgreSQL schema stops at revision `0016_challenge_responses_history`; these blue entities are not implemented. The settlement points back to the original successful poll association and the immutable participant snapshot, and the ledger can retain the exact final response/history evidence without duplicating response data.
+The scoring/reward entities and the optional `provider_poll_association_id` inbox reference shown here are proposals in [ADR-012](decisions/ADR-012-scoring-and-rewards-architecture.md); the inbox reference is a DC-73 dependency requiring explicit approval. The current PostgreSQL schema stops at revision `0016_challenge_responses_history`; none of these proposed columns or entities are implemented. The settlement points back to the original successful poll association and the immutable participant snapshot, and the ledger can retain the exact final response/history evidence without duplicating response data.
 
 ![Proposed DC-71 scoring and rewards domain ERD](images/dc71-scoring-rewards-domain-erd.svg)
 
@@ -333,6 +333,7 @@ The following entities and relations are proposed by [ADR-012](decisions/ADR-012
 erDiagram
     CHALLENGES ||--o| CHALLENGE_SCORE_SETTLEMENTS : "one immutable settlement"
     PROVIDER_POLL_ASSOCIATIONS ||--o| CHALLENGE_SCORE_SETTLEMENTS : "original sent poll evidence"
+    PROVIDER_POLL_ASSOCIATIONS ||--o{ MESSAGING_INBOUND_UPDATES : "optional DC-73 relevance reference"
     CHALLENGE_SCORE_SETTLEMENTS ||--|{ POINT_TRANSACTIONS : "one result per snapshot student"
     CHALLENGE_PARTICIPANTS ||--o| POINT_TRANSACTIONS : "composite eligible student FK"
     CHALLENGE_RESPONSES o|--o| POINT_TRANSACTIONS : "final accepted current state"
@@ -359,6 +360,15 @@ erDiagram
     CHALLENGE_PARTICIPANTS {
         uuid challenge_id PK
         uuid student_id PK
+    }
+    MESSAGING_INBOUND_UPDATES {
+        uuid id PK
+        text provider
+        text provider_account_id
+        text status
+        uuid provider_poll_association_id FK
+        timestamptz received_at
+        text last_error_code
     }
     CHALLENGE_RESPONSES {
         uuid id PK
@@ -417,6 +427,7 @@ erDiagram
     STUDENT_BADGES {
         uuid id PK
         uuid badge_id FK
+        text badge_code FK
         text award_scope FK
         uuid student_id FK
         uuid learning_group_id FK
@@ -428,4 +439,4 @@ erDiagram
 
 ```
 
-`point_transactions` has one row for every participant in a settlement, including zero-point outcomes. The participant relationship is the existing composite `(challenge_id, student_id)` key. Badge awards are repeatable per challenge for Daily Star and unique per student/group for Maths Explorer; neither creates points. Full column constraints, immutable evidence rules, indexes, and access controls remain proposed and are documented in [Database Design](04-Database-Design.md#dc-71-proposed-scoring-and-rewards-entities-not-implemented).
+`point_transactions` has one row for every participant in a settlement, including zero-point outcomes. The participant relationship is the existing composite `(challenge_id, student_id)` key. Badge awards are unique by stable badge code across definition versions: `(badge_code, student_id, challenge_id)` for Daily Star and `(badge_code, student_id, learning_group_id)` for Maths Explorer. Both award paths validate settlement, group, participant, and correct ledger evidence under the learning-group row lock; neither creates points. The proposed inbox reference scopes identity-readiness evidence to the original poll/challenge; the relationship does not imply that raw payload or provider-user IDs are retained. Full column constraints, immutable evidence rules, indexes, and access controls remain proposed and are documented in [Database Design](04-Database-Design.md#dc-71-proposed-scoring-and-rewards-entities-not-implemented).
