@@ -293,45 +293,11 @@ def _readiness_is_clear(
     relevant_poll_receipts = [
         row.received_at for row in candidates if row.id in relevant_ids
     ]
-    evidence_filter = []
-    ambiguity_routes = [
-        and_(
-            MessagingInboundUpdate.event_kind == "poll_answer",
-            MessagingInboundUpdate.provider_poll_association_id == association.id,
-        ),
-        and_(
-            MessagingInboundUpdate.event_kind == "poll_answer",
-            MessagingInboundUpdate.normalized_payload["poll_id"].as_string()
-            == association.provider_poll_id,
-        ),
+    # Sequence-boundary evidence is account-wide and sticky until reviewed; ordinary
+    # poll/proof evidence remains scoped to the challenge receipt window below.
+    evidence_filter = [
+        MessagingInboundUpdate.last_error_code.in_(SEQUENCE_BOUNDARY_CODES)
     ]
-    if candidate_user_ids:
-        ambiguity_routes.append(
-            and_(
-                MessagingInboundUpdate.event_kind == "poll_answer",
-                MessagingInboundUpdate.normalized_payload["provider_user_id"]
-                .as_string()
-                .in_(candidate_user_ids),
-            )
-        )
-        if relevant_poll_receipts:
-            ambiguity_routes.append(
-                and_(
-                    MessagingInboundUpdate.event_kind == "private_identity_start",
-                    MessagingInboundUpdate.received_at < max(relevant_poll_receipts),
-                    MessagingInboundUpdate.normalized_payload["provider_user_id"]
-                    .as_string()
-                    .in_(candidate_user_ids),
-                )
-            )
-    evidence_filter.append(
-        and_(
-            MessagingInboundUpdate.last_error_code.in_(SEQUENCE_BOUNDARY_CODES),
-            MessagingInboundUpdate.received_at >= challenge.published_at,
-            MessagingInboundUpdate.received_at < cutoff,
-            or_(*ambiguity_routes),
-        )
-    )
     if relevant_ids:
         evidence_filter.append(MessagingInboundUpdate.id.in_(relevant_ids))
     if candidate_user_ids and relevant_poll_receipts:

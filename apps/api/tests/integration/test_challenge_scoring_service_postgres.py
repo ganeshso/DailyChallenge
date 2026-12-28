@@ -23,20 +23,39 @@ from app.modules.messaging.models import (
     ProviderPollAssociation,
 )
 from app.modules.messaging.providers.telegram import _encode_reference, _PollReference
-from app.modules.messaging.response_service import process_poll_answer_claim
+from app.modules.messaging.response_service import (
+    process_poll_answer_claim,
+    process_poll_answer_in_session,
+)
 from app.modules.scoring import routes as scoring_routes
 from app.modules.scoring.models import ChallengeScoreSettlement, PointTransaction
 from app.modules.scoring.services import settle_challenge
 from app.modules.users.models import ApplicationRole, UserProfile
 from app.modules.users.services import ActiveUserProfile, get_user_session
 from tests.integration.test_poll_answer_resolution_postgres import (
-    _BOT_ID,
     _add_poll_answer,
     _make_scenario,
-    _process,
 )
 
 pytestmark = pytest.mark.integration
+
+
+def _scoring_scenario(session: Session, profile_id: UUID, **kwargs):
+    bot_id = 8_000_000_000 + uuid4().int % 900_000_000
+    return _make_scenario(
+        session, profile_id, account_id=str(bot_id), bot_id=bot_id, **kwargs
+    )
+
+
+def _process_scoring(session: Session, inbox: MessagingInboundUpdate):
+    assert inbox.claim_token is not None
+    return process_poll_answer_in_session(
+        session,
+        Settings(
+            _env_file=None, telegram_webhook_bot_id=int(inbox.provider_account_id)
+        ),
+        InboundClaim(inbox.id, inbox.claim_token),
+    )
 
 
 def _teacher(profile_id: UUID) -> ActiveUserProfile:
@@ -72,7 +91,7 @@ def _client_for(integration_session: Session, current: ActiveUserProfile) -> Tes
 def test_dc73_settlement_waits_for_inbound_and_is_idempotent(
     integration_session: Session, profile_identity: UUID
 ) -> None:
-    challenge, identity, inbox, _correct_option, _incorrect_option = _make_scenario(
+    challenge, identity, inbox, _correct_option, _incorrect_option = _scoring_scenario(
         integration_session,
         profile_identity,
         extra_participants=1,
@@ -90,7 +109,7 @@ def test_dc73_settlement_waits_for_inbound_and_is_idempotent(
     integration_session.add(
         MessagingInboundUpdate(
             provider="telegram",
-            provider_account_id=str(_BOT_ID),
+            provider_account_id=inbox.provider_account_id,
             provider_update_id=f"dc73-unrelated-{uuid4()}",
             provider_sequence=88,
             sequence_epoch=0,
@@ -126,7 +145,9 @@ def test_dc73_settlement_waits_for_inbound_and_is_idempotent(
     )
 
     claim = InboundClaim(inbox.id, inbox.claim_token)
-    settings = Settings(_env_file=None, telegram_webhook_bot_id=_BOT_ID)
+    settings = Settings(
+        _env_file=None, telegram_webhook_bot_id=int(inbox.provider_account_id)
+    )
     processed = process_poll_answer_claim(service_sessions, settings, claim)
     assert processed.claim_owned is True
     assert processed.disposition == "accepted"
@@ -198,7 +219,7 @@ def test_dc73_settlement_waits_for_inbound_and_is_idempotent(
 def test_dc73_http_authorization_precedes_lifecycle_error(
     integration_session: Session, profile_identity: UUID
 ) -> None:
-    challenge, *_ = _make_scenario(integration_session, profile_identity)
+    challenge, *_ = _scoring_scenario(integration_session, profile_identity)
     client = _client_for(integration_session, _teacher(uuid4()))
     denied = client.post(f"/api/v1/challenges/{challenge.id}/settle")
     assert denied.status_code == 403
@@ -218,7 +239,7 @@ def test_dc73_invalid_publication_reference_fails_closed(
     profile_identity: UUID,
     reference_kind: str,
 ) -> None:
-    challenge, *_ = _make_scenario(
+    challenge, *_ = _scoring_scenario(
         integration_session, profile_identity, challenge_status="closed"
     )
     association, publication = integration_session.execute(
@@ -286,23 +307,30 @@ def test_dc73_invalid_publication_reference_fails_closed(
     )
 
 
-@pytest.mark.parametrize("inside_window", (True, False))
-def test_dc73_ambiguity_blocks_only_relevant_receipt_window(
+@pytest.mark.parametrize(
+    "marker_code,same_account,matching_poll,in_window,should_block",
+    (
+        ("sequence_boundary_ambiguous", True, True, False, True),
+        ("sequence_boundary_unresolved", True, True, False, True),
+        ("sequence_boundary_ambiguous", False, True, True, False),
+        ("poll_payload_invalid", True, False, True, False),
+        ("poll_payload_invalid", True, True, False, False),
+    ),
+)
+def test_dc73_sequence_markers_are_sticky_and_ordinary_evidence_is_scoped(
     integration_session: Session,
     profile_identity: UUID,
-    inside_window: bool,
+    marker_code: str,
+    same_account: bool,
+    matching_poll: bool,
+    in_window: bool,
+    should_block: bool,
 ) -> None:
-    challenge, identity, inbox, *_ = _make_scenario(
-        integration_session, profile_identity
+    challenge, identity, inbox, *_ = _scoring_scenario(
+        integration_session,
+        profile_identity,
     )
     assert identity is not None
-    assert _process(integration_session, inbox).disposition == "accepted"
-    closure_time = integration_session.scalar(
-        select(text("clock_timestamp() + interval '1 hour'"))
-    )
-    challenge.status = "closed"
-    challenge.closed_at = closure_time
-    integration_session.flush()
     association = integration_session.scalar(
         select(ProviderPollAssociation)
         .join(
@@ -312,21 +340,40 @@ def test_dc73_ambiguity_blocks_only_relevant_receipt_window(
         .where(MessageOutbox.challenge_id == challenge.id)
     )
     assert association is not None
+    terminal_at = integration_session.scalar(select(text("clock_timestamp()")))
+    inbox.status = "rejected"
+    inbox.processed_at = terminal_at
+    inbox.claimed_at = None
+    inbox.lease_expires_at = None
+    inbox.claim_token = None
+    inbox.last_error_code = "poll_identity_definitive_rejection"
+    closure_time = terminal_at + timedelta(hours=1)
+    challenge.status = "closed"
+    challenge.closed_at = closure_time
+    integration_session.flush()
     marker_time = (
         challenge.published_at + timedelta(seconds=1)
-        if inside_window
+        if in_window
         else challenge.published_at - timedelta(seconds=1)
     )
     integration_session.add(
         MessagingInboundUpdate(
             provider=association.provider,
-            provider_account_id=association.provider_account_id,
+            provider_account_id=(
+                association.provider_account_id
+                if same_account
+                else str(int(association.provider_account_id) + 100)
+            ),
             provider_update_id=f"dc73-ambiguous-{uuid4()}",
             provider_sequence=None,
             sequence_epoch=0,
             event_kind="poll_answer",
             normalized_payload={
-                "poll_id": association.provider_poll_id,
+                "poll_id": (
+                    association.provider_poll_id
+                    if matching_poll
+                    else f"unrelated-{uuid4()}"
+                ),
                 "provider_user_id": identity.provider_user_id,
             },
             status="rejected",
@@ -334,7 +381,7 @@ def test_dc73_ambiguity_blocks_only_relevant_receipt_window(
             received_at=marker_time,
             available_at=marker_time,
             processed_at=marker_time,
-            last_error_code="sequence_boundary_ambiguous",
+            last_error_code=marker_code,
         )
     )
     integration_session.flush()
@@ -345,7 +392,7 @@ def test_dc73_ambiguity_blocks_only_relevant_receipt_window(
         join_transaction_mode="create_savepoint",
     )
 
-    if inside_window:
+    if should_block:
         with service_sessions() as session:
             with pytest.raises(HTTPException) as result:
                 settle_challenge(session, _teacher(profile_identity), challenge.id)
@@ -369,10 +416,10 @@ def test_dc73_ambiguity_blocks_only_relevant_receipt_window(
 def test_dc73_ledger_constraint_failure_rolls_back_settlement_atomically(
     integration_session: Session, profile_identity: UUID
 ) -> None:
-    challenge, _identity, inbox, *_ = _make_scenario(
+    challenge, _identity, inbox, *_ = _scoring_scenario(
         integration_session, profile_identity
     )
-    assert _process(integration_session, inbox).disposition == "accepted"
+    assert _process_scoring(integration_session, inbox).disposition == "accepted"
     closure_time = integration_session.scalar(
         select(text("clock_timestamp() + interval '1 hour'"))
     )
@@ -434,7 +481,7 @@ def test_dc73_settlement_scores_final_response_state(
     expected_outcome: str,
     expected_points: int,
 ) -> None:
-    challenge, _identity, inbox, _first_option, _second_option = _make_scenario(
+    challenge, _identity, inbox, _first_option, _second_option = _scoring_scenario(
         integration_session,
         profile_identity,
         option_ids=[1] if final_state == "incorrect" else [0],
@@ -443,7 +490,7 @@ def test_dc73_settlement_scores_final_response_state(
         ),
     )
     payload_template = dict(inbox.normalized_payload)
-    result = _process(integration_session, inbox)
+    result = _process_scoring(integration_session, inbox)
     assert result.disposition == "accepted"
     sequence = 78
     if final_state in {"changed_to_incorrect", "retracted"}:
@@ -455,7 +502,7 @@ def test_dc73_settlement_scores_final_response_state(
             option_ids=[1],
             persistent_ids=["stable-second"],
         )
-        result = _process(integration_session, changed)
+        result = _process_scoring(integration_session, changed)
         assert result.disposition == "accepted"
         sequence += 1
         if final_state == "retracted":
@@ -467,7 +514,7 @@ def test_dc73_settlement_scores_final_response_state(
                 option_ids=[],
                 persistent_ids=[],
             )
-            result = _process(integration_session, withdrawal)
+            result = _process_scoring(integration_session, withdrawal)
             assert result.disposition == "accepted"
 
     now = integration_session.scalar(select(text("clock_timestamp()")))
@@ -495,10 +542,10 @@ def test_dc73_settlement_scores_final_response_state(
 def test_dc73_mismatched_current_history_receipt_fails_closed(
     integration_session: Session, profile_identity: UUID
 ) -> None:
-    challenge, _identity, inbox, *_ = _make_scenario(
+    challenge, _identity, inbox, *_ = _scoring_scenario(
         integration_session, profile_identity
     )
-    processed = _process(integration_session, inbox)
+    processed = _process_scoring(integration_session, inbox)
     assert processed.disposition == "accepted"
     closure_time = integration_session.scalar(
         select(text("clock_timestamp() + interval '1 hour'"))
@@ -547,7 +594,7 @@ def test_dc73_concurrent_settlement_requests_create_one_ledger(
     profile_identity: UUID,
     migrated_integration_engine,
 ) -> None:
-    challenge, _identity, inbox, *_ = _make_scenario(
+    challenge, _identity, inbox, *_ = _scoring_scenario(
         integration_session, profile_identity
     )
     service_sessions = sessionmaker(
@@ -558,7 +605,9 @@ def test_dc73_concurrent_settlement_requests_create_one_ledger(
     )
     processed = process_poll_answer_claim(
         service_sessions,
-        Settings(_env_file=None, telegram_webhook_bot_id=_BOT_ID),
+        Settings(
+            _env_file=None, telegram_webhook_bot_id=int(inbox.provider_account_id)
+        ),
         InboundClaim(inbox.id, inbox.claim_token),
     )
     assert processed.disposition == "accepted"
