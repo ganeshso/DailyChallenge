@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="1500" height="960" viewBox="0 0 1500 960" role="img" aria-labelledby="title description">
-  <title id="title">Accepted DC-71 scoring and rewards ERD with DC-72/DC-73 settlement implementation</title>
-  <desc id="description">Implemented challenge, participant, poll association, response, settlement, point ledger, student and group context tables are gray. Accepted but unimplemented badge definition and award tables are blue.</desc>
+  <title id="title">Accepted scoring and rewards ERD with DC-72 through DC-74 persistence</title>
+  <desc id="description">Challenge, participant, poll association, response, settlement, point ledger, badge definition and badge award tables are implemented and shown in gray.</desc>
   <defs>
     <marker id="arrow" markerWidth="10" markerHeight="8" refX="9" refY="4" orient="auto">
       <path d="M0,0 L10,4 L0,8 z" fill="#536273"/>
@@ -19,7 +19,7 @@
   </defs>
   <rect width="1500" height="960" fill="#ffffff"/>
   <text x="42" y="48" class="title">Accepted scoring and rewards design - DC-71</text>
-  <text x="42" y="76" class="subtitle">Gray = implemented source and settlement evidence; blue = accepted badge design not yet implemented</text>
+  <text x="42" y="76" class="subtitle">Gray = implemented source, settlement, and badge evidence</text>
 
   <path class="rel" d="M245 225 C245 260 430 260 430 305"/>
   <text x="265" y="254" class="rel-label">challenge_id</text>
@@ -82,8 +82,8 @@
     <text x="18" y="124" class="field">settled_by; settled_at; immutable</text>
   </g>
   <g transform="translate(1000 305)">
-    <rect class="proposed" width="330" height="155" rx="10"/>
-    <text x="18" y="30" class="box-title">badges - accepted design</text>
+    <rect class="implemented" width="330" height="155" rx="10"/>
+    <text x="18" y="30" class="box-title">badges - DC-74</text>
     <text x="18" y="58" class="field">id PK; code + version UNIQUE</text>
     <text x="18" y="80" class="field">display name; award scope</text>
     <text x="18" y="102" class="field">Daily Star: per challenge</text>
@@ -101,8 +101,8 @@
     <text x="18" y="180" class="field">UNIQUE (settlement_id, student_id); no balance counter</text>
   </g>
   <g transform="translate(980 555)">
-    <rect class="proposed" width="350" height="200" rx="10"/>
-    <text x="18" y="30" class="box-title">student_badges - accepted design</text>
+    <rect class="implemented" width="350" height="200" rx="10"/>
+    <text x="18" y="30" class="box-title">student_badges - DC-74</text>
     <text x="18" y="60" class="field">id PK; badge_id + award scope FK</text>
     <text x="18" y="84" class="field">student_id; learning_group_id</text>
     <text x="18" y="108" class="field">optional challenge_id; triggering settlement</text>
@@ -113,7 +113,7 @@
 
   <rect x="42" y="812" width="28" height="20" rx="4" class="implemented"/>
   <text x="80" y="827" class="note">Implemented source evidence</text>
-  <rect x="285" y="812" width="28" height="20" rx="4" class="proposed"/>
-  <text x="323" y="827" class="note">Accepted badge design only - no badge models or tables</text>
+  <rect x="285" y="812" width="28" height="20" rx="4" class="implemented"/>
+  <text x="323" y="827" class="note">Implemented badge definitions and awards (revision 0019)</text>
   <text x="42" y="930" class="subtitle">All point totals are derived from committed ledger rows; zero outcomes are explicit rows. See ADR-012 for constraints, readiness, locks, APIs, and staff-only access.</text>
 </svg>

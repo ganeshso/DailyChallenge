@@ -189,3 +189,144 @@ class PointTransaction(Base):
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=func.clock_timestamp()
     )
+
+
+class Badge(Base):
+    """Immutable versioned definition for an approved achievement badge."""
+
+    __tablename__ = "badges"
+    __table_args__ = (
+        PrimaryKeyConstraint("id", name="pk_badges"),
+        UniqueConstraint("code", "definition_version", name="uq_badges_code_version"),
+        UniqueConstraint("id", "code", "award_scope", name="uq_badges_id_code_scope"),
+        CheckConstraint(
+            "code IN ('daily_star', 'maths_explorer') AND "
+            "award_scope IN ('challenge', 'learning_group') AND "
+            "((code = 'daily_star' AND award_scope = 'challenge') OR "
+            "(code = 'maths_explorer' AND award_scope = 'learning_group'))",
+            name="ck_badges_code_scope",
+        ),
+        CheckConstraint(
+            "length(btrim(definition_version)) > 0",
+            name="ck_badges_definition_version_nonblank",
+        ),
+        CheckConstraint(
+            "length(btrim(display_name)) > 0", name="ck_badges_display_name_nonblank"
+        ),
+    )
+
+    id: Mapped[UUID] = mapped_column(
+        Uuid(as_uuid=True), primary_key=True, server_default=text("gen_random_uuid()")
+    )
+    code: Mapped[str] = mapped_column(Text, nullable=False)
+    definition_version: Mapped[str] = mapped_column(Text, nullable=False)
+    display_name: Mapped[str] = mapped_column(Text, nullable=False)
+    award_scope: Mapped[str] = mapped_column(Text, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.clock_timestamp()
+    )
+
+
+class StudentBadge(Base):
+    """Immutable award evidence tied to one settled participant outcome."""
+
+    __tablename__ = "student_badges"
+    __table_args__ = (
+        PrimaryKeyConstraint("id", name="pk_student_badges"),
+        CheckConstraint(
+            "((badge_code = 'daily_star' AND award_scope = 'challenge' "
+            "AND challenge_id IS NOT NULL) OR "
+            "(badge_code = 'maths_explorer' AND award_scope = 'learning_group' "
+            "AND challenge_id IS NULL))",
+            name="ck_student_badges_scope_shape",
+        ),
+        ForeignKeyConstraint(
+            ["badge_id", "badge_code", "award_scope"],
+            ["badges.id", "badges.code", "badges.award_scope"],
+            name="fk_student_badges_definition_code_scope",
+            ondelete="RESTRICT",
+            onupdate="RESTRICT",
+        ),
+        ForeignKeyConstraint(
+            ["student_id"],
+            ["students.id"],
+            name="fk_student_badges_student",
+            ondelete="RESTRICT",
+            onupdate="RESTRICT",
+        ),
+        ForeignKeyConstraint(
+            ["learning_group_id"],
+            ["learning_groups.id"],
+            name="fk_student_badges_group",
+            ondelete="RESTRICT",
+            onupdate="RESTRICT",
+        ),
+        ForeignKeyConstraint(
+            ["challenge_id", "student_id"],
+            [
+                "challenge_participants.challenge_id",
+                "challenge_participants.student_id",
+            ],
+            name="fk_student_badges_participant",
+            ondelete="RESTRICT",
+            onupdate="RESTRICT",
+        ),
+        ForeignKeyConstraint(
+            ["triggering_settlement_id"],
+            ["challenge_score_settlements.id"],
+            name="fk_student_badges_settlement",
+            ondelete="RESTRICT",
+            onupdate="RESTRICT",
+        ),
+        ForeignKeyConstraint(
+            ["triggering_settlement_id", "challenge_id"],
+            [
+                "challenge_score_settlements.id",
+                "challenge_score_settlements.challenge_id",
+            ],
+            name="fk_student_badges_challenge_settlement",
+            ondelete="RESTRICT",
+            onupdate="RESTRICT",
+        ),
+        Index(
+            "uq_student_badges_challenge_award",
+            "badge_code",
+            "student_id",
+            "challenge_id",
+            unique=True,
+            postgresql_where=text("award_scope = 'challenge'"),
+        ),
+        Index(
+            "uq_student_badges_group_award",
+            "badge_code",
+            "student_id",
+            "learning_group_id",
+            unique=True,
+            postgresql_where=text("award_scope = 'learning_group'"),
+        ),
+        Index(
+            "ix_student_badges_student_group_awarded",
+            "student_id",
+            "learning_group_id",
+            "awarded_at",
+        ),
+    )
+
+    id: Mapped[UUID] = mapped_column(
+        Uuid(as_uuid=True), primary_key=True, server_default=text("gen_random_uuid()")
+    )
+    badge_id: Mapped[UUID] = mapped_column(Uuid(as_uuid=True), nullable=False)
+    badge_code: Mapped[str] = mapped_column(Text, nullable=False)
+    award_scope: Mapped[str] = mapped_column(Text, nullable=False)
+    student_id: Mapped[UUID] = mapped_column(Uuid(as_uuid=True), nullable=False)
+    learning_group_id: Mapped[UUID] = mapped_column(Uuid(as_uuid=True), nullable=False)
+    challenge_id: Mapped[UUID | None] = mapped_column(Uuid(as_uuid=True))
+    triggering_settlement_id: Mapped[UUID] = mapped_column(
+        Uuid(as_uuid=True), nullable=False
+    )
+    awarded_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.clock_timestamp()
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.clock_timestamp()
+    )
