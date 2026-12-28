@@ -193,6 +193,10 @@ class MessagingInboundUpdate(Base):
             "provider_account_id",
             postgresql_where=text("last_error_code = 'sequence_boundary_ambiguous'"),
         ),
+        Index(
+            "ix_messaging_inbound_updates_poll_association",
+            "provider_poll_association_id",
+        ),
     )
 
     id: Mapped[UUID] = mapped_column(
@@ -206,6 +210,14 @@ class MessagingInboundUpdate(Base):
         Integer, nullable=False, server_default=text("0")
     )
     event_kind: Mapped[str] = mapped_column(Text, nullable=False)
+    provider_poll_association_id: Mapped[UUID | None] = mapped_column(
+        ForeignKey(
+            "provider_poll_associations.id",
+            name="fk_messaging_inbound_updates_poll_association",
+            ondelete="RESTRICT",
+            onupdate="RESTRICT",
+        )
+    )
     normalized_payload: Mapped[dict[str, object] | None] = mapped_column(
         JSON().with_variant(JSONB, "postgresql")
     )

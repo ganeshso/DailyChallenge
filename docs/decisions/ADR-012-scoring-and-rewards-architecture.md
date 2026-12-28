@@ -1,6 +1,6 @@
 # ADR-012: Scoring and Rewards Architecture
 
-- Status: **Accepted** - architecture approved; DC-72 implements only settlement and points-ledger persistence.
+- Status: **Accepted** - architecture approved; DC-72 persistence and DC-73 inbound coordination and settlement are implemented.
 - Date: 2026-12-28
 - Product-owner approval date: 28 December 2026 (2026-12-28)
 - Depends on: [ADR-005](ADR-005-core-domain-data-model.md), [ADR-009](ADR-009-challenge-lifecycle-and-outbox.md), [ADR-011](ADR-011-secure-inbound-responses-and-student-identity-linking.md), and implemented revision `0016_challenge_responses_history`.
@@ -10,7 +10,7 @@
 
 DC-68 already supplies the authoritative current accepted response, its append-only accepted-change history, the original successful provider poll association, the immutable publication participant snapshot, and a durable inbox with immutable first-receipt times. Scoring must reuse those records. It must not create a second answer/response model, infer correctness from a client or provider payload, or settle on the assumption that `challenge.status = 'closed'` means all eligible inbound work is finished.
 
-This ADR accepts the design of four API-owned tables, a manual settlement operation, and staff-only read models. DC-71 was documentation-only. DC-72 implements only `challenge_score_settlements` and `point_transactions` in revision `0017_scoring_ledger`, including their immutable evidence and database access protections. Settlement readiness orchestration, service-level evidence validation/scoring, API routes, badge definitions and awards, and read models remain unimplemented. The approved poll-association and identity-proof dependency remains DC-73 work.
+This ADR accepts the design of four API-owned tables, a manual settlement operation, and staff-only read models. DC-71 was documentation-only. DC-72 implements `challenge_score_settlements` and `point_transactions` in revision `0017_scoring_ledger`, including their immutable evidence and database access protections. DC-73 implements settlement readiness, service-level evidence validation/scoring, the staff settlement route, the validated inbox association reference in revision `0018_inbound_poll_association`, and concurrency-safe proof/poll processing. Badge definitions and awards, leaderboard and progress read models remain unimplemented.
 
 ## Approved scoring policy
 
@@ -188,7 +188,7 @@ In this example, Asha has two Daily Stars and no Maths Explorer yet. Bina has on
 
 ## Accepted API contracts and authorization (not implemented)
 
-These accepted endpoint contracts are not registered in FastAPI/OpenAPI. No scoring routes, tables, or response schemas exist yet.
+The settlement contract below is registered in FastAPI/OpenAPI by DC-73. The leaderboard and progress contracts remain accepted design and are not implemented.
 
 ### `POST /api/v1/challenges/{challenge_id}/settle`
 
@@ -220,10 +220,10 @@ For all three endpoints, derive identity only from verified Supabase JWT `sub`, 
 
 ## Story boundaries, consequences, and unresolved design risk
 
-- **DC-72** implements the reviewed settlement/ledger schema, metadata, migration, immutability, and database tests only.
-- **DC-73** implements readiness, manual transaction-scoped settlement, authorization, idempotency, and the POST contract. It must implement the approved poll-association and identity-proof processing dependency, preserve lock ordering, and fail closed as specified here. DC-73 Jira acceptance criteria have been updated to include this dependency.
+- **DC-72** implements the reviewed settlement/ledger schema, metadata, migration, immutability, and database tests.
+- **DC-73** implements readiness, manual transaction-scoped settlement, authorization, idempotency, the POST contract, and the approved poll-association and identity-proof processing dependency. Both processors preserve lock ordering and fail closed as specified here. DC-73 Jira acceptance criteria were updated to include this dependency.
 - **DC-74** implements versioned badge definitions/awards and idempotent per-settlement evaluation; no extra badges or bonus points.
 - **DC-75** implements only staff group leaderboard and progress reads with these historical population, rank, and percentage semantics.
 - **DC-76** validates the end-to-end behavior with guarded synthetic fixtures and documents actual results. DC-70 remains a separate mandatory live inbound gate before a real student pilot.
 
-The material DC-73 dependency is implementation of the approved narrowly scoped association-reference and concurrency-safe proof-processing adjustment described above. Until DC-73 implements it, readiness must use only evidence safely available today and fail closed for in-window indeterminate records. The accepted challenge-specific boundary is `challenge.published_at <= received_at < effective_cutoff`; outside it, historical rows cannot block that challenge. No automatic purge or deletion to unblock scoring is assumed. DC-73 Jira acceptance criteria have been updated. The implementation must preserve ADR-011 receipt-time identity, reviewed sequence reconciliation, payload minimization, privacy, and immutability policies.
+DC-73 implemented the narrowly scoped association-reference and concurrency-safe proof-processing adjustment described above. Readiness uses the accepted challenge-specific boundary `challenge.published_at <= received_at < effective_cutoff`; outside it, historical rows cannot block that challenge. No automatic purge or deletion to unblock scoring is assumed. The implementation preserves ADR-011 receipt-time identity, reviewed sequence reconciliation, payload minimization, privacy, and immutability policies. Live inbound validation remains deferred to DC-70, the mandatory pre-pilot gate.

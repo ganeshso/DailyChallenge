@@ -19,6 +19,7 @@ from app.modules.messaging.inbound_repository import (
     PROVIDER_TELEGRAM,
     SEQUENCE_BOUNDARY_AMBIGUOUS,
     InboundClaim,
+    acquire_provider_sequence_lock,
 )
 from app.modules.messaging.models import MessagingInboundUpdate
 from app.modules.students.models import Student
@@ -154,6 +155,23 @@ def process_private_start_claim(
 ) -> bool:
     """Consume valid private proof and finalize the inbox row in one transaction."""
     with session_factory() as session:
+        claim_hint = session.execute(
+            select(
+                MessagingInboundUpdate.provider,
+                MessagingInboundUpdate.provider_account_id,
+            ).where(
+                MessagingInboundUpdate.id == claim.update_id,
+                MessagingInboundUpdate.status == "processing",
+                MessagingInboundUpdate.claim_token == claim.claim_token,
+            )
+        ).one_or_none()
+        if claim_hint is None:
+            return False
+        acquire_provider_sequence_lock(
+            session,
+            provider=claim_hint.provider,
+            provider_account_id=claim_hint.provider_account_id,
+        )
         inbox = session.scalar(
             select(MessagingInboundUpdate)
             .where(
@@ -161,6 +179,7 @@ def process_private_start_claim(
                 MessagingInboundUpdate.status == "processing",
                 MessagingInboundUpdate.claim_token == claim.claim_token,
             )
+            .execution_options(populate_existing=True)
             .with_for_update()
         )
         if inbox is None:

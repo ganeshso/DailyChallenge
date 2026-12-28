@@ -323,7 +323,7 @@ The visual snapshot includes the implemented DC-68 response and history tables a
 
 ## DC-71 accepted scoring and rewards design; DC-72 persistence implemented
 
-The scoring/reward entities and optional `provider_poll_association_id` inbox reference shown here are accepted design in [ADR-012](decisions/ADR-012-scoring-and-rewards-architecture.md). DC-72 implements only `challenge_score_settlements` and `point_transactions` in revision `0017_scoring_ledger`; badge definitions and awards remain unimplemented. The inbox association reference and proof/poll lock coordination are approved DC-73 dependencies, with updated DC-73 Jira acceptance criteria. Before association validation, retained minimized provider/account/poll routing evidence is matched conservatively inside `challenge.published_at <= received_at < effective_cutoff`; outside that interval, historical rows cannot block the target challenge. The settlement points back to the original successful poll association and the immutable participant snapshot, and the ledger can retain exact final response/history evidence without duplicating response data.
+The scoring/reward entities and inbox association reference shown here are defined by accepted [ADR-012](decisions/ADR-012-scoring-and-rewards-architecture.md). DC-72 implements `challenge_score_settlements` and `point_transactions` in revision `0017_scoring_ledger`; DC-73 implements the immutable inbox association reference in `0018_inbound_poll_association` and manual settlement. Badge definitions and awards remain unimplemented. Both proof and poll processing use the per-account lock before inbox row locking. Before association validation, retained minimized provider/account/poll routing evidence is matched conservatively inside `challenge.published_at <= received_at < effective_cutoff`; outside that interval, historical rows cannot block the target challenge. The settlement points back to the original successful poll association and the immutable participant snapshot, and the ledger retains exact final response/history evidence without duplicating response data.
 
 ![Accepted DC-71 scoring and rewards design ERD; settlement and ledger persistence implemented by DC-72](images/dc71-scoring-rewards-domain-erd.svg)
 
@@ -333,7 +333,7 @@ The scoring/reward entities and optional `provider_poll_association_id` inbox re
 erDiagram
     CHALLENGES ||--o| CHALLENGE_SCORE_SETTLEMENTS : "one immutable settlement"
     PROVIDER_POLL_ASSOCIATIONS ||--o| CHALLENGE_SCORE_SETTLEMENTS : "original sent poll evidence"
-    PROVIDER_POLL_ASSOCIATIONS ||--o{ MESSAGING_INBOUND_UPDATES : "optional DC-73 relevance reference"
+    PROVIDER_POLL_ASSOCIATIONS ||--o{ MESSAGING_INBOUND_UPDATES : "validated immutable relevance reference"
     CHALLENGE_SCORE_SETTLEMENTS ||--|{ POINT_TRANSACTIONS : "one result per snapshot student"
     CHALLENGE_PARTICIPANTS ||--o| POINT_TRANSACTIONS : "composite eligible student FK"
     CHALLENGE_RESPONSES o|--o| POINT_TRANSACTIONS : "final accepted current state"

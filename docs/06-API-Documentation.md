@@ -46,17 +46,19 @@ Draft PATCH operations validate against an initial read, acquire context locks i
 
 Publication revalidates the group, question, local challenge date, deadline, and complete eligible roster under the established lock order. It inserts the immutable participant snapshot, changes the challenge to `published`, and writes one `challenge_published` outbox event in a single transaction. Empty eligibility returns `422`; any persistence failure rolls back all three components. Repeating publication returns the existing published challenge without rebuilding the snapshot or event and does not revalidate the current roster, question status, or publication deadline. The response confirms database publication; it does not confirm provider delivery. First-time closure changes the lifecycle state and inserts one `challenge_closed` event atomically. Repeating closure returns the existing closed challenge without changing its timestamp or adding another event. Outbox delivery is explicit and manual through the injected messaging provider; delivery failures do not change challenge lifecycle state.
 
-## Accepted scoring and rewards API design (DC-71; not implemented)
+## Scoring and rewards API (DC-73 settlement implemented; DC-74 through DC-76 follow-up)
 
-The accepted contracts below are defined in [ADR-012](decisions/ADR-012-scoring-and-rewards-architecture.md) and are not registered in FastAPI/OpenAPI. No scoring routes, tables, or response schemas exist yet; implementation is assigned to DC-72 through DC-76.
+The accepted contracts below are defined in [ADR-012](decisions/ADR-012-scoring-and-rewards-architecture.md). DC-73 registers the settlement route and response schema in FastAPI/OpenAPI. Settlement and ledger persistence are implemented; leaderboard, progress, and badge APIs remain future work.
 
 All operations require a verified Supabase JWT subject, active application profile, and stored Admin or Teacher role. Admins may access any group. Teachers may settle and read only owned groups. The server derives the actor and all scoring evidence; no request accepts an acting profile, role, correctness, points, totals, or badge count.
 
-### `POST /api/v1/challenges/{challenge_id}/settle`
+### `POST /api/v1/challenges/{challenge_id}/settle` (implemented by DC-73)
 
 Manual, empty-body operation. It succeeds only after database closure and a fail-closed readiness proof that the original successful poll association and publication participant snapshot are intact and every potentially relevant strictly pre-cutoff inbound event is processed or reviewed. Correctness is derived from the final accepted current response. The relevance window is `published_at <= received_at < effective_cutoff`, where `effective_cutoff = min(closes_at, closed_at)`; a timely response may finish processing after closure. It does not wait for the Telegram close message delivery.
 
 First success returns `201 Created`; an idempotent retry returns `200 OK` with the existing settlement and policy version. Example:
+
+The implementation maps the persisted settlement primary key explicitly to `settlement_id`. Ownership authorization precedes lifecycle-specific errors, and HTTP regressions cover first settlement, idempotent retry, unauthorized Teacher access, invalid lifecycle, and sanitized not-ready responses.
 
 ```json
 {

@@ -6,7 +6,7 @@ import subprocess
 import sys
 from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, timedelta
-from threading import Event
+from threading import Event, get_ident
 from uuid import UUID, uuid4
 
 import pytest
@@ -80,6 +80,7 @@ def _make_scenario(
     profile_id: UUID,
     *,
     participant: bool = True,
+    extra_participants: int = 0,
     account_id: str = _ACCOUNT_ID,
     bot_id: int = _BOT_ID,
     option_ids: list[int] | None = None,
@@ -93,6 +94,7 @@ def _make_scenario(
     identity_verified_at: datetime | None = None,
     payload_provider_user_id: str | None = None,
     link_identity: bool = True,
+    publication_at: datetime | None = None,
 ) -> tuple[
     Challenge,
     StudentExternalIdentity | None,
@@ -184,9 +186,30 @@ def _make_scenario(
             grade_level_snapshot=3,
         )
     )
+    for index in range(extra_participants):
+        extra_student_id = uuid4()
+        session.execute(
+            text(
+                "INSERT INTO students (id,display_name,academic_class_id) "
+                "VALUES (:id,:name,:grade)"
+            ),
+            {
+                "id": extra_student_id,
+                "name": f"DC67 extra synthetic student {index + 1}",
+                "grade": grade_id,
+            },
+        )
+        session.add(
+            ChallengeParticipant(
+                challenge_id=challenge.id,
+                student_id=extra_student_id,
+                display_name_snapshot=f"DC67 extra synthetic student {index + 1}",
+                grade_level_snapshot=3,
+            )
+        )
     session.flush()
     challenge.status = "published"
-    challenge.published_at = now - timedelta(minutes=5)
+    challenge.published_at = publication_at or now - timedelta(minutes=5)
     session.flush()
     if challenge_status == "closed":
         challenge.status = "closed"
@@ -478,6 +501,21 @@ def test_dc69_link_publication_and_response_flow_uses_mocked_transport(
     private_receipt = receive(private_update)
     assert private_receipt.accepted and not private_receipt.duplicate
     assert receive(private_update).duplicate
+    poll_update = {
+        "update_id": 720_000_010,
+        "poll_answer": {
+            "poll_id": transport.poll_id,
+            "user": {"id": adult_telegram_user_id, "is_bot": False},
+            "option_ids": [0],
+            "option_persistent_ids": ["dc69-option-first"],
+        },
+    }
+    assert receive(poll_update).accepted
+    assert receive(poll_update).duplicate
+    first_attempt = process_poll_answer_claim(
+        sessions, settings, next_claim("poll_answer")
+    )
+    assert first_attempt.disposition == "deferred"
     private_claim = next_claim("private_identity_start")
     assert process_private_start_claim(sessions, settings, private_claim)
 
@@ -502,18 +540,18 @@ def test_dc69_link_publication_and_response_flow_uses_mocked_transport(
     assert private_inbox.status == "processed"
     assert private_inbox.normalized_payload is None
     assert linked_identity.verified_at == private_inbox.received_at
-
-    poll_update = {
-        "update_id": 720_000_010,
-        "poll_answer": {
-            "poll_id": transport.poll_id,
-            "user": {"id": adult_telegram_user_id, "is_bot": False},
-            "option_ids": [0],
-            "option_persistent_ids": ["dc69-option-first"],
-        },
-    }
-    assert receive(poll_update).accepted
-    assert receive(poll_update).duplicate
+    deferred_inbox = integration_session.scalar(
+        select(MessagingInboundUpdate).where(
+            MessagingInboundUpdate.provider_update_id == "720000010"
+        )
+    )
+    assert deferred_inbox is not None
+    assert deferred_inbox.status == "pending"
+    assert deferred_inbox.normalized_payload is not None
+    deferred_inbox.available_at = integration_session.scalar(
+        select(func.clock_timestamp())
+    )
+    integration_session.flush()
     first_result = process_poll_answer_claim(
         sessions, settings, next_claim("poll_answer")
     )
@@ -552,6 +590,7 @@ def test_dc69_link_publication_and_response_flow_uses_mocked_transport(
     assert withdrawal_result.disposition == "accepted"
     assert withdrawal_result.is_correct is None
 
+    integration_session.expire_all()
     current_response = integration_session.scalar(
         select(ChallengeResponse).where(ChallengeResponse.challenge_id == challenge.id)
     )
@@ -1267,7 +1306,7 @@ def test_identity_revocation_boundary_and_nonparticipant_are_enforced(
     )
     revoked = _resolve(integration_session, at_revocation)
     assert revoked.disposition == "rejected"
-    assert at_revocation.last_error_code == "poll_identity_unresolved"
+    assert at_revocation.last_error_code == "poll_identity_definitive_rejection"
 
     _, _, nonparticipant, _, _ = _make_scenario(
         integration_session, profile_identity, participant=False
@@ -1303,7 +1342,7 @@ def test_unknown_and_not_yet_verified_identity_are_rejected(
     )
     unknown_result = _resolve(integration_session, unknown)
     assert unknown_result.disposition == "rejected"
-    assert unknown.last_error_code == "poll_identity_unresolved"
+    assert unknown.last_error_code == "poll_identity_definitive_rejection"
 
     receipt_at = integration_session.scalar(select(func.clock_timestamp()))
     _, _, early, _, _ = _make_scenario(
@@ -1314,7 +1353,7 @@ def test_unknown_and_not_yet_verified_identity_are_rejected(
     )
     early_result = _resolve(integration_session, early)
     assert early_result.disposition == "rejected"
-    assert early.last_error_code == "poll_identity_unresolved"
+    assert early.last_error_code == "poll_identity_definitive_rejection"
 
 
 def test_deadline_equality_rejects_but_timely_early_close_receipt_is_eligible(
@@ -1335,6 +1374,54 @@ def test_deadline_equality_rejects_but_timely_early_close_receipt_is_eligible(
     )
     timely_result = _resolve(integration_session, timely)
     assert timely_result.disposition == "intent_ready"
+
+
+def test_receipt_window_includes_publication_and_excludes_effective_cutoff(
+    integration_session: Session, profile_identity: UUID
+) -> None:
+    anchor = integration_session.scalar(
+        select(func.clock_timestamp() + text("interval '1 hour'"))
+    )
+    before_publication = anchor - timedelta(microseconds=1)
+    _, _, early, _, _ = _make_scenario(
+        integration_session,
+        profile_identity,
+        publication_at=anchor,
+        receipt_at=before_publication,
+    )
+    assert _resolve(integration_session, early).disposition == "rejected"
+    assert early.last_error_code == "poll_challenge_ineligible"
+
+    _, _, at_publication, _, _ = _make_scenario(
+        integration_session,
+        profile_identity,
+        publication_at=anchor,
+        receipt_at=anchor,
+    )
+    assert _resolve(integration_session, at_publication).disposition == "intent_ready"
+
+    publication_at = anchor - timedelta(hours=1)
+    before_cutoff = anchor - timedelta(microseconds=1)
+    _, _, timely, _, _ = _make_scenario(
+        integration_session,
+        profile_identity,
+        challenge_status="closed",
+        closed_at=anchor,
+        publication_at=publication_at,
+        receipt_at=before_cutoff,
+    )
+    assert _resolve(integration_session, timely).disposition == "intent_ready"
+
+    _, _, at_cutoff, _, _ = _make_scenario(
+        integration_session,
+        profile_identity,
+        challenge_status="closed",
+        closed_at=anchor,
+        publication_at=publication_at,
+        receipt_at=anchor,
+    )
+    assert _resolve(integration_session, at_cutoff).disposition == "rejected"
+    assert at_cutoff.last_error_code == "poll_challenge_ineligible"
 
 
 def test_sequence_ambiguity_marker_keeps_later_poll_unresolved(
@@ -1703,7 +1790,7 @@ def test_concurrent_newer_response_refreshes_locked_identity_map_state(
     ("scenario", "expected_code"),
     [
         ("nonparticipant", "poll_participant_ineligible"),
-        ("revoked", "poll_identity_unresolved"),
+        ("revoked", "poll_identity_definitive_rejection"),
         ("deadline", "poll_challenge_ineligible"),
     ],
 )
@@ -1914,3 +2001,256 @@ def test_concurrent_ingress_ambiguity_marker_is_serialized_before_processing(
                 ),
                 {"update_id": update_id, "marker_id": marker_id},
             )
+
+
+@pytest.mark.parametrize("proof_first", (True, False))
+def test_concurrent_earlier_proof_and_poll_use_independent_transactions(
+    integration_session: Session,
+    profile_identity: UUID,
+    migrated_integration_engine: Engine,
+    proof_first: bool,
+) -> None:
+    challenge, _, template, _, _ = _make_scenario(
+        integration_session,
+        profile_identity,
+        link_identity=False,
+        payload_provider_user_id=str(8_000_000_000 + uuid4().int % 900_000_000),
+    )
+    student_id = integration_session.scalar(
+        select(ChallengeParticipant.student_id).where(
+            ChallengeParticipant.challenge_id == challenge.id
+        )
+    )
+    assert student_id is not None
+    settings = Settings(
+        _env_file=None,
+        telegram_webhook_enabled=True,
+        telegram_webhook_bot_id=_BOT_ID,
+        telegram_webhook_secret_current=SecretStr("B" * 43),
+        telegram_bot_username="daily_challenge_test_bot",
+        telegram_link_token_pepper=SecretStr("A" * 43),
+        telegram_link_token_pepper_version="dc73-v1",
+    )
+    local_sessions = sessionmaker(
+        bind=integration_session.connection(),
+        class_=Session,
+        expire_on_commit=False,
+        join_transaction_mode="create_savepoint",
+    )
+    with local_sessions() as session:
+        issue_telegram_link(
+            session,
+            settings,
+            student_id=student_id,
+            admin_profile_id=profile_identity,
+        )
+        link_request = session.scalar(
+            select(StudentIdentityLinkRequest).where(
+                StudentIdentityLinkRequest.student_id == student_id
+            )
+        )
+        assert link_request is not None
+        proof_received_at = session.scalar(select(func.clock_timestamp()))
+        proof = MessagingInboundUpdate(
+            provider="telegram",
+            provider_account_id=_ACCOUNT_ID,
+            provider_update_id=f"dc73-proof-{uuid4()}",
+            provider_sequence=78,
+            sequence_epoch=0,
+            event_kind="private_identity_start",
+            normalized_payload={
+                "link_token_digest": link_request.credential_digest.hex(),
+                "credential_key_version": link_request.credential_key_version,
+                "provider_user_id": template.normalized_payload["provider_user_id"],
+            },
+            status="processing",
+            attempt_count=1,
+            received_at=proof_received_at,
+            available_at=proof_received_at,
+            claimed_at=proof_received_at,
+            lease_expires_at=proof_received_at + timedelta(minutes=5),
+            claim_token=uuid4(),
+        )
+        session.add(proof)
+        original_payload = dict(template.normalized_payload)
+        terminal_at = session.scalar(select(func.clock_timestamp()))
+        template.status = "rejected"
+        template.normalized_payload = None
+        template.processed_at = terminal_at
+        template.claimed_at = None
+        template.lease_expires_at = None
+        template.claim_token = None
+        template.last_error_code = "poll_identity_definitive_rejection"
+        session.flush()
+        poll = _add_poll_answer(
+            session,
+            template,
+            payload_template=original_payload,
+            sequence=79,
+            option_ids=[0],
+            persistent_ids=["stable-first"],
+        )
+        proof_claim = InboundClaim(proof.id, proof.claim_token)
+        poll_claim = InboundClaim(poll.id, poll.claim_token)
+        initial_poll_receipt = poll.received_at
+        session.commit()
+    integration_session.commit()
+
+    independent_sessions = sessionmaker(
+        bind=migrated_integration_engine,
+        class_=Session,
+        expire_on_commit=False,
+    )
+    with independent_sessions() as verify_session:
+        persisted_proof = verify_session.get(MessagingInboundUpdate, proof.id)
+        assert persisted_proof is not None
+        assert persisted_proof.status == "processing"
+        assert persisted_proof.claim_token == proof_claim.claim_token
+    proof_paused = Event()
+    poll_paused = Event()
+    opposite_lock_attempted = Event()
+    release_pause = Event()
+    proof_thread_id: int | None = None
+    poll_thread_id: int | None = None
+
+    def run_proof() -> bool:
+        nonlocal proof_thread_id
+        proof_thread_id = get_ident()
+        return process_private_start_claim(independent_sessions, settings, proof_claim)
+
+    def run_poll():
+        nonlocal poll_thread_id
+        poll_thread_id = get_ident()
+        return process_poll_answer_claim(independent_sessions, settings, poll_claim)
+
+    def coordinate_lock_wait(
+        _connection, _cursor, statement, parameters, _context, _executemany
+    ) -> None:
+        nonlocal proof_thread_id, poll_thread_id
+        sql = statement.lower()
+        thread_id = get_ident()
+        holder_is_paused = (
+            proof_paused.is_set() if proof_first else poll_paused.is_set()
+        )
+        if "pg_advisory_xact_lock" in sql and holder_is_paused:
+            opposite_lock_attempted.set()
+        target_thread_id = proof_thread_id if proof_first else poll_thread_id
+        if (
+            thread_id == target_thread_id
+            and "messaging_inbound_updates" in sql
+            and "for update" in sql
+        ):
+            (proof_paused if proof_first else poll_paused).set()
+            if not release_pause.wait(timeout=10):
+                raise TimeoutError("proof/poll lock synchronization timed out")
+
+    event.listen(
+        migrated_integration_engine, "before_cursor_execute", coordinate_lock_wait
+    )
+    try:
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            if proof_first:
+                proof_future = executor.submit(run_proof)
+                assert proof_paused.wait(timeout=5)
+                poll_future = executor.submit(run_poll)
+                assert opposite_lock_attempted.wait(timeout=5)
+                release_pause.set()
+                assert proof_future.result(timeout=10) is True
+                poll_result = poll_future.result(timeout=10)
+                assert poll_result.disposition == "accepted"
+            else:
+                poll_future = executor.submit(run_poll)
+                assert poll_paused.wait(timeout=5)
+                proof_future = executor.submit(run_proof)
+                assert opposite_lock_attempted.wait(timeout=5)
+                release_pause.set()
+                poll_result = poll_future.result(timeout=10)
+                assert poll_result.disposition == "deferred"
+                assert proof_future.result(timeout=10) is True
+                with independent_sessions.begin() as session:
+                    row = session.get(MessagingInboundUpdate, poll.id)
+                    assert row is not None and row.status == "pending"
+                    now = session.scalar(select(func.clock_timestamp()))
+                    row.status = "processing"
+                    row.attempt_count += 1
+                    row.available_at = now
+                    row.claimed_at = now
+                    row.lease_expires_at = now + timedelta(minutes=5)
+                    row.processed_at = None
+                    row.claim_token = uuid4()
+                    retry_claim = InboundClaim(row.id, row.claim_token)
+                poll_result = process_poll_answer_claim(
+                    independent_sessions, settings, retry_claim
+                )
+                assert poll_result.disposition == "accepted"
+    finally:
+        release_pause.set()
+        event.remove(
+            migrated_integration_engine, "before_cursor_execute", coordinate_lock_wait
+        )
+
+    with independent_sessions() as session:
+        response = session.scalar(
+            select(ChallengeResponse).where(
+                ChallengeResponse.challenge_id == challenge.id
+            )
+        )
+        assert response is not None
+        assert response.received_at == initial_poll_receipt
+        proof_row = session.get(MessagingInboundUpdate, proof.id)
+        assert proof_row is not None and proof_row.status == "processed"
+
+
+@pytest.mark.parametrize(
+    "proof_status,attempt_count,expected_disposition,expected_error",
+    (
+        ("pending", 5, "quarantined", "poll_identity_proof_retry_exhausted"),
+        ("quarantined", 1, "quarantined", "poll_identity_proof_quarantined"),
+    ),
+)
+def test_earlier_proof_retry_exhaustion_and_quarantine_retain_poll_payload(
+    integration_session: Session,
+    profile_identity: UUID,
+    proof_status: str,
+    attempt_count: int,
+    expected_disposition: str,
+    expected_error: str,
+) -> None:
+    user_id = str(8_000_000_000 + uuid4().int % 900_000_000)
+    challenge, _, poll, _, _ = _make_scenario(
+        integration_session,
+        profile_identity,
+        link_identity=False,
+        payload_provider_user_id=user_id,
+    )
+    original_payload = dict(poll.normalized_payload)
+    proof_received_at = poll.received_at - timedelta(seconds=1)
+    integration_session.add(
+        MessagingInboundUpdate(
+            provider=poll.provider,
+            provider_account_id=poll.provider_account_id,
+            provider_update_id=f"dc73-earlier-proof-{uuid4()}",
+            provider_sequence=None,
+            sequence_epoch=0,
+            event_kind="private_identity_start",
+            normalized_payload={"provider_user_id": user_id},
+            status=proof_status,
+            attempt_count=1,
+            received_at=proof_received_at,
+            available_at=proof_received_at,
+            processed_at=(proof_received_at if proof_status == "quarantined" else None),
+            last_error_code=(
+                "identity_proof_unresolved" if proof_status == "quarantined" else None
+            ),
+        )
+    )
+    poll.attempt_count = attempt_count
+    integration_session.flush()
+
+    result = _process(integration_session, poll)
+
+    assert result.disposition == expected_disposition
+    assert poll.status == "quarantined"
+    assert poll.last_error_code == expected_error
+    assert poll.normalized_payload == original_payload
+    assert poll.received_at >= challenge.published_at
