@@ -7,6 +7,7 @@ from sqlalchemy import func, select
 from sqlalchemy.orm import Session, sessionmaker
 
 from app.modules.challenges.models import Challenge, ChallengeParticipant
+from app.modules.messaging import repository as outbox_repository
 from app.modules.messaging.identity_models import (
     StudentExternalIdentity,
     StudentIdentityLinkRequest,
@@ -18,6 +19,11 @@ from app.modules.messaging.models import (
     MessageOutbox,
     MessagingInboundUpdate,
     ProviderPollAssociation,
+)
+
+PARTICIPATION_ENCOURAGEMENT_EVENT = "participation_threshold_reached"
+PARTICIPATION_ENCOURAGEMENT_TEXT = (
+    "Great participation in today's challenge! Keep it up."
 )
 
 DEFINITIVE_POLL_REJECTIONS = frozenset(
@@ -190,8 +196,92 @@ def finalize_due_response_evidence(
                 session.add(finalization)
                 session.flush()
                 finalized += 1
+            if challenge.status == "closed" or challenge.closed_at is not None:
+                outbox_repository.suppress_pending_participation_encouragement(
+                    session, challenge.id
+                )
+            else:
+                _stage_due_participation_encouragement(session, challenge)
         session.commit()
     return finalized
+
+
+def _participation_encouragement_is_due(
+    challenge: Challenge, *, finalized_answered_count: int, now: datetime
+) -> bool:
+    """Use only frozen publication counts, settings, and finalized outcomes."""
+    if (
+        challenge.lifecycle_policy_version != "participation-v1"
+        or challenge.status != "published"
+        or challenge.closed_at is not None
+        or challenge.published_at is None
+        or challenge.participation_evaluation_delay_minutes is None
+        or challenge.participation_required_count is None
+        or challenge.early_completion_required_count is None
+        or now >= challenge.closes_at
+        or now
+        < challenge.published_at
+        + timedelta(minutes=challenge.participation_evaluation_delay_minutes)
+        or finalized_answered_count < challenge.participation_required_count
+        or finalized_answered_count >= challenge.early_completion_required_count
+    ):
+        return False
+    return True
+
+
+def _stage_due_participation_encouragement(
+    session: Session, challenge: Challenge
+) -> bool:
+    """Persist one non-revealing group intent; DC-81 owns its delivery."""
+    now = session.scalar(select(func.clock_timestamp()))
+    finalized_answered_count = session.scalar(
+        select(func.count(func.distinct(ChallengeResponseFinalization.student_id)))
+        .join(
+            ChallengeParticipant,
+            (
+                ChallengeParticipant.challenge_id
+                == ChallengeResponseFinalization.challenge_id
+            )
+            & (
+                ChallengeParticipant.student_id
+                == ChallengeResponseFinalization.student_id
+            ),
+        )
+        .where(
+            ChallengeResponseFinalization.challenge_id == challenge.id,
+            ChallengeResponseFinalization.lifecycle_policy_version
+            == "participation-v1",
+            ChallengeResponseFinalization.outcome == "answered",
+        )
+    )
+    if not _participation_encouragement_is_due(
+        challenge,
+        finalized_answered_count=finalized_answered_count,
+        now=now,
+    ):
+        return False
+    existing = session.scalar(
+        select(MessageOutbox.id).where(
+            MessageOutbox.challenge_id == challenge.id,
+            MessageOutbox.event_type == PARTICIPATION_ENCOURAGEMENT_EVENT,
+        )
+    )
+    if existing is not None:
+        return False
+    idempotency_key = f"participation-threshold-reached:{challenge.id}"
+    outbox_repository.add_event(
+        session,
+        challenge_id=challenge.id,
+        event_type=PARTICIPATION_ENCOURAGEMENT_EVENT,
+        idempotency_key=idempotency_key,
+        payload={
+            "challenge_id": str(challenge.id),
+            "learning_group_id": str(challenge.learning_group_id),
+            "text": PARTICIPATION_ENCOURAGEMENT_TEXT,
+            "idempotency_key": idempotency_key,
+        },
+    )
+    return True
 
 
 def _has_unresolved_evidence(

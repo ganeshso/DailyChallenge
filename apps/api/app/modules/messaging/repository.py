@@ -3,7 +3,7 @@
 from datetime import UTC, datetime
 from uuid import UUID
 
-from sqlalchemy import Select, exists, select
+from sqlalchemy import Select, exists, select, update
 from sqlalchemy.orm import Session
 
 from app.modules.messaging.models import MessageOutbox
@@ -45,6 +45,8 @@ def due_event_statement(
         .where(
             MessageOutbox.delivery_status == "pending",
             MessageOutbox.available_at <= datetime.now(UTC),
+            # DC-79 persists this intent; DC-81 owns provider delivery.
+            MessageOutbox.event_type != "participation_threshold_reached",
             ((MessageOutbox.event_type != "challenge_closed") | publication_ready),
         )
         .order_by(MessageOutbox.created_at, MessageOutbox.id)
@@ -89,3 +91,24 @@ def poll_reference_for_closure(session: Session, event: MessageOutbox) -> str | 
             MessageOutbox.provider_reference.is_not(None),
         )
     )
+
+
+def suppress_pending_participation_encouragement(
+    session: Session, challenge_id: UUID
+) -> int:
+    """Retain a pending DC-79 intent as suppressed when the challenge closes."""
+    result = session.execute(
+        update(MessageOutbox)
+        .where(
+            MessageOutbox.challenge_id == challenge_id,
+            MessageOutbox.event_type == "participation_threshold_reached",
+            MessageOutbox.delivery_status == "pending",
+        )
+        .values(
+            delivery_status="failed",
+            claimed_at=None,
+            sent_at=None,
+            last_error="suppressed_after_challenge_close",
+        )
+    )
+    return result.rowcount or 0

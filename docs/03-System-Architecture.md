@@ -1,10 +1,10 @@
 # System Architecture
 
-DC-78 implements six configurable challenge lifecycle settings and immutable publication-time participant/count snapshots. DC-83 adds receipt-time-based answer finalization and frozen-answer settlement for `participation-v1`; legacy scoring remains unchanged. Encouragement, explanations, congratulations, and early closure remain later work.
+DC-78 implements six configurable challenge lifecycle settings and immutable publication-time participant/count snapshots. DC-83 adds receipt-time-based answer finalization and frozen-answer settlement for `participation-v1`; DC-79 stages a once-only provider-neutral encouragement intent from finalized eligible participation. Legacy scoring remains unchanged. Early-closure orchestration and provider delivery remain later work.
 
 ## DC-77 proposed lifecycle design
 
-Timed answer finalization and explanation lifecycle are accepted design decisions in [ADR-013](decisions/ADR-013-participation-answer-finalization-and-explanations.md). DC-83 implements immutable participant finalization and frozen-evidence settlement using existing inbound/manual processing; finalized-participation messaging and explanation handoffs remain future work. Manual one-shot processing has no scheduler or exact five-minute dispatch promise. DC-70 remains the pre-pilot live gate.
+Timed answer finalization and explanation lifecycle are accepted design decisions in [ADR-013](decisions/ADR-013-participation-answer-finalization-and-explanations.md). DC-83 implements immutable participant finalization and frozen-evidence settlement using existing inbound/manual processing; DC-79 evaluates frozen thresholds and stages one non-revealing encouragement event. The event is held from generic outbox claiming until DC-81 implements its provider dispatch. Manual one-shot processing has no scheduler or exact five-minute dispatch promise. DC-70 remains the pre-pilot live gate.
 
 All six frozen settings and the accepted notification rules are in ADR-013. The manual lifecycle processor reevaluates due encouragement and incorrect explanations; early-completion closes the poll before the group solution. Correct congratulations with earned badge(s) are staged after settlement.
 

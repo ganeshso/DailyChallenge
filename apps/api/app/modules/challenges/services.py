@@ -429,6 +429,9 @@ def close_challenge(
         closed_at = datetime.now(UTC)
         challenge.status = "closed"
         challenge.closed_at = closed_at
+        outbox_repository.suppress_pending_participation_encouragement(
+            session, challenge.id
+        )
         outbox_repository.add_event(
             session,
             challenge_id=challenge.id,
