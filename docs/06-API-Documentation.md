@@ -56,7 +56,7 @@ Draft PATCH operations validate against an initial read, acquire context locks i
 
 Publication revalidates the group, question, local challenge date, deadline, and complete eligible roster under the established lock order. It inserts the immutable participant snapshot, changes the challenge to `published`, and writes one `challenge_published` outbox event in a single transaction. Empty eligibility returns `422`; any persistence failure rolls back all three components. Repeating publication returns the existing published challenge without rebuilding the snapshot or event and does not revalidate the current roster, question status, or publication deadline. The response confirms database publication; it does not confirm provider delivery. First-time closure changes the lifecycle state and inserts one `challenge_closed` event atomically. Repeating closure returns the existing closed challenge without changing its timestamp or adding another event. Outbox delivery is explicit and manual through the injected messaging provider; delivery failures do not change challenge lifecycle state.
 
-## Scoring and rewards API (DC-73 through DC-75 implemented; DC-76 validation follow-up)
+## Scoring and rewards API (DC-73 through DC-75 implemented; DC-76 end-to-end validated)
 
 The accepted contracts below are defined in [ADR-012](decisions/ADR-012-scoring-and-rewards-architecture.md). DC-73 registers the settlement route and response schema; DC-75 registers the leaderboard and progress read routes. Settlement, ledger, badge persistence, and staff read APIs are implemented. No student-facing badge or leaderboard API is provided.
 
@@ -127,6 +127,12 @@ Example response for two settled participant challenges with one correct answer 
   "badge_counts": {"daily_star": 1, "maths_explorer": 0}
 }
 ```
+
+### DC-76 automated end-to-end validation
+
+The guarded PostgreSQL regression `test_scoring_rewards_settlement_and_staff_reads_end_to_end` composes the existing DC-68 response processor, DC-73 settlement route, DC-74 award evaluation, and DC-75 leaderboard/progress routes. It covers correct, incorrect, changed-to-correct, withdrawn, and no-accepted-answer outcomes; checks that open and unresolved closed challenges create no settlement, ledger, or award evidence; then processes a timely pre-close receipt after closure and settles successfully. It verifies exact participant ledger evidence, the five-correct Maths Explorer milestone, group-scoped Daily Stars, zero-score ranking, all-time progress denominators, authorized Admin/owner-Teacher reads, and sanitized response fields. Existing focused regressions remain authoritative for cross-owner denial, sticky sequence markers, receipt boundaries, transaction concurrency, and atomic rollback. No new API contract or schema object was added.
+
+Leaderboard pagination remains unimplemented and outside this POC requirement. Automated local validation does not validate live Telegram delivery. Live inbound Telegram validation has not been performed; DC-70 remains the mandatory pre-pilot gate.
 
 The live FastAPI OpenAPI document describes implemented endpoints. The endpoint contracts below summarize supported authentication and behavior.
 
