@@ -150,6 +150,13 @@ def resolve_poll_answer_in_session(
     )
     if inbox is None:
         return PollAnswerResolution(False, "claim_lost")
+    if (
+        inbox.provider == PROVIDER_TELEGRAM
+        and inbox.event_kind == "poll_answer"
+        and inbox.provider_account_id != str(settings.telegram_webhook_bot_id)
+    ):
+        _finish_inbox(inbox, "poll_event_invalid", quarantine=False)
+        return PollAnswerResolution(True, "rejected")
     try:
         intent = _build_intent(session, settings, inbox)
     except _ResolutionFailure as failure:
@@ -179,12 +186,10 @@ def _build_intent(
     if (
         inbox.provider != PROVIDER_TELEGRAM
         or settings.telegram_webhook_bot_id is None
-        or inbox.provider_account_id != str(settings.telegram_webhook_bot_id)
         or inbox.event_kind != "poll_answer"
         or not isinstance(payload, dict)
     ):
         raise _ResolutionFailure("poll_event_invalid")
-
     boundary = session.scalar(
         select(MessagingInboundUpdate.id)
         .where(

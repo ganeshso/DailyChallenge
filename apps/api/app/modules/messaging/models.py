@@ -424,15 +424,18 @@ class ChallengeResponseHistory(Base):
             "inbound_update_id", name="uq_challenge_response_history_inbound_update"
         ),
         UniqueConstraint(
+            "id",
             "challenge_id",
             "student_id",
-            "sequence_epoch",
-            "provider_sequence",
-            name="uq_challenge_response_history_sequence",
+            name="uq_challenge_response_history_id_participant",
         ),
         CheckConstraint(
             "action IN ('answered', 'retracted')",
             name="ck_challenge_response_history_action",
+        ),
+        CheckConstraint(
+            "acceptance_disposition IN ('applied_current', 'stale_sequence')",
+            name="ck_challenge_response_history_acceptance_disposition",
         ),
         CheckConstraint(
             "(action = 'answered' AND selected_question_option_id IS NOT NULL "
@@ -477,6 +480,15 @@ class ChallengeResponseHistory(Base):
             "recorded_at",
             "id",
         ),
+        Index(
+            "uq_challenge_response_history_applied_sequence",
+            "challenge_id",
+            "student_id",
+            "sequence_epoch",
+            "provider_sequence",
+            unique=True,
+            postgresql_where=text("acceptance_disposition = 'applied_current'"),
+        ),
     )
 
     id: Mapped[UUID] = mapped_column(
@@ -515,6 +527,9 @@ class ChallengeResponseHistory(Base):
         nullable=False,
     )
     action: Mapped[str] = mapped_column(Text, nullable=False)
+    acceptance_disposition: Mapped[str] = mapped_column(
+        Text, nullable=False, server_default=text("'applied_current'")
+    )
     selected_option_index: Mapped[int | None] = mapped_column(SmallInteger)
     selected_question_option_id: Mapped[UUID | None] = mapped_column(
         ForeignKey(
@@ -532,3 +547,84 @@ class ChallengeResponseHistory(Base):
     recorded_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=func.clock_timestamp()
     )
+
+
+class ChallengeResponseFinalization(Base):
+    """Immutable terminal answer evidence for one participation-v1 participant."""
+
+    __tablename__ = "challenge_response_finalizations"
+    __table_args__ = (
+        PrimaryKeyConstraint("id", name="pk_challenge_response_finalizations"),
+        UniqueConstraint(
+            "id",
+            "challenge_id",
+            "student_id",
+            name="uq_challenge_response_finalizations_id_participant",
+        ),
+        UniqueConstraint(
+            "challenge_id",
+            "student_id",
+            name="uq_challenge_response_finalizations_participant",
+        ),
+        CheckConstraint(
+            "outcome IN ('answered', 'withdrawn', 'unanswered')",
+            name="ck_challenge_response_finalizations_outcome",
+        ),
+        CheckConstraint(
+            "length(btrim(lifecycle_policy_version)) > 0",
+            name="ck_challenge_response_finalizations_policy",
+        ),
+        CheckConstraint(
+            "((outcome = 'unanswered' AND first_valid_received_at IS NULL "
+            "AND revision_deadline_at IS NULL AND final_response_history_id IS NULL) "
+            "OR (outcome IN ('answered', 'withdrawn') "
+            "AND first_valid_received_at IS NOT NULL "
+            "AND revision_deadline_at IS NOT NULL "
+            "AND final_response_history_id IS NOT NULL))",
+            name="ck_challenge_response_finalizations_evidence_shape",
+        ),
+        ForeignKeyConstraint(
+            ["challenge_id", "student_id"],
+            [
+                "challenge_participants.challenge_id",
+                "challenge_participants.student_id",
+            ],
+            name="fk_challenge_response_finalizations_participant",
+            ondelete="RESTRICT",
+            onupdate="RESTRICT",
+        ),
+        ForeignKeyConstraint(
+            ["final_response_history_id", "challenge_id", "student_id"],
+            [
+                "challenge_response_history.id",
+                "challenge_response_history.challenge_id",
+                "challenge_response_history.student_id",
+            ],
+            name="fk_challenge_response_finalizations_history",
+            ondelete="RESTRICT",
+            onupdate="RESTRICT",
+        ),
+        Index(
+            "ix_challenge_response_finalizations_student_challenge",
+            "student_id",
+            "challenge_id",
+        ),
+    )
+
+    id: Mapped[UUID] = mapped_column(
+        Uuid(as_uuid=True), primary_key=True, server_default=text("gen_random_uuid()")
+    )
+    challenge_id: Mapped[UUID] = mapped_column(Uuid(as_uuid=True), nullable=False)
+    student_id: Mapped[UUID] = mapped_column(Uuid(as_uuid=True), nullable=False)
+    first_valid_received_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True)
+    )
+    revision_deadline_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True)
+    )
+    finalized_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.clock_timestamp()
+    )
+    outcome: Mapped[str] = mapped_column(Text, nullable=False)
+    final_response_history_id: Mapped[UUID | None] = mapped_column(Uuid(as_uuid=True))
+    lifecycle_policy_version: Mapped[str] = mapped_column(Text, nullable=False)

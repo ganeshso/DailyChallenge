@@ -1,10 +1,10 @@
 # System Architecture
 
-DC-78 implements six configurable challenge lifecycle settings and immutable publication-time participant/count snapshots. The database deadline and Telegram poll deadline share the publication-time close instant. Finalization, encouragement, explanations, congratulations, and early closure remain outside this story.
+DC-78 implements six configurable challenge lifecycle settings and immutable publication-time participant/count snapshots. DC-83 adds receipt-time-based answer finalization and frozen-answer settlement for `participation-v1`; legacy scoring remains unchanged. Encouragement, explanations, congratulations, and early closure remain later work.
 
 ## DC-77 proposed lifecycle design
 
-Timed answer finalization and explanation lifecycle are accepted design-only decisions in [ADR-013](decisions/ADR-013-participation-answer-finalization-and-explanations.md). Existing inbound response processing and outbox are implemented; immutable finalization, finalized-participation messaging, and explanation handoffs are future work. Manual one-shot processing is proposed with no scheduler or exact five-minute delivery promise. DC-70 remains the pre-pilot live gate.
+Timed answer finalization and explanation lifecycle are accepted design decisions in [ADR-013](decisions/ADR-013-participation-answer-finalization-and-explanations.md). DC-83 implements immutable participant finalization and frozen-evidence settlement using existing inbound/manual processing; finalized-participation messaging and explanation handoffs remain future work. Manual one-shot processing has no scheduler or exact five-minute dispatch promise. DC-70 remains the pre-pilot live gate.
 
 All six frozen settings and the accepted notification rules are in ADR-013. The manual lifecycle processor reevaluates due encouragement and incorrect explanations; early-completion closes the poll before the group solution. Correct congratulations with earned badge(s) are staged after settlement.
 
@@ -57,7 +57,7 @@ The adapter owns Telegram IDs, HTTP transport, Bot API response parsing, and the
 
 The messaging boundary normalizes provider updates before any provider-neutral response service sees them. Telegram webhook authentication and Bot API identifiers remain in the messaging adapter. DC-66 implements Admin-issued private deep links and atomically consumes one-time proof into an active verified external identity. DC-67 persists each original poll association atomically with publication finalization and resolves poll answers into provider-neutral validated intents. DC-68 atomically persists current responses, append-only history, and terminal inbox state while deriving correctness only inside the server. All six ADR-011 tables are implemented and API-owned.
 
-The webhook stores a minimized inbox event and commits before acknowledging. A separately invoked one-shot processor consumes private link proofs and atomically stores valid current responses, history, and terminal inbox state. An answer that arrives while publication is still processing returns to pending with bounded backoff; terminal missing/failed/ambiguous associations and invalid stored references are quarantined with their minimized payload. No worker, scheduler, or new infrastructure is added. Telegram remains disabled by default; webhook registration and any public HTTPS endpoint are outside this story. See [ADR-011](decisions/ADR-011-secure-inbound-responses-and-student-identity-linking.md).
+The webhook stores a minimized inbox event and commits before acknowledging. A separately invoked one-shot processor consumes private link proofs, records validated current and stale-sequence response history, and then freezes due participant outcomes only when all relevant evidence is definitive. A publication still in processing returns to pending with bounded backoff; terminal missing/failed/ambiguous associations and invalid stored references are quarantined with their payload until reconciliation. No worker, scheduler, or new infrastructure is added. Telegram remains disabled by default; webhook registration and any public HTTPS endpoint are outside this story. See [ADR-011](decisions/ADR-011-secure-inbound-responses-and-student-identity-linking.md) and ADR-013.
 
 ```mermaid
 flowchart LR

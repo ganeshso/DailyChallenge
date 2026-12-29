@@ -1,19 +1,22 @@
 """Transactional challenge settlement and server-side scoring orchestration."""
 
 from dataclasses import dataclass
+from datetime import timedelta
 from uuid import UUID
 
 from fastapi import HTTPException, status
-from sqlalchemy import and_, or_, select
+from sqlalchemy import and_, func, or_, select
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from app.modules.challenges.models import Challenge, ChallengeParticipant
 from app.modules.groups.models import LearningGroup
 from app.modules.messaging.errors import MessagingProviderError
+from app.modules.messaging.identity_models import StudentExternalIdentity
 from app.modules.messaging.inbound_repository import acquire_provider_sequence_lock
 from app.modules.messaging.models import (
     ChallengeResponse,
+    ChallengeResponseFinalization,
     ChallengeResponseHistory,
     MessageOutbox,
     MessagingInboundUpdate,
@@ -83,8 +86,6 @@ def settle_challenge(
         if initial_group is None:
             raise _not_found()
         _authorize_group(current, initial_group)
-        if initial.lifecycle_policy_version == "participation-v1":
-            raise _not_ready()
         if initial.status != "closed" or initial.closed_at is None:
             raise _not_settleable()
 
@@ -198,20 +199,26 @@ def settle_challenge(
         ).all()
         if not participants:
             raise _not_ready()
-        responses = session.scalars(
-            select(ChallengeResponse)
-            .where(ChallengeResponse.challenge_id == challenge.id)
-            .order_by(ChallengeResponse.student_id)
-            .execution_options(populate_existing=True)
-            .with_for_update()
-        ).all()
-        response_by_student = {response.student_id: response for response in responses}
-        if len(response_by_student) != len(responses):
-            raise _not_ready()
-
-        outcomes = _validate_and_score_responses(
-            session, challenge, participants, response_by_student, association.id
-        )
+        if challenge.lifecycle_policy_version == "participation-v1":
+            outcomes = _validate_and_score_finalizations(
+                session, challenge, participants, association.id
+            )
+        else:
+            responses = session.scalars(
+                select(ChallengeResponse)
+                .where(ChallengeResponse.challenge_id == challenge.id)
+                .order_by(ChallengeResponse.student_id)
+                .execution_options(populate_existing=True)
+                .with_for_update()
+            ).all()
+            response_by_student = {
+                response.student_id: response for response in responses
+            }
+            if len(response_by_student) != len(responses):
+                raise _not_ready()
+            outcomes = _validate_and_score_responses(
+                session, challenge, participants, response_by_student, association.id
+            )
         answered_count = sum(
             item.outcome in {"correct", "incorrect"} for item in outcomes
         )
@@ -419,6 +426,16 @@ def _readiness_is_clear(
                 )
                 if history_exists is None:
                     return False
+            elif challenge.lifecycle_policy_version == "participation-v1":
+                history_exists = session.scalar(
+                    select(ChallengeResponseHistory.id).where(
+                        ChallengeResponseHistory.inbound_update_id == row.id,
+                        ChallengeResponseHistory.provider_poll_association_id
+                        == association.id,
+                    )
+                )
+                if history_exists is None:
+                    return False
             elif row.provider_poll_association_id is None and not (
                 isinstance(poll_id, str) and poll_id
             ):
@@ -504,6 +521,226 @@ def _validate_and_score_responses(
                 response.id,
                 history.id,
                 outcome,
+                CORRECT_POINTS if is_correct else 0,
+            )
+        )
+    return outcomes
+
+
+def _validate_and_score_finalizations(
+    session: Session,
+    challenge: Challenge,
+    participants: list[ChallengeParticipant],
+    association_id: UUID,
+) -> list[_Outcome]:
+    """Score only immutable terminal evidence for a participation-v1 challenge."""
+    if challenge.lifecycle_policy_version != "participation-v1":
+        raise _not_ready()
+    rows = session.scalars(
+        select(ChallengeResponseFinalization)
+        .where(ChallengeResponseFinalization.challenge_id == challenge.id)
+        .order_by(ChallengeResponseFinalization.student_id)
+        .with_for_update()
+    ).all()
+    by_student = {row.student_id: row for row in rows}
+    if len(by_student) != len(rows) or set(by_student) != {
+        participant.student_id for participant in participants
+    }:
+        raise _not_ready()
+    if (
+        challenge.published_at is None
+        or challenge.closed_at is None
+        or challenge.answer_revision_minutes is None
+    ):
+        raise _not_ready()
+    effective_cutoff = min(challenge.closes_at, challenge.closed_at)
+    association = session.scalar(
+        select(ProviderPollAssociation)
+        .join(
+            MessageOutbox,
+            MessageOutbox.id == ProviderPollAssociation.publication_outbox_id,
+        )
+        .where(
+            ProviderPollAssociation.id == association_id,
+            MessageOutbox.challenge_id == challenge.id,
+            MessageOutbox.event_type == "challenge_published",
+            MessageOutbox.delivery_status == "sent",
+        )
+    )
+    if association is None:
+        raise _not_ready()
+    provider_account_id = association.provider_account_id
+    settlement_now = session.scalar(select(func.clock_timestamp()))
+    outcomes: list[_Outcome] = []
+    for participant in participants:
+        finalization = by_student[participant.student_id]
+        if (
+            finalization.lifecycle_policy_version != "participation-v1"
+            or finalization.outcome not in {"answered", "withdrawn", "unanswered"}
+            or finalization.finalized_at > settlement_now
+        ):
+            raise _not_ready()
+        histories = session.scalars(
+            select(ChallengeResponseHistory)
+            .where(
+                ChallengeResponseHistory.challenge_id == challenge.id,
+                ChallengeResponseHistory.student_id == participant.student_id,
+            )
+            .order_by(
+                ChallengeResponseHistory.received_at,
+                ChallengeResponseHistory.sequence_epoch,
+                ChallengeResponseHistory.provider_sequence,
+            )
+            .with_for_update()
+        ).all()
+        valid_histories: list[ChallengeResponseHistory] = []
+        for history in histories:
+            inbound = session.get(MessagingInboundUpdate, history.inbound_update_id)
+            identity = session.get(
+                StudentExternalIdentity, history.external_identity_id
+            )
+            expected_error = (
+                "poll_response_accepted"
+                if history.acceptance_disposition == "applied_current"
+                else "poll_response_stale"
+            )
+            if (
+                history.acceptance_disposition
+                not in {"applied_current", "stale_sequence"}
+                or history.provider_poll_association_id != association_id
+                or not challenge.published_at <= history.received_at
+                or inbound is None
+                or inbound.provider != "telegram"
+                or inbound.provider_account_id != provider_account_id
+                or inbound.provider_poll_association_id != association_id
+                or inbound.event_kind != "poll_answer"
+                or inbound.status != "processed"
+                or inbound.last_error_code != expected_error
+                or inbound.received_at != history.received_at
+                or inbound.sequence_epoch != history.sequence_epoch
+                or inbound.provider_sequence != history.provider_sequence
+                or identity is None
+                or identity.student_id != participant.student_id
+                or identity.provider != "telegram"
+                or identity.provider_account_id != provider_account_id
+                or identity.verified_at >= history.received_at
+                or (
+                    identity.revoked_at is not None
+                    and history.received_at >= identity.revoked_at
+                )
+                or (
+                    history.action == "answered"
+                    and (
+                        history.selected_option_index is None
+                        or history.selected_option_index
+                        >= len(association.option_id_order)
+                        or association.option_id_order[history.selected_option_index]
+                        != str(history.selected_question_option_id)
+                        or session.scalar(
+                            select(QuestionOption.id).where(
+                                QuestionOption.id
+                                == history.selected_question_option_id,
+                                QuestionOption.question_id == challenge.question_id,
+                            )
+                        )
+                        is None
+                    )
+                )
+            ):
+                raise _not_ready()
+            valid_histories.append(history)
+
+        eligible_histories = [
+            history
+            for history in valid_histories
+            if history.received_at < effective_cutoff
+        ]
+        first_answer = min(
+            (
+                history.received_at
+                for history in eligible_histories
+                if history.action == "answered"
+            ),
+            default=None,
+        )
+        if first_answer is None:
+            if (
+                finalization.outcome != "unanswered"
+                or any(
+                    value is not None
+                    for value in (
+                        finalization.first_valid_received_at,
+                        finalization.revision_deadline_at,
+                        finalization.final_response_history_id,
+                    )
+                )
+                or finalization.finalized_at < effective_cutoff
+            ):
+                raise _not_ready()
+            outcomes.append(
+                _Outcome(participant.student_id, None, None, "unanswered", 0)
+            )
+            continue
+        expected_deadline = min(
+            first_answer + timedelta(minutes=challenge.answer_revision_minutes),
+            effective_cutoff,
+        )
+        if (
+            finalization.first_valid_received_at != first_answer
+            or finalization.revision_deadline_at != expected_deadline
+            or finalization.finalized_at < expected_deadline
+        ):
+            raise _not_ready()
+        eligible_histories = [
+            history
+            for history in eligible_histories
+            if history.received_at < expected_deadline
+        ]
+        if not eligible_histories:
+            raise _not_ready()
+        maximum_sequence = max(
+            (history.sequence_epoch, history.provider_sequence)
+            for history in eligible_histories
+        )
+        terminal_histories = [
+            history
+            for history in eligible_histories
+            if (history.sequence_epoch, history.provider_sequence) == maximum_sequence
+        ]
+        if len(terminal_histories) != 1:
+            raise _not_ready()
+        history = terminal_histories[0]
+        if (
+            history.id != finalization.final_response_history_id
+            or (history.action == "answered" and finalization.outcome != "answered")
+            or (history.action == "retracted" and finalization.outcome != "withdrawn")
+        ):
+            raise _not_ready()
+        if history.action == "retracted":
+            outcomes.append(
+                _Outcome(
+                    participant.student_id,
+                    history.challenge_response_id,
+                    history.id,
+                    "retracted",
+                    0,
+                )
+            )
+            continue
+        is_correct = session.scalar(
+            select(QuestionOption.is_correct).where(
+                QuestionOption.id == history.selected_question_option_id,
+                QuestionOption.question_id == challenge.question_id,
+            )
+        )
+        if is_correct is None:
+            raise _not_ready()
+        outcomes.append(
+            _Outcome(
+                participant.student_id,
+                history.challenge_response_id,
+                history.id,
+                "correct" if is_correct else "incorrect",
                 CORRECT_POINTS if is_correct else 0,
             )
         )

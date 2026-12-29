@@ -10,6 +10,7 @@ from threading import Event, get_ident
 from uuid import UUID, uuid4
 
 import pytest
+from fastapi import HTTPException
 from pydantic import SecretStr
 from sqlalchemy import Engine, event, func, select, text
 from sqlalchemy.exc import DBAPIError
@@ -26,6 +27,7 @@ from app.modules.messaging.dispatcher import (
     _apply_success_in_session,
     dispatch_telegram_outbox_events,
 )
+from app.modules.messaging.finalization_service import finalize_due_response_evidence
 from app.modules.messaging.identity_models import (
     StudentExternalIdentity,
     StudentIdentityLinkRequest,
@@ -42,6 +44,7 @@ from app.modules.messaging.inbound_repository import (
 )
 from app.modules.messaging.models import (
     ChallengeResponse,
+    ChallengeResponseFinalization,
     ChallengeResponseHistory,
     MessageOutbox,
     MessagingInboundUpdate,
@@ -100,6 +103,8 @@ def _make_scenario(
     eligible_display_name_snapshot: str = "DC67 eligible student",
     challenge_date: date | None = None,
     lifecycle_policy_version: str = "legacy-current-v1",
+    poll_duration_minutes: int = 240,
+    answer_revision_minutes: int = 5,
 ) -> tuple[
     Challenge,
     StudentExternalIdentity | None,
@@ -176,8 +181,8 @@ def _make_scenario(
         )
     policy_settings = (
         {
-            "poll_duration_minutes": 240,
-            "answer_revision_minutes": 5,
+            "poll_duration_minutes": poll_duration_minutes,
+            "answer_revision_minutes": answer_revision_minutes,
             "participation_threshold_percent": 60,
             "participation_evaluation_delay_minutes": 60,
             "private_explanation_delay_minutes": 60,
@@ -232,7 +237,9 @@ def _make_scenario(
     challenge.status = "published"
     if lifecycle_policy_version == "participation-v1":
         participant_count = extra_participants + 1
-        challenge.closes_at = challenge.published_at + timedelta(minutes=240)
+        challenge.closes_at = challenge.published_at + timedelta(
+            minutes=poll_duration_minutes
+        )
         challenge.eligible_participant_count = participant_count
         challenge.participation_required_count = (participant_count * 60 + 99) // 100
         challenge.early_completion_required_count = participant_count
@@ -361,7 +368,10 @@ def _resolve(session: Session, inbox: MessagingInboundUpdate):
     assert inbox.claim_token is not None
     return resolve_poll_answer_in_session(
         session,
-        _settings(),
+        Settings(
+            _env_file=None,
+            telegram_webhook_bot_id=int(inbox.provider_account_id),
+        ),
         InboundClaim(inbox.id, inbox.claim_token),
     )
 
@@ -370,7 +380,10 @@ def _process(session: Session, inbox: MessagingInboundUpdate):
     assert inbox.claim_token is not None
     return process_poll_answer_in_session(
         session,
-        _settings(),
+        Settings(
+            _env_file=None,
+            telegram_webhook_bot_id=int(inbox.provider_account_id),
+        ),
         InboundClaim(inbox.id, inbox.claim_token),
     )
 
@@ -927,7 +940,7 @@ raise SystemExit(dispatch.main([]))
     assert child.returncode == 0, "guarded child process replay failed"
     assert child.stdout.strip() == (
         "Processed 0 private identity update(s); persisted 0 poll response(s), "
-        "ignored 0 stale update(s)."
+        "ignored 0 stale update(s); finalized 0 participant response(s)."
     )
     assert read_snapshot() == before
 
@@ -940,8 +953,10 @@ def _add_poll_answer(
     sequence: int,
     option_ids: list[int],
     persistent_ids: list[str],
+    receipt_at: datetime | None = None,
 ) -> MessagingInboundUpdate:
     now = session.scalar(select(func.clock_timestamp()))
+    received_at = receipt_at or now
     payload = dict(payload_template)
     payload["option_ids"] = option_ids
     payload["option_persistent_ids"] = persistent_ids
@@ -955,8 +970,8 @@ def _add_poll_answer(
         normalized_payload=payload,
         status="processing",
         attempt_count=1,
-        received_at=now,
-        available_at=now,
+        received_at=received_at,
+        available_at=received_at,
         claimed_at=now,
         lease_expires_at=now + timedelta(minutes=5),
         claim_token=uuid4(),
@@ -966,7 +981,7 @@ def _add_poll_answer(
     return inbox
 
 
-def test_participation_policy_quarantines_stale_validated_receipt_with_payload(
+def test_participation_policy_persists_stale_validated_receipt_history(
     integration_session: Session, profile_identity: UUID
 ) -> None:
     challenge, _identity, first_inbox, first_option, second_option = _make_scenario(
@@ -988,21 +1003,17 @@ def test_participation_policy_quarantines_stale_validated_receipt_with_payload(
         persistent_ids=["stable-second"],
     )
     stale_result = _process(integration_session, stale_inbox)
-    assert stale_result.disposition == "quarantined"
-    assert stale_inbox.status == "quarantined"
-    assert stale_inbox.last_error_code == "poll_response_stale_evidence_preserved"
-    assert stale_inbox.normalized_payload == {
-        **payload_template,
-        "option_ids": [1],
-        "option_persistent_ids": ["stable-second"],
-    }
+    assert stale_result.disposition == "stale"
+    assert stale_inbox.status == "processed"
+    assert stale_inbox.last_error_code == "poll_response_stale"
+    assert stale_inbox.normalized_payload is None
     assert (
         integration_session.scalar(
             select(func.count())
             .select_from(ChallengeResponseHistory)
             .where(ChallengeResponseHistory.challenge_id == challenge.id)
         )
-        == 1
+        == 2
     )
     response = integration_session.scalar(
         select(ChallengeResponse).where(ChallengeResponse.challenge_id == challenge.id)
@@ -1010,6 +1021,498 @@ def test_participation_policy_quarantines_stale_validated_receipt_with_payload(
     assert response is not None
     assert response.selected_question_option_id == first_option
     assert response.selected_question_option_id != second_option
+
+
+def test_dc78_quarantined_stale_receipt_is_replayed_into_history(
+    integration_session: Session, profile_identity: UUID
+) -> None:
+    bot_id = 8_000_000_000 + uuid4().int % 900_000_000
+    challenge, _identity, first_inbox, _first_option, _second_option = _make_scenario(
+        integration_session,
+        profile_identity,
+        lifecycle_policy_version="participation-v1",
+        account_id=str(bot_id),
+        bot_id=bot_id,
+    )
+    assert _process(integration_session, first_inbox).disposition == "accepted"
+    first_history = integration_session.scalar(
+        select(ChallengeResponseHistory).where(
+            ChallengeResponseHistory.challenge_id == challenge.id
+        )
+    )
+    assert first_history is not None
+    payload_template = {
+        "poll_id": integration_session.scalar(
+            select(ProviderPollAssociation.provider_poll_id).where(
+                ProviderPollAssociation.id == first_history.provider_poll_association_id
+            )
+        ),
+        "provider_user_id": integration_session.scalar(
+            select(StudentExternalIdentity.provider_user_id).where(
+                StudentExternalIdentity.id == first_history.external_identity_id
+            )
+        ),
+        "option_ids": [1],
+        "option_persistent_ids": ["stable-second"],
+    }
+    stale = _add_poll_answer(
+        integration_session,
+        first_inbox,
+        payload_template=payload_template,
+        sequence=76,
+        option_ids=[1],
+        persistent_ids=["stable-second"],
+    )
+    processed_at = integration_session.scalar(select(func.clock_timestamp()))
+    stale.provider_poll_association_id = first_history.provider_poll_association_id
+    stale.status = "quarantined"
+    stale.claimed_at = None
+    stale.lease_expires_at = None
+    stale.claim_token = None
+    stale.processed_at = processed_at
+    stale.last_error_code = "poll_response_stale_evidence_preserved"
+    integration_session.flush()
+
+    sessions = sessionmaker(
+        bind=integration_session.connection(),
+        class_=Session,
+        expire_on_commit=False,
+        join_transaction_mode="create_savepoint",
+    )
+    claims = claim_due_inbound_updates(
+        sessions,
+        provider_account_id=str(bot_id),
+        limit=10,
+        lease_seconds=60,
+        event_kind="poll_answer",
+    )
+    assert len(claims) == 1
+    result = process_poll_answer_claim(
+        sessions,
+        Settings(_env_file=None, telegram_webhook_bot_id=bot_id),
+        claims[0],
+    )
+    assert result.disposition == "stale"
+    integration_session.expire(stale)
+    assert stale.status == "processed"
+    assert stale.normalized_payload is None
+    assert stale.last_error_code == "poll_response_stale"
+    history = integration_session.scalar(
+        select(ChallengeResponseHistory).where(
+            ChallengeResponseHistory.inbound_update_id == stale.id
+        )
+    )
+    assert history is not None
+    assert history.acceptance_disposition == "stale_sequence"
+
+
+def test_finalization_uses_earliest_receipt_and_frozen_sequence_for_settlement(
+    integration_session: Session, profile_identity: UUID
+) -> None:
+    from app.modules.scoring.models import PointTransaction
+    from app.modules.scoring.services import settle_challenge
+    from tests.integration.test_challenge_scoring_service_postgres import _teacher
+
+    now = integration_session.scalar(select(func.clock_timestamp()))
+    publication_at = now - timedelta(minutes=20)
+    bot_id = 8_000_000_000 + uuid4().int % 900_000_000
+    challenge, identity, first_inbox, first_option, second_option = _make_scenario(
+        integration_session,
+        profile_identity,
+        lifecycle_policy_version="participation-v1",
+        account_id=str(bot_id),
+        bot_id=bot_id,
+        publication_at=publication_at,
+        receipt_at=publication_at + timedelta(minutes=2),
+        identity_verified_at=publication_at - timedelta(minutes=1),
+    )
+    assert identity is not None
+    payload_template = dict(first_inbox.normalized_payload)
+    accepted = _process(integration_session, first_inbox)
+    assert accepted.disposition == "accepted"
+
+    sessions = sessionmaker(
+        bind=integration_session.connection(),
+        class_=Session,
+        expire_on_commit=False,
+        join_transaction_mode="create_savepoint",
+    )
+    revised = _add_poll_answer(
+        integration_session,
+        first_inbox,
+        payload_template=payload_template,
+        sequence=78,
+        option_ids=[1],
+        persistent_ids=["stable-second"],
+        receipt_at=challenge.published_at + timedelta(minutes=3),
+    )
+    revised.status = "pending"
+    revised.claimed_at = None
+    revised.lease_expires_at = None
+    revised.claim_token = None
+    revised.processed_at = None
+    integration_session.flush()
+    assert (
+        finalize_due_response_evidence(
+            sessions, provider_account_id=first_inbox.provider_account_id
+        )
+        == 0
+    )
+    claims = claim_due_inbound_updates(
+        sessions,
+        provider_account_id=first_inbox.provider_account_id,
+        limit=10,
+        lease_seconds=60,
+        event_kind="poll_answer",
+    )
+    assert len(claims) == 1
+    assert (
+        process_poll_answer_claim(
+            sessions,
+            Settings(
+                _env_file=None,
+                telegram_webhook_bot_id=int(first_inbox.provider_account_id),
+            ),
+            claims[0],
+        ).disposition
+        == "accepted"
+    )
+
+    stale = _add_poll_answer(
+        integration_session,
+        first_inbox,
+        payload_template=payload_template,
+        sequence=76,
+        option_ids=[1],
+        persistent_ids=["stable-second"],
+        receipt_at=challenge.published_at + timedelta(minutes=1),
+    )
+    stale_result = _process(integration_session, stale)
+    assert stale_result.disposition == "stale"
+
+    exact_deadline = challenge.published_at + timedelta(minutes=6)
+    withdrawal = _add_poll_answer(
+        integration_session,
+        first_inbox,
+        payload_template=payload_template,
+        sequence=79,
+        option_ids=[],
+        persistent_ids=[],
+        receipt_at=exact_deadline,
+    )
+    assert _process(integration_session, withdrawal).disposition == "accepted"
+
+    assert (
+        finalize_due_response_evidence(
+            sessions, provider_account_id=first_inbox.provider_account_id
+        )
+        == 1
+    )
+    finalization = integration_session.scalar(
+        select(ChallengeResponseFinalization).where(
+            ChallengeResponseFinalization.challenge_id == challenge.id
+        )
+    )
+    assert finalization is not None
+    assert finalization.first_valid_received_at == challenge.published_at + timedelta(
+        minutes=1
+    )
+    assert finalization.revision_deadline_at == exact_deadline
+    terminal_history = integration_session.get(
+        ChallengeResponseHistory, finalization.final_response_history_id
+    )
+    assert terminal_history is not None
+    assert terminal_history.provider_sequence == 78
+    assert terminal_history.selected_question_option_id == second_option
+    assert terminal_history.selected_question_option_id != first_option
+    assert (
+        finalize_due_response_evidence(
+            sessions, provider_account_id=first_inbox.provider_account_id
+        )
+        == 0
+    )
+
+    late = _add_poll_answer(
+        integration_session,
+        first_inbox,
+        payload_template=payload_template,
+        sequence=80,
+        option_ids=[0],
+        persistent_ids=["stable-first"],
+        receipt_at=exact_deadline + timedelta(seconds=1),
+    )
+    assert _process(integration_session, late).disposition == "accepted"
+    current_response = integration_session.scalar(
+        select(ChallengeResponse).where(ChallengeResponse.challenge_id == challenge.id)
+    )
+    assert current_response is not None
+    assert current_response.selected_question_option_id == first_option
+
+    integration_session.execute(
+        text("SET CONSTRAINTS trg_challenge_participants_sealed IMMEDIATE")
+    )
+    integration_session.expire_all()
+    challenge = integration_session.get(Challenge, challenge.id)
+    assert challenge is not None
+    challenge.status = "closed"
+    challenge.closed_at = challenge.published_at + timedelta(minutes=30)
+    integration_session.flush()
+    settlement = settle_challenge(
+        integration_session, _teacher(profile_identity), challenge.id
+    ).settlement
+    transaction = integration_session.scalar(
+        select(PointTransaction).where(PointTransaction.settlement_id == settlement.id)
+    )
+    assert transaction is not None
+    assert transaction.outcome == "incorrect"
+    assert transaction.points == 0
+    assert (
+        transaction.final_response_history_id == finalization.final_response_history_id
+    )
+
+
+def test_finalization_caps_revision_at_challenge_cutoff_and_records_unanswered(
+    integration_session: Session, profile_identity: UUID
+) -> None:
+    now = integration_session.scalar(select(func.clock_timestamp()))
+    publication_at = now - timedelta(minutes=15)
+    bot_id = 8_000_000_000 + uuid4().int % 900_000_000
+    challenge, _identity, inbox, _first_option, _second_option = _make_scenario(
+        integration_session,
+        profile_identity,
+        lifecycle_policy_version="participation-v1",
+        account_id=str(bot_id),
+        bot_id=bot_id,
+        extra_participants=1,
+        poll_duration_minutes=10,
+        answer_revision_minutes=60,
+        publication_at=publication_at,
+        receipt_at=publication_at + timedelta(minutes=1),
+        identity_verified_at=publication_at - timedelta(minutes=1),
+    )
+    payload_template = dict(inbox.normalized_payload)
+    assert _process(integration_session, inbox).disposition == "accepted"
+
+    at_cutoff = _add_poll_answer(
+        integration_session,
+        inbox,
+        payload_template=payload_template,
+        sequence=78,
+        option_ids=[1],
+        persistent_ids=["stable-second"],
+        receipt_at=challenge.closes_at,
+    )
+    assert _process(integration_session, at_cutoff).disposition == "rejected"
+
+    sessions = sessionmaker(
+        bind=integration_session.connection(),
+        class_=Session,
+        expire_on_commit=False,
+        join_transaction_mode="create_savepoint",
+    )
+    assert (
+        finalize_due_response_evidence(
+            sessions, provider_account_id=inbox.provider_account_id
+        )
+        == 2
+    )
+    finalizations = integration_session.scalars(
+        select(ChallengeResponseFinalization).where(
+            ChallengeResponseFinalization.challenge_id == challenge.id
+        )
+    ).all()
+    assert len(finalizations) == 2
+    answered = next(row for row in finalizations if row.outcome == "answered")
+    unanswered = next(row for row in finalizations if row.outcome == "unanswered")
+    assert answered.revision_deadline_at == challenge.closes_at
+    assert answered.final_response_history_id is not None
+    assert unanswered.first_valid_received_at is None
+    assert unanswered.revision_deadline_at is None
+    assert unanswered.final_response_history_id is None
+
+
+def test_finalization_uses_dc73_relevance_and_requires_cleared_payload_history(
+    integration_session: Session, profile_identity: UUID
+) -> None:
+    now = integration_session.scalar(select(func.clock_timestamp()))
+    publication_at = now - timedelta(minutes=20)
+    bot_id = 8_000_000_000 + uuid4().int % 900_000_000
+    challenge, _identity, inbox, _first_option, _second_option = _make_scenario(
+        integration_session,
+        profile_identity,
+        lifecycle_policy_version="participation-v1",
+        account_id=str(bot_id),
+        bot_id=bot_id,
+        publication_at=publication_at,
+        receipt_at=publication_at + timedelta(minutes=1),
+        identity_verified_at=publication_at - timedelta(minutes=1),
+    )
+    payload_template = dict(inbox.normalized_payload)
+    assert _process(integration_session, inbox).disposition == "accepted"
+
+    sessions = sessionmaker(
+        bind=integration_session.connection(),
+        class_=Session,
+        expire_on_commit=False,
+        join_transaction_mode="create_savepoint",
+    )
+    missing_history = _add_poll_answer(
+        integration_session,
+        inbox,
+        payload_template=payload_template,
+        sequence=78,
+        option_ids=[1],
+        persistent_ids=["stable-second"],
+        receipt_at=publication_at + timedelta(minutes=3),
+    )
+    missing_history.provider_poll_association_id = inbox.provider_poll_association_id
+    integration_session.flush()
+    missing_history.normalized_payload = None
+    missing_history.status = "processed"
+    missing_history.claimed_at = None
+    missing_history.lease_expires_at = None
+    missing_history.claim_token = None
+    missing_history.processed_at = now
+    missing_history.last_error_code = "poll_response_accepted"
+
+    unrelated_payload = dict(payload_template)
+    unrelated_payload["poll_id"] = "different-original-poll"
+    unrelated = _add_poll_answer(
+        integration_session,
+        inbox,
+        payload_template=unrelated_payload,
+        sequence=79,
+        option_ids=[0],
+        persistent_ids=["stable-first"],
+        receipt_at=publication_at + timedelta(minutes=4),
+    )
+    unrelated.status = "pending"
+    unrelated.claimed_at = None
+    unrelated.lease_expires_at = None
+    unrelated.claim_token = None
+    unrelated.processed_at = None
+    integration_session.flush()
+
+    assert (
+        finalize_due_response_evidence(
+            sessions, provider_account_id=inbox.provider_account_id
+        )
+        == 0
+    )
+    missing_history.status = "rejected"
+    missing_history.last_error_code = "poll_event_invalid"
+    integration_session.flush()
+    assert (
+        finalize_due_response_evidence(
+            sessions, provider_account_id=inbox.provider_account_id
+        )
+        == 1
+    )
+
+
+def test_settlement_rechecks_complete_immutable_history_before_scoring(
+    integration_session: Session, profile_identity: UUID
+) -> None:
+    from app.modules.scoring.services import settle_challenge
+    from tests.integration.test_challenge_scoring_service_postgres import _teacher
+
+    now = integration_session.scalar(select(func.clock_timestamp()))
+    publication_at = now - timedelta(minutes=20)
+    bot_id = 8_000_000_000 + uuid4().int % 900_000_000
+    challenge, identity, inbox, _first_option, second_option = _make_scenario(
+        integration_session,
+        profile_identity,
+        lifecycle_policy_version="participation-v1",
+        account_id=str(bot_id),
+        bot_id=bot_id,
+        publication_at=publication_at,
+        receipt_at=publication_at + timedelta(minutes=1),
+        identity_verified_at=publication_at - timedelta(minutes=1),
+    )
+    assert identity is not None
+    payload_template = dict(inbox.normalized_payload)
+    assert _process(integration_session, inbox).disposition == "accepted"
+    integration_session.flush()
+    sessions = sessionmaker(
+        bind=integration_session.connection(),
+        class_=Session,
+        expire_on_commit=False,
+        join_transaction_mode="create_savepoint",
+    )
+    assert (
+        finalize_due_response_evidence(
+            sessions, provider_account_id=inbox.provider_account_id
+        )
+        == 1
+    )
+    finalization = integration_session.scalar(
+        select(ChallengeResponseFinalization).where(
+            ChallengeResponseFinalization.challenge_id == challenge.id
+        )
+    )
+    response = integration_session.scalar(
+        select(ChallengeResponse).where(ChallengeResponse.challenge_id == challenge.id)
+    )
+    assert finalization is not None and response is not None
+    association_id = inbox.provider_poll_association_id
+    assert association_id is not None
+
+    late_inbox = MessagingInboundUpdate(
+        provider="telegram",
+        provider_account_id=inbox.provider_account_id,
+        provider_update_id=f"dc83-late-history-{uuid4()}",
+        provider_sequence=99,
+        sequence_epoch=0,
+        event_kind="poll_answer",
+        provider_poll_association_id=None,
+        normalized_payload=payload_template,
+        status="processing",
+        attempt_count=1,
+        received_at=publication_at + timedelta(minutes=4),
+        available_at=publication_at + timedelta(minutes=4),
+        claimed_at=now,
+        lease_expires_at=now + timedelta(minutes=5),
+        claim_token=uuid4(),
+    )
+    integration_session.add(late_inbox)
+    integration_session.flush()
+    late_inbox.provider_poll_association_id = association_id
+    integration_session.flush()
+    late_inbox.status = "processed"
+    late_inbox.claimed_at = None
+    late_inbox.lease_expires_at = None
+    late_inbox.claim_token = None
+    late_inbox.processed_at = now
+    late_inbox.normalized_payload = None
+    late_inbox.last_error_code = "poll_response_stale"
+    integration_session.flush()
+    integration_session.add(
+        ChallengeResponseHistory(
+            challenge_response_id=response.id,
+            challenge_id=challenge.id,
+            student_id=response.student_id,
+            inbound_update_id=late_inbox.id,
+            external_identity_id=identity.id,
+            provider_poll_association_id=association_id,
+            action="answered",
+            acceptance_disposition="stale_sequence",
+            selected_option_index=1,
+            selected_question_option_id=second_option,
+            sequence_epoch=0,
+            provider_sequence=99,
+            received_at=late_inbox.received_at,
+        )
+    )
+    integration_session.execute(
+        text("SET CONSTRAINTS trg_challenge_participants_sealed IMMEDIATE")
+    )
+    challenge.status = "closed"
+    challenge.closed_at = publication_at + timedelta(minutes=30)
+    integration_session.flush()
+
+    with pytest.raises(HTTPException) as exc_info:
+        settle_challenge(integration_session, _teacher(profile_identity), challenge.id)
+    assert exc_info.value.status_code == 409
 
 
 def test_provider_poll_association_is_private_and_uniquely_indexed(
@@ -1408,7 +1911,12 @@ def test_mismatched_bot_account_is_rejected_without_identity_resolution(
         account_id=str(_BOT_ID + 1),
     )
 
-    resolution = _resolve(integration_session, inbox)
+    assert inbox.claim_token is not None
+    resolution = resolve_poll_answer_in_session(
+        integration_session,
+        Settings(_env_file=None, telegram_webhook_bot_id=_BOT_ID),
+        InboundClaim(inbox.id, inbox.claim_token),
+    )
 
     assert resolution.disposition == "rejected"
     assert inbox.last_error_code == "poll_event_invalid"
@@ -1615,7 +2123,8 @@ def test_response_tables_are_private_and_database_guards_hold(
             "has_table_privilege('authenticated',c.oid,'INSERT') "
             "FROM pg_class c WHERE c.oid IN "
             "('public.challenge_responses'::regclass,"
-            "'public.challenge_response_history'::regclass)"
+            "'public.challenge_response_history'::regclass,"
+            "'public.challenge_response_finalizations'::regclass)"
         )
     ).all()
     constraints = set(
@@ -1623,7 +2132,8 @@ def test_response_tables_are_private_and_database_guards_hold(
             text(
                 "SELECT conname FROM pg_constraint WHERE conrelid IN "
                 "('public.challenge_responses'::regclass,"
-                "'public.challenge_response_history'::regclass)"
+                "'public.challenge_response_history'::regclass,"
+                "'public.challenge_response_finalizations'::regclass)"
             )
         ).all()
     )
@@ -1635,19 +2145,41 @@ def test_response_tables_are_private_and_database_guards_hold(
             "AND NOT tgisinternal)"
         )
     )
+    finalization_append_only_trigger = integration_session.scalar(
+        text(
+            "SELECT EXISTS (SELECT 1 FROM pg_trigger WHERE tgrelid="
+            "'public.challenge_response_finalizations'::regclass "
+            "AND tgname='trg_challenge_response_finalizations_append_only' "
+            "AND NOT tgisinternal)"
+        )
+    )
 
-    assert len(security) == 2
+    assert len(security) == 3
     assert all(row.relrowsecurity and not row[2] and not row[3] for row in security)
     assert {
         "uq_challenge_responses_participant",
         "uq_challenge_responses_last_inbound_update",
         "fk_challenge_responses_participant",
         "uq_challenge_response_history_inbound_update",
-        "uq_challenge_response_history_sequence",
+        "uq_challenge_response_history_id_participant",
         "fk_challenge_response_history_response_participant",
         "fk_challenge_response_history_participant",
+        "uq_challenge_response_finalizations_participant",
+        "fk_challenge_response_finalizations_participant",
+        "fk_challenge_response_finalizations_history",
     } <= constraints
+    applied_sequence_index = integration_session.scalar(
+        text(
+            "SELECT indexdef FROM pg_indexes WHERE schemaname='public' "
+            "AND indexname='uq_challenge_response_history_applied_sequence'"
+        )
+    )
+    assert applied_sequence_index is not None
+    assert "WHERE (acceptance_disposition = 'applied_current'::text)" in (
+        applied_sequence_index
+    )
     assert append_only_trigger is True
+    assert finalization_append_only_trigger is True
 
     with pytest.raises(DBAPIError):
         with integration_session.begin_nested():

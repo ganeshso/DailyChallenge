@@ -1,0 +1,360 @@
+"""Manual one-shot finalization from complete immutable receipt evidence."""
+
+from datetime import datetime, timedelta
+from uuid import UUID
+
+from sqlalchemy import func, select
+from sqlalchemy.orm import Session, sessionmaker
+
+from app.modules.challenges.models import Challenge, ChallengeParticipant
+from app.modules.messaging.identity_models import (
+    StudentExternalIdentity,
+    StudentIdentityLinkRequest,
+)
+from app.modules.messaging.inbound_repository import acquire_provider_sequence_lock
+from app.modules.messaging.models import (
+    ChallengeResponseFinalization,
+    ChallengeResponseHistory,
+    MessageOutbox,
+    MessagingInboundUpdate,
+    ProviderPollAssociation,
+)
+
+DEFINITIVE_POLL_REJECTIONS = frozenset(
+    {
+        "poll_identity_definitive_rejection",
+        "poll_event_invalid",
+        "poll_payload_invalid",
+        "poll_challenge_ineligible",
+        "poll_participant_ineligible",
+        "poll_selection_invalid",
+        "poll_selection_mismatch",
+    }
+)
+SEQUENCE_AMBIGUITY_CODES = (
+    "sequence_boundary_ambiguous",
+    "sequence_boundary_unresolved",
+)
+
+
+def finalize_due_response_evidence(
+    session_factory: sessionmaker[Session],
+    *,
+    provider_account_id: str,
+    limit: int = 500,
+) -> int:
+    """Finalize due snapshot participants once, after manual inbox processing."""
+    if not 1 <= limit <= 500:
+        raise ValueError("invalid_finalization_limit")
+    finalized = 0
+    with session_factory() as session:
+        acquire_provider_sequence_lock(
+            session, provider="telegram", provider_account_id=provider_account_id
+        )
+        associations = session.execute(
+            select(ProviderPollAssociation, MessageOutbox)
+            .join(
+                MessageOutbox,
+                MessageOutbox.id == ProviderPollAssociation.publication_outbox_id,
+            )
+            .join(Challenge, Challenge.id == MessageOutbox.challenge_id)
+            .where(
+                ProviderPollAssociation.provider == "telegram",
+                ProviderPollAssociation.provider_account_id == provider_account_id,
+                MessageOutbox.event_type == "challenge_published",
+                MessageOutbox.delivery_status == "sent",
+                Challenge.lifecycle_policy_version == "participation-v1",
+                Challenge.status.in_(("published", "closed")),
+            )
+            .order_by(Challenge.id)
+        ).all()
+        for association, publication in associations:
+            challenge = session.scalar(
+                select(Challenge)
+                .where(Challenge.id == publication.challenge_id)
+                .with_for_update()
+                .execution_options(populate_existing=True)
+            )
+            if (
+                challenge is None
+                or challenge.published_at is None
+                or challenge.answer_revision_minutes is None
+            ):
+                continue
+            cutoff = (
+                min(challenge.closes_at, challenge.closed_at)
+                if challenge.closed_at is not None
+                else challenge.closes_at
+            )
+            now = session.scalar(select(func.clock_timestamp()))
+            participants = session.scalars(
+                select(ChallengeParticipant)
+                .where(ChallengeParticipant.challenge_id == challenge.id)
+                .order_by(ChallengeParticipant.student_id)
+                .with_for_update()
+            ).all()
+            for participant in participants:
+                if finalized >= limit:
+                    session.commit()
+                    return finalized
+                existing = session.scalar(
+                    select(ChallengeResponseFinalization.id).where(
+                        ChallengeResponseFinalization.challenge_id == challenge.id,
+                        ChallengeResponseFinalization.student_id
+                        == participant.student_id,
+                    )
+                )
+                if existing is not None:
+                    continue
+                histories = session.scalars(
+                    select(ChallengeResponseHistory)
+                    .where(
+                        ChallengeResponseHistory.challenge_id == challenge.id,
+                        ChallengeResponseHistory.student_id == participant.student_id,
+                        ChallengeResponseHistory.provider_poll_association_id
+                        == association.id,
+                        ChallengeResponseHistory.received_at >= challenge.published_at,
+                        ChallengeResponseHistory.received_at < cutoff,
+                    )
+                    .order_by(
+                        ChallengeResponseHistory.sequence_epoch,
+                        ChallengeResponseHistory.provider_sequence,
+                    )
+                ).all()
+                first_answer_at = min(
+                    (
+                        history.received_at
+                        for history in histories
+                        if history.action == "answered"
+                    ),
+                    default=None,
+                )
+                deadline = (
+                    min(
+                        first_answer_at
+                        + timedelta(minutes=challenge.answer_revision_minutes),
+                        cutoff,
+                    )
+                    if first_answer_at is not None
+                    else None
+                )
+                evidence_limit = deadline or cutoff
+                if now < evidence_limit or _has_unresolved_evidence(
+                    session,
+                    challenge=challenge,
+                    association=association,
+                    student_id=participant.student_id,
+                    evidence_limit=evidence_limit,
+                    provider_account_id=provider_account_id,
+                ):
+                    continue
+                if first_answer_at is None:
+                    finalization = ChallengeResponseFinalization(
+                        challenge_id=challenge.id,
+                        student_id=participant.student_id,
+                        outcome="unanswered",
+                        lifecycle_policy_version="participation-v1",
+                    )
+                else:
+                    eligible = [
+                        history
+                        for history in histories
+                        if history.received_at < deadline
+                    ]
+                    if not eligible:
+                        continue
+                    maximum = max(
+                        (history.sequence_epoch, history.provider_sequence)
+                        for history in eligible
+                    )
+                    terminal = [
+                        history
+                        for history in eligible
+                        if (history.sequence_epoch, history.provider_sequence)
+                        == maximum
+                    ]
+                    if len(terminal) != 1:
+                        continue
+                    selected = terminal[0]
+                    finalization = ChallengeResponseFinalization(
+                        challenge_id=challenge.id,
+                        student_id=participant.student_id,
+                        first_valid_received_at=first_answer_at,
+                        revision_deadline_at=deadline,
+                        outcome=(
+                            "answered" if selected.action == "answered" else "withdrawn"
+                        ),
+                        final_response_history_id=selected.id,
+                        lifecycle_policy_version="participation-v1",
+                    )
+                session.add(finalization)
+                session.flush()
+                finalized += 1
+        session.commit()
+    return finalized
+
+
+def _has_unresolved_evidence(
+    session: Session,
+    *,
+    challenge: Challenge,
+    association: ProviderPollAssociation,
+    student_id: UUID,
+    evidence_limit: datetime,
+    provider_account_id: str,
+) -> bool:
+    if (
+        session.scalar(
+            select(MessagingInboundUpdate.id)
+            .where(
+                MessagingInboundUpdate.provider == "telegram",
+                MessagingInboundUpdate.provider_account_id == provider_account_id,
+                MessagingInboundUpdate.last_error_code.in_(SEQUENCE_AMBIGUITY_CODES),
+            )
+            .limit(1)
+        )
+        is not None
+    ):
+        return True
+
+    identities = session.scalars(
+        select(StudentExternalIdentity).where(
+            StudentExternalIdentity.student_id == student_id,
+            StudentExternalIdentity.provider == "telegram",
+            StudentExternalIdentity.provider_account_id == provider_account_id,
+        )
+    ).all()
+    provider_user_ids = {identity.provider_user_id for identity in identities}
+    pending_requests = session.scalars(
+        select(StudentIdentityLinkRequest.credential_digest).where(
+            StudentIdentityLinkRequest.student_id == student_id,
+            StudentIdentityLinkRequest.provider == "telegram",
+            StudentIdentityLinkRequest.provider_account_id == provider_account_id,
+            StudentIdentityLinkRequest.status == "pending",
+        )
+    ).all()
+    pending_digests = {digest.hex() for digest in pending_requests}
+    pending_proofs = session.scalars(
+        select(MessagingInboundUpdate).where(
+            MessagingInboundUpdate.provider == "telegram",
+            MessagingInboundUpdate.provider_account_id == provider_account_id,
+            MessagingInboundUpdate.event_kind == "private_identity_start",
+            MessagingInboundUpdate.status.in_(("pending", "processing", "quarantined")),
+            MessagingInboundUpdate.received_at < evidence_limit,
+        )
+    ).all()
+    proof_user_ids: set[str] = set()
+    for proof in pending_proofs:
+        payload = proof.normalized_payload
+        if (
+            isinstance(payload, dict)
+            and payload.get("link_token_digest") in pending_digests
+            and isinstance(payload.get("provider_user_id"), str)
+        ):
+            proof_user_ids.add(payload["provider_user_id"])
+    provider_user_ids.update(proof_user_ids)
+
+    inbox_rows = session.scalars(
+        select(MessagingInboundUpdate)
+        .where(
+            MessagingInboundUpdate.provider == "telegram",
+            MessagingInboundUpdate.provider_account_id == provider_account_id,
+            MessagingInboundUpdate.event_kind == "poll_answer",
+            MessagingInboundUpdate.received_at >= challenge.published_at,
+            MessagingInboundUpdate.received_at < evidence_limit,
+        )
+        .order_by(MessagingInboundUpdate.received_at, MessagingInboundUpdate.id)
+    ).all()
+    for row in inbox_rows:
+        payload = row.normalized_payload
+        poll_id = payload.get("poll_id") if isinstance(payload, dict) else None
+        history_rows = session.scalars(
+            select(ChallengeResponseHistory).where(
+                ChallengeResponseHistory.inbound_update_id == row.id
+            )
+        ).all()
+
+        # Match DC-73's relevance rules: a known different poll is unrelated;
+        # a missing poll reference remains potentially relevant unless history
+        # proves which immutable association received it.
+        if row.provider_poll_association_id == association.id:
+            if isinstance(poll_id, str) and poll_id != association.provider_poll_id:
+                return True
+        elif row.provider_poll_association_id is not None:
+            if poll_id == association.provider_poll_id:
+                return True
+            continue
+        elif isinstance(poll_id, str) and poll_id:
+            if poll_id != association.provider_poll_id:
+                continue
+        elif history_rows:
+            if len(history_rows) != 1:
+                return True
+            history = history_rows[0]
+            if history.provider_poll_association_id != association.id:
+                continue
+        elif (
+            row.status == "rejected"
+            and row.last_error_code in DEFINITIVE_POLL_REJECTIONS
+        ):
+            continue
+
+        if history_rows:
+            if len(history_rows) != 1:
+                return True
+            history = history_rows[0]
+            if history.provider_poll_association_id != association.id:
+                return True
+            if history.challenge_id != challenge.id:
+                return True
+            if history.student_id != student_id:
+                continue
+            expected_error = (
+                "poll_response_accepted"
+                if history.acceptance_disposition == "applied_current"
+                else "poll_response_stale"
+            )
+            if (
+                row.status != "processed"
+                or row.last_error_code != expected_error
+                or history.received_at != row.received_at
+                or history.sequence_epoch != row.sequence_epoch
+                or history.provider_sequence != row.provider_sequence
+            ):
+                return True
+            continue
+
+        if (
+            row.status == "rejected"
+            and row.last_error_code in DEFINITIVE_POLL_REJECTIONS
+        ):
+            continue
+        provider_user_id = (
+            payload.get("provider_user_id") if isinstance(payload, dict) else None
+        )
+        if not isinstance(provider_user_id, str):
+            return True
+        valid_for_student = provider_user_id in provider_user_ids and any(
+            identity.provider_user_id == provider_user_id
+            and identity.verified_at < row.received_at
+            and (identity.revoked_at is None or row.received_at < identity.revoked_at)
+            for identity in identities
+        )
+        pending_proof_for_student = provider_user_id in proof_user_ids and any(
+            isinstance(proof.normalized_payload, dict)
+            and proof.normalized_payload.get("provider_user_id") == provider_user_id
+            and proof.received_at < row.received_at
+            for proof in pending_proofs
+        )
+        if not (valid_for_student or pending_proof_for_student):
+            continue
+        if row.status in {"pending", "processing", "quarantined"}:
+            return True
+        if (
+            row.status == "rejected"
+            and row.last_error_code not in DEFINITIVE_POLL_REJECTIONS
+        ):
+            return True
+        if row.status == "processed":
+            return True
+    return False

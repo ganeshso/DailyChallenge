@@ -1,8 +1,8 @@
 # Backend Setup
 
-## DC-77 proposed operator processing
+## DC-83 manual finalization processing
 
-DC-77 adds no environment variable, dependency, migration, command, scheduler, or worker. Future stories may add minimal one-shot finalization, provider-closure reconciliation, and eligible-intent dispatch using current boundaries. Exact five-minute delivery is not promised. See [Accepted ADR-013](decisions/ADR-013-participation-answer-finalization-and-explanations.md); DC-70 remains the mandatory live pre-pilot gate.
+DC-83 adds no environment variable, dependency, scheduler, or worker. Run the existing one-shot inbound command with `uv run python -m app.modules.messaging.inbound_dispatch`; after processing available private-proof and poll-answer claims it finalizes due participants whose relevant evidence is complete. Exact five-minute dispatch is not promised. Provider-closure reconciliation and eligible-intent dispatch remain later work. See [Accepted ADR-013](decisions/ADR-013-participation-answer-finalization-and-explanations.md); DC-70 remains the mandatory live pre-pilot gate.
 
 The Daily Challenge API is a Python 3.11+ FastAPI application managed with uv. It provides Pydantic v2 settings, an application factory, a central `/api/v1` router, process health, and lazy SQLAlchemy 2.x connectivity to Supabase PostgreSQL using psycopg 3. Authentication, profile resolution, and role authorization are separated into feature modules.
 

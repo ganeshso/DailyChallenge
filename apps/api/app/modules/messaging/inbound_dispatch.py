@@ -7,6 +7,7 @@ from sqlalchemy.exc import SQLAlchemyError
 
 from app.core.config import get_settings
 from app.core.database import get_session_factory
+from app.modules.messaging.finalization_service import finalize_due_response_evidence
 from app.modules.messaging.identity_service import process_private_start_claim
 from app.modules.messaging.inbound_repository import (
     claim_due_inbound_updates,
@@ -62,6 +63,11 @@ def main(argv: Sequence[str] | None = None) -> int:
                 responses_saved += 1
             elif result.disposition == "stale":
                 stale_responses += 1
+        finalizations_saved = finalize_due_response_evidence(
+            sessions,
+            provider_account_id=str(settings.telegram_webhook_bot_id),
+            limit=500,
+        )
     except SQLAlchemyError as error:
         print(f"Inbound claim failed ({type(error).__name__}).", file=sys.stderr)
         return 1
@@ -72,7 +78,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     print(
         f"Processed {len(claims)} private identity update(s); persisted "
         f"{responses_saved} poll response(s), ignored "
-        f"{stale_responses} stale update(s)."
+        f"{stale_responses} stale update(s); finalized "
+        f"{finalizations_saved} participant response(s)."
     )
     return 0
 

@@ -1,6 +1,6 @@
 # ADR-013: Participation, Answer Finalization, and Explanation Lifecycle
 
-- Status: **Accepted** (product-owner approval, 2026-12-29); design only. Implementation remains in DC-78/79/80/81/82/83/84.
+- Status: **Accepted** (product-owner approval, 2026-12-29). DC-78 implements lifecycle settings; DC-83 implements response finalization and frozen-answer settlement. Remaining lifecycle work is tracked in DC-79/80/81/82/84.
 - Date: 2026-12-29
 - Scope: Design only for DC-77. No application behavior, schema migration, or provider interaction is implemented by this ADR.
 - Depends on: [ADR-009](ADR-009-challenge-lifecycle-and-outbox.md), [ADR-010](ADR-010-telegram-integration-and-external-identity-mapping.md), [ADR-011](ADR-011-secure-inbound-responses-and-student-identity-linking.md), [ADR-012](ADR-012-scoring-and-rewards-architecture.md), and DC-52â€“76.
