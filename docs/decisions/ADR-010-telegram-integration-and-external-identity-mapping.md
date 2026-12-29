@@ -60,3 +60,11 @@ DC-58 recorded the adapter, bot configuration, mapping, delivery rules, and secu
 ## Official API reference
 
 The fields, limits, and operation semantics follow Telegram's [Bot API documentation](https://core.telegram.org/bots/api), including [`sendPoll`](https://core.telegram.org/bots/api#sendpoll), whose `options` value is an array of [`InputPollOption`](https://core.telegram.org/bots/api#inputpolloption) objects carrying only `text` for this integration, [`stopPoll`](https://core.telegram.org/bots/api#stoppoll), [`getMe`](https://core.telegram.org/bots/api#getme), and [`PollAnswer`](https://core.telegram.org/bots/api#pollanswer).
+
+## DC-77 proposed lifecycle clarification
+
+The earlier threshold paragraph in this ADR describes the legacy current-response policy and is superseded for future lifecycle-policy challenges by approved product decisions in **Accepted ADR-013**. Future participation uses finalized answered outcomes; encouragement is distinct from the final group explanation. The final explanation requires confirmed closure of the original poll, including reconciliation of provider auto-close/early-close outcomes. Proposed publication timing derives the internal and provider cutoff from actual publication time and the frozen duration. Existing adapter, mapping, destination capture, and unknown-delivery rules remain accepted. No live Telegram operation or adapter change is authorized by DC-77.
+
+For new explanation intents, the destination is pinned to the original successful poll association: validate its association against the sent publication outbox reference, capture the original Telegram chat ID before the intent claim transaction commits, and pass that value through a call-scoped provider context. Do not resolve the current `telegram_group_mappings` row after claim or reroute after a later mapping change. A private explanation is bound to the verified external identity on the frozen final response history, then rechecked for revocation/active state before dispatch; do not substitute a replacement identity.
+
+For both group intents, verify the active approved mapping matches the original bot/chat under lock before claim. Early completion may close the original poll early; the group solution waits for authoritative provider closure and complete finalization. No rerouting.

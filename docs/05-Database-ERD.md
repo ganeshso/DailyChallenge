@@ -1,5 +1,94 @@
 # Core Domain Database ERD
 
+## DC-77 proposed participation and finalization design
+
+This overlay is **accepted design, not implemented**. It shows the additive policy snapshot and one terminal outcome per eligible participant. Existing response history and provider-neutral outbox are reused. Same-challenge composite foreign keys enforce finalization/history, participant, and original poll-association relationships; recipient-specific partial indexes allow one private intent per student/event while preserving one group intent per challenge/event. See [ADR-013](decisions/ADR-013-participation-answer-finalization-and-explanations.md) for exact checks, cardinality, and lifecycle semantics.
+
+![Proposed DC-77 participation and answer finalization ERD](images/dc77-participation-finalization-erd.svg)
+
+```mermaid
+erDiagram
+    CHALLENGES ||--o{ CHALLENGE_PARTICIPANTS : snapshots
+    CHALLENGE_PARTICIPANTS ||--o| CHALLENGE_RESPONSE_FINALIZATIONS : finalizes
+    CHALLENGE_RESPONSE_HISTORY o|--o| CHALLENGE_RESPONSE_FINALIZATIONS : evidence_for
+    CHALLENGES ||--o{ MESSAGE_OUTBOX : creates_intents
+    PROVIDER_POLL_ASSOCIATIONS ||--o{ PROVIDER_POLL_CLOSURE_EVIDENCE : confirms
+    PROVIDER_POLL_ASSOCIATIONS o|--o{ MESSAGE_OUTBOX : pins_destination
+    CHALLENGE_RESPONSE_FINALIZATIONS o|--o| MESSAGE_OUTBOX : private_intent
+    CHALLENGE_RESPONSE_FINALIZATIONS o|--o| POINT_TRANSACTIONS : settled_from
+    CHALLENGE_SCORE_SETTLEMENTS ||--|{ POINT_TRANSACTIONS : writes
+    CHALLENGES {
+        uuid id PK
+        smallint poll_duration_minutes
+        smallint answer_revision_minutes
+        smallint participation_threshold_percent
+        smallint participation_evaluation_delay_minutes
+        smallint private_explanation_delay_minutes
+        smallint early_completion_threshold_percent
+        text lifecycle_policy_version
+    }
+    CHALLENGE_PARTICIPANTS {
+        uuid challenge_id PK,FK
+        uuid student_id PK,FK
+    }
+    CHALLENGE_RESPONSE_FINALIZATIONS {
+        uuid id PK
+        uuid challenge_id FK
+        uuid student_id FK
+        timestamptz first_valid_received_at
+        timestamptz revision_deadline_at
+        text outcome
+        uuid final_response_history_id FK
+        timestamptz finalized_at
+        text lifecycle_policy_version
+    }
+    PROVIDER_POLL_ASSOCIATIONS {
+        uuid id PK
+        uuid challenge_id FK
+        uuid publication_outbox_id FK
+        text provider_poll_id
+        text provider_chat_id
+    }
+    PROVIDER_POLL_CLOSURE_EVIDENCE {
+        uuid id PK
+        uuid provider_poll_association_id FK
+        text evidence_source
+        uuid inbound_update_id FK
+        uuid close_outbox_id FK
+        timestamptz observed_at
+    }
+    CHALLENGE_RESPONSE_HISTORY {
+        uuid id PK
+        uuid challenge_id FK
+        uuid student_id FK
+        timestamptz received_at
+        text acceptance_disposition
+    }
+    MESSAGE_OUTBOX {
+        uuid id PK
+        uuid challenge_id FK
+        text event_type
+        uuid student_id FK
+        uuid finalization_id FK
+        uuid provider_poll_association_id FK
+        text idempotency_key UK
+    }
+    CHALLENGE_SCORE_SETTLEMENTS {
+        uuid id PK
+        uuid challenge_id UK
+        text lifecycle_policy_version_snapshot
+    }
+    POINT_TRANSACTIONS {
+        uuid id PK
+        uuid challenge_id FK
+        uuid student_id FK
+        uuid finalization_id FK
+        uuid final_response_history_id FK
+        text outcome
+        integer points
+    }
+```
+
 This diagram shows implemented application tables, including DC-53 challenges, DC-55 participant snapshots, the DC-57 outbox, the DC-60 Telegram group mapping, the DC-65 inbound inbox, DC-66 identities, and the DC-67 original poll association. `CHALLENGES` is implemented in revision `0007_challenges`; `CHALLENGE_PARTICIPANTS` in `0008_challenge_participants`; `MESSAGE_OUTBOX` in `0009_message_outbox` with provider-reference checks in `0010_outbox_refs`; `TELEGRAM_GROUP_MAPPINGS` in `0011_telegram_group_mappings`; `MESSAGING_INBOUND_UPDATES` in `0012_messaging_inbound_updates`; `STUDENT_EXTERNAL_IDENTITIES` and `STUDENT_IDENTITY_LINK_REQUESTS` in `0013_student_identity_linking` with one-way lifecycle guards in `0014_identity_lifecycle`; `PROVIDER_POLL_ASSOCIATIONS` in `0015_provider_poll_associations`. `auth_users` represents the externally managed Supabase `auth.users` table. Column types and constraints are detailed in [Database Design](04-Database-Design.md).
 
 ```mermaid

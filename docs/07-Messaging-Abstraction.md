@@ -1,5 +1,15 @@
 # Messaging Abstraction
 
+## DC-77 proposed explanation intents
+
+Accepted ADR-013 reuses the existing provider protocol and transactional outbox for non-revealing group encouragement, private explanation after durably finalized incorrect outcome, and complete group explanation after confirmed original-poll closure. Domain services decide content eligibility before dispatch; provider-neutral payloads carry logical references and approved text only. Private dispatch rechecks the original verified student and bot identity immediately before provider I/O; no username routing or group fallback. Existing bounded retry and unknown-outcome reconciliation rules apply. No provider interface change is implemented in DC-77.
+
+The earlier inbound proposal below that counts current `answered` responses describes the legacy DC-64–69 policy and implementation. For the future lifecycle, finalized `answered` outcomes supersede it; threshold encouragement and final group explanation are separate intents. Both policies remain distinct from transport delivery state.
+
+The current `message_outbox` unique constraint on `(challenge_id, event_type)` cannot represent a private event per student, and its event-type check has only the original publish/threshold/close values. Accepted ADR-013 keeps the global idempotency key, widens the check, and replaces that unique constraint with a partial group unique index `(challenge_id,event_type)` and a partial private unique index `(challenge_id,student_id,event_type)`. Private intent rows point to one frozen finalization; group explanation rows point to the original poll association. Before claim commit, capture and validate the original successful poll destination and pass it through call-scoped context; never resolve a changed mapping after claim. An unsent pending encouragement is terminally suppressed at database closure. Ambiguous encouragement delivery remains an independent reconciliation item and cannot block the final group explanation.
+
+Encouragement requires the configured delay from publication (60 minutes) and threshold while open, and is skipped at early completion. Incorrect private explanation requires freeze and the configured delay from first valid receipt or actual 100% finalized answered participation. Correct congratulations with any earned badge are a distinct per-student intent after settlement. Both private kinds use the original verified identity; final group explanation waits for internal and confirmed original-provider closure plus complete finalization. Active mapping must match the original bot/chat before group claim; otherwise hold without rerouting.
+
 ## Provider boundary
 
 DC-56 implements `app.modules.messaging.provider.MessagingProvider`, a provider-neutral asynchronous `Protocol` with `publish_poll`, `close_poll`, `send_group_message`, and `send_private_message`. Each accepts a validated Pydantic request contract and returns a typed result. The requests use logical challenge, group, question, option, and student UUIDs, while provider poll/message references are opaque strings. No provider registry or production provider is configured by this story.

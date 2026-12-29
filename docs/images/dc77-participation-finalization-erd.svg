@@ -1,0 +1,77 @@
+<svg xmlns="http://www.w3.org/2000/svg" role="img" aria-labelledby="title desc" viewBox="0 0 1120 690" width="1120" height="690">
+  <title id="title">Proposed DC-77 participation, finalization, outbox, and closure evidence ERD</title>
+  <desc id="desc">An additive proposed design. Challenges hold frozen lifecycle policy values. Every eligible participant eventually has one immutable terminal finalization referencing append-only validated response history, including sequence-stale evidence. Group intents pin the original successful poll association; private intents pin a frozen finalization and its verified identity. Separate immutable provider poll closure evidence supports the final group explanation without controlling scoring.</desc>
+  <defs>
+    <style>
+      .box { fill: #f7f9fc; stroke: #334155; stroke-width: 2; }
+      .proposed { fill: #fff7ed; stroke: #c2410c; stroke-width: 2.5; }
+      .title { font: bold 17px sans-serif; fill: #0f172a; }
+      .field { font: 14px sans-serif; fill: #1e293b; }
+      .note { font: 13px sans-serif; fill: #334155; }
+      .edge { fill: none; stroke: #475569; stroke-width: 2; marker-end: url(#arrow); }
+      .dashed { stroke-dasharray: 7 5; }
+    </style>
+    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse">
+      <path d="M 0 0 L 10 5 L 0 10 z" fill="#475569" />
+    </marker>
+  </defs>
+  <rect x="15" y="15" width="1090" height="660" rx="10" fill="#ffffff" stroke="#cbd5e1" />
+  <text x="40" y="52" class="title">DC-77 proposed additive lifecycle relations (not implemented)</text>
+  <rect x="55" y="100" width="300" height="226" rx="8" class="box" />
+  <text x="75" y="130" class="title">challenges (existing)</text>
+  <text x="75" y="160" class="field">id (PK)</text>
+  <text x="75" y="184" class="field">poll_duration_minutes</text>
+  <text x="75" y="208" class="field">answer_revision_minutes</text>
+  <text x="75" y="232" class="field">participation_threshold_percent</text>
+  <text x="75" y="252" class="field">participation_evaluation_delay_minutes</text>
+  <text x="75" y="274" class="field">private_explanation_delay_minutes</text>
+  <text x="75" y="296" class="field">early_completion_threshold_percent</text>
+  <text x="75" y="318" class="field">lifecycle_policy_version</text>
+  <rect x="55" y="340" width="300" height="115" rx="8" class="box" />
+  <text x="75" y="370" class="title">challenge_participants (existing)</text>
+  <text x="75" y="400" class="field">challenge_id + student_id (PK)</text>
+  <text x="75" y="425" class="field">immutable publication eligibility</text>
+  <rect x="440" y="285" width="360" height="205" rx="8" class="proposed" />
+  <text x="460" y="315" class="title">challenge_response_finalizations</text>
+  <text x="460" y="345" class="field">challenge_id + student_id (PK/FK)</text>
+  <text x="460" y="369" class="field">first_valid_received_at, revision_deadline_at</text>
+  <text x="460" y="393" class="field">outcome, final history FK</text>
+  <text x="460" y="417" class="field">finalized_at, policy version</text>
+  <text x="460" y="455" class="note">Absent until ready; terminal row immutable</text>
+  <rect x="875" y="95" width="205" height="155" rx="8" class="box" />
+  <text x="895" y="125" class="title">response history</text>
+  <text x="895" y="155" class="field">append-only validated</text>
+  <text x="895" y="179" class="field">answer/withdrawal/stale</text>
+  <text x="895" y="203" class="field">identity + receipt + order</text>
+  <rect x="875" y="340" width="205" height="115" rx="8" class="box" />
+  <text x="895" y="370" class="title">message_outbox</text>
+  <text x="895" y="400" class="field">group + per-student</text>
+  <text x="895" y="424" class="field">partial unique intents</text>
+  <text x="895" y="448" class="field">pins poll/finalization</text>
+  <path d="M 355 175 C 410 175 405 285 440 320" class="edge" />
+  <path d="M 355 400 L 440 400" class="edge" />
+  <path d="M 800 340 C 835 320 840 220 875 190" class="edge" />
+  <path d="M 800 425 L 875 400" class="edge dashed" />
+  <text x="400" y="165" class="note">policy source</text>
+  <text x="377" y="388" class="note">one finalization per eligible student</text>
+  <text x="805" y="295" class="note">exact final evidence</text>
+  <text x="810" y="477" class="note">encouragement / private / final group</text>
+  <rect x="55" y="510" width="300" height="105" rx="8" class="box" />
+  <text x="75" y="540" class="title">provider_poll_associations</text>
+  <text x="75" y="570" class="field">immutable original sent poll</text>
+  <text x="75" y="594" class="field">chat + bot + poll + message IDs</text>
+  <rect x="440" y="520" width="360" height="100" rx="8" class="proposed" />
+  <text x="460" y="550" class="title">provider_poll_closure_evidence</text>
+  <text x="460" y="580" class="field">stopPoll result / poll-state update</text>
+  <text x="460" y="604" class="field">association FK + source + observed_at</text>
+  <rect x="875" y="510" width="205" height="105" rx="8" class="box" />
+  <text x="895" y="540" class="title">point_transactions</text>
+  <text x="895" y="570" class="field">frozen finalization</text>
+  <text x="895" y="594" class="field">history + 10/0 points</text>
+  <path d="M 355 560 L 440 570" class="edge" />
+  <path d="M 355 570 C 530 470 760 470 875 420" class="edge dashed" />
+  <path d="M 800 455 C 840 490 850 530 875 555" class="edge" />
+  <path d="M 355 562 C 650 655 800 640 875 590" class="edge" />
+  <text x="370" y="542" class="note">confirmed for original poll</text>
+  <text x="520" y="648" class="note">scoring reads frozen evidence; closure delivery does not gate settlement</text>
+</svg>
