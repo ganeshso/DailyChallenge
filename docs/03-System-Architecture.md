@@ -1,5 +1,9 @@
 # System Architecture
 
+## DC-77 proposed lifecycle design
+
+Timed answer finalization and explanation lifecycle are design-only and remain **Proposed** in [ADR-013](decisions/ADR-013-participation-answer-finalization-and-explanations.md). Existing inbound response processing and outbox are implemented; immutable finalization, finalized-participation messaging, and explanation handoffs are future work. Manual one-shot processing is proposed with no scheduler or exact five-minute delivery promise. DC-70 remains the pre-pilot live gate.
+
 ## Architectural style
 
 Use a modular monolith with a separately deployed web frontend and API. Do not split business capabilities into microservices for the POC.

@@ -1,5 +1,11 @@
 # API Documentation
 
+## DC-77 API impact
+
+DC-77 adds no route. Future staff configuration schemas are described in [Proposed ADR-013](decisions/ADR-013-participation-answer-finalization-and-explanations.md) and must enforce stored-role and group-ownership checks. Future manual lifecycle processing is an operator command, not a public API. No student or webhook response may reveal correctness, frozen selections, explanation content, or raw inbox/outbox evidence.
+
+The existing challenge API paragraph below documents the currently implemented same-local-day deadline validation. That behavior remains in place until a later accepted design is implemented; for new lifecycle-policy challenges, ADR-013 proposes replacing it with a frozen duration from actual publication.
+
 ## Telegram group mappings (DC-60)
 
 - `GET /api/v1/groups/{group_id}/telegram-mapping`: Admins may read any mapping; Teachers may read only an owned group's mapping. Missing groups/mappings follow the group API's 404 behavior.

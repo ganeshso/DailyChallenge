@@ -1,5 +1,9 @@
 # Security Design
 
+## DC-77 proposed safeguards
+
+Future settings use verified Supabase identity, active stored Admin/Teacher roles, and group ownership checks; publication freezes server-validated settings. Finalization blocks on relevant unresolved receipts, proofs, or ordering ambiguity, and equality at cutoff is late. Student-facing APIs do not expose correctness, final selected answers, private explanation content, or raw inbox/outbox evidence. Private delivery requires the original verified student/bot identity and a fresh revocation check; no username route or group fallback. Group encouragement cannot disclose the answer, revealing hint, or solution. Confirmed original provider poll closure is required for the final group explanation. See [Proposed ADR-013](decisions/ADR-013-participation-answer-finalization-and-explanations.md); no implementation or external interaction is part of DC-77.
+
 ## Question bank and answer-key integrity
 
 Questions and answer options are API-owned tables with RLS enabled and direct `PUBLIC`, `anon`, and `authenticated` privileges revoked. Question author, topic, and academic-class references use restrictive foreign keys. Published question content and IDs are immutable; archival preserves the historical question and its valid answer set. The option trigger locks the parent question and rejects insert, update, or delete after publication or archival. A partial unique index permits at most one correct answer; deferred constraints require at least two options and exactly one correct option before an in-review, published, or archived question transaction commits. Student response schemas must omit correctness and explanation fields; authorized staff schemas use explicit allowlists.

@@ -1,5 +1,11 @@
 # Messaging Abstraction
 
+## DC-77 proposed explanation intents
+
+Proposed ADR-013 reuses the existing provider protocol and transactional outbox for non-revealing group encouragement, private explanation after durably finalized incorrect outcome, and complete group explanation after confirmed original-poll closure. Domain services decide content eligibility before dispatch; provider-neutral payloads carry logical references and approved text only. Private dispatch rechecks the original verified student and bot identity immediately before provider I/O; no username routing or group fallback. Existing bounded retry and unknown-outcome reconciliation rules apply. No provider interface change is implemented in DC-77.
+
+The earlier inbound proposal below that counts current `answered` responses describes the legacy DC-64–69 policy and implementation. For the future lifecycle, finalized `answered` outcomes supersede it; threshold encouragement and final group explanation are separate intents. Both policies remain distinct from transport delivery state.
+
 ## Provider boundary
 
 DC-56 implements `app.modules.messaging.provider.MessagingProvider`, a provider-neutral asynchronous `Protocol` with `publish_poll`, `close_poll`, `send_group_message`, and `send_private_message`. Each accepts a validated Pydantic request contract and returns a typed result. The requests use logical challenge, group, question, option, and student UUIDs, while provider poll/message references are opaque strings. No provider registry or production provider is configured by this story.

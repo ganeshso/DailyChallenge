@@ -1,5 +1,52 @@
 # Core Domain Database ERD
 
+## DC-77 proposed participation and finalization design
+
+This overlay is **proposed and not implemented**. It shows the additive policy snapshot and one terminal outcome per eligible participant. Existing response history and provider-neutral outbox are reused. See [ADR-013](decisions/ADR-013-participation-answer-finalization-and-explanations.md) for cardinality constraints and lifecycle semantics.
+
+![Proposed DC-77 participation and answer finalization ERD](images/dc77-participation-finalization-erd.svg)
+
+```mermaid
+erDiagram
+    CHALLENGES ||--o{ CHALLENGE_PARTICIPANTS : snapshots
+    CHALLENGE_PARTICIPANTS ||--o| CHALLENGE_RESPONSE_FINALIZATIONS : finalizes
+    CHALLENGE_RESPONSE_HISTORY o|--o| CHALLENGE_RESPONSE_FINALIZATIONS : evidence_for
+    CHALLENGES ||--o{ MESSAGE_OUTBOX : creates_intents
+    CHALLENGES {
+        uuid id PK
+        smallint poll_duration_minutes
+        smallint answer_revision_minutes
+        smallint participation_threshold_percent
+        text lifecycle_policy_version
+    }
+    CHALLENGE_PARTICIPANTS {
+        uuid challenge_id PK,FK
+        uuid student_id PK,FK
+    }
+    CHALLENGE_RESPONSE_FINALIZATIONS {
+        uuid challenge_id PK,FK
+        uuid student_id PK,FK
+        timestamptz first_valid_received_at
+        timestamptz revision_deadline_at
+        text outcome
+        uuid final_response_history_id FK
+        timestamptz finalized_at
+        text lifecycle_policy_version
+    }
+    CHALLENGE_RESPONSE_HISTORY {
+        uuid id PK
+        uuid challenge_id FK
+        uuid student_id FK
+        timestamptz received_at
+    }
+    MESSAGE_OUTBOX {
+        uuid id PK
+        uuid challenge_id FK
+        text event_type
+        text idempotency_key UK
+    }
+```
+
 This diagram shows implemented application tables, including DC-53 challenges, DC-55 participant snapshots, the DC-57 outbox, the DC-60 Telegram group mapping, the DC-65 inbound inbox, DC-66 identities, and the DC-67 original poll association. `CHALLENGES` is implemented in revision `0007_challenges`; `CHALLENGE_PARTICIPANTS` in `0008_challenge_participants`; `MESSAGE_OUTBOX` in `0009_message_outbox` with provider-reference checks in `0010_outbox_refs`; `TELEGRAM_GROUP_MAPPINGS` in `0011_telegram_group_mappings`; `MESSAGING_INBOUND_UPDATES` in `0012_messaging_inbound_updates`; `STUDENT_EXTERNAL_IDENTITIES` and `STUDENT_IDENTITY_LINK_REQUESTS` in `0013_student_identity_linking` with one-way lifecycle guards in `0014_identity_lifecycle`; `PROVIDER_POLL_ASSOCIATIONS` in `0015_provider_poll_associations`. `auth_users` represents the externally managed Supabase `auth.users` table. Column types and constraints are detailed in [Database Design](04-Database-Design.md).
 
 ```mermaid

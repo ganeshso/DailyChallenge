@@ -1,5 +1,11 @@
 # Database Design
 
+## DC-77 proposed additive schema
+
+See [Proposed ADR-013](decisions/ADR-013-participation-answer-finalization-and-explanations.md) for the complete schema proposal: frozen per-challenge timing/threshold policy plus one immutable terminal finalization per eligible participant, reusing existing response history and outbox. This is not implemented and has no migration. Legacy published challenges are not backfilled.
+
+Database sections below that describe a same-local-day cutoff or participation from mutable current responses document the existing DC-53/55/68 implementation or the older policy. ADR-013 supersedes those assumptions for the future lifecycle design only; no current route or database behavior is changed by DC-77.
+
 ## Scope and status
 
 This document distinguishes implemented core tables from proposed designs. DC-34 covered the original design only. DC-42 implements profiles and separate role assignments; DC-44 implements academic classes and students in revision `0003_students_and_classes`; DC-46 implements learning groups and memberships in revision `0004_groups_and_memberships`; DC-48 implements subjects, topics, and grade applicability in revision `0005_subjects_and_topics`; DC-50 implements questions and options in revision `0006_questions_and_options`; DC-53 implements `challenges` in revision `0007_challenges`; DC-55 implements `challenge_participants` in revision `0008_challenge_participants`; DC-57 implements `message_outbox` in revision `0009_message_outbox`, with reference integrity strengthened by revision `0010_outbox_refs`. Future database changes require reviewed Alembic migrations based on the shared SQLAlchemy 2.x `app.db.Base` and explicit `app.db.model_registry` convention. The original empty baseline remains unchanged.

@@ -1,5 +1,7 @@
 # ADR-011: Secure Inbound Responses and Student Identity Linking
 
+**DC-77 status note:** This accepted ADR continues to describe implemented DC-65–69 receipt/current-response behavior. Its earlier current-response participation wording is historical and superseded for the future timed lifecycle by approved product decisions and proposed technical design in [ADR-013](ADR-013-participation-answer-finalization-and-explanations.md). No DC-77 implementation changes current behavior.
+
 - Status: **Accepted** — design and POC policies approved; DC-65 through DC-68 implement inbound response handling, identity linking, persistence, and evaluation; DC-69 automated validation is complete, including guarded separate-process duplicate replay. Live inbound validation has not been performed and is a mandatory DC-70 pre-pilot gate, deferred with product-owner approval on 2026-12-28.
 - Date: 2026-12-24
 - Depends on: [ADR-002](ADR-002-messaging-abstraction.md), [ADR-005](ADR-005-core-domain-data-model.md), [ADR-006](ADR-006-profile-role-assignments.md), [ADR-008](ADR-008-postgresql-integration-tests.md), [ADR-009](ADR-009-challenge-lifecycle-and-outbox.md), [ADR-010](ADR-010-telegram-integration-and-external-identity-mapping.md)
@@ -129,6 +131,12 @@ Telegram exposes non-anonymous voter selections to group members, so disclose th
 - DC-69 adds guarded end-to-end regression coverage for private proof receipt/consumption, mocked poll publication and association, answer changes, withdrawal, duplicate delivery, and stale ordering. A separate OS process validates the pinned dedicated local database, replays a terminal receipt through the existing inbound dispatch entry point, and verifies that response, correctness, history, timestamps, and terminal inbox state are unchanged. Committed synthetic fixtures are retained because response history is append-only. This does not alter the accepted transaction, authorization, provider, or retention design. Live inbound validation has not been performed. The product owner approved deferral to DC-70, a mandatory live validation gate before the student pilot; follow its prerequisites in [Telegram Integration](../08-Telegram-Integration.md#dc-69-automated-validation-and-dc-70-live-gate).
 - Real Telegram webhook validation requires a public HTTPS endpoint and approved setWebhook operation; neither is performed in DC-64. No public tunnel is proposed for local validation.
 - Database-only inbound processing is safely repeatable; ambiguous outbound delivery remains governed by ADR-009 and operator reconciliation.
+
+## DC-77 proposed finalization and explanation lifecycle
+
+The older statement above that threshold evaluation uses mutable current `answered` responses is superseded for the future participation lifecycle by **Proposed ADR-013**: count only distinct finalized answered outcomes from the publication snapshot. Receipt samples and confirmed provider sequence remain the evidence for deciding whether an answer is timely and final. A timely receipt whose processing is delayed remains eligible; unresolved relevant inbox, identity-proof, or sequence evidence blocks finalization and settlement. An empty retraction is an ordered event and can yield a withdrawn outcome, but does not restart a revision timer. Equality with the revision deadline or effective challenge cutoff is excluded.
+
+The existing per-account sequence lock and student → identity → group → question → challenge → response progression remains the basis for future finalization transactions. Any lock extension must be reviewed against that order. The proposed immutable finalization row and explanation intents are not implemented by DC-65–69; no student API or webhook response may expose them. Private explanations are proposed only after incorrect finalization and require rechecking the original verified student/bot identity before dispatch. Provider closure is separate from database closure. See [ADR-013](ADR-013-participation-answer-finalization-and-explanations.md).
 
 ## Official Telegram API sources reviewed
 
