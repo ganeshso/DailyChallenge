@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- DC-83 review follow-up applies DC-73 inbound evidence relevance during finalization, verifies processed response inbox tombstones against immutable histories after payload clearance, and revalidates complete history/identity/association evidence plus anchor, deadline, terminal sequence, and outcome before frozen settlement. Finalization rows remain immutable; unrelated poll evidence does not block. Adds focused guarded PostgreSQL regressions.
 - DC-83 adds revision-window finalization from immutable receipt time, records validated stale-sequence evidence, and stores append-only terminal outcomes in revision `0021_response_finalization`. The existing manual inbound processor finalizes only when relevant evidence is complete; settlement scores frozen history for `participation-v1`, while legacy scoring and badge eligibility remain unchanged. Adds guarded PostgreSQL coverage and updates ADR-013, architecture, database/ERD, API, messaging, Telegram, security, and backend setup documentation. No scheduler, worker, provider call, or new dependency.
 - DC-78: add validated challenge lifecycle settings, immutable publication snapshots, and Telegram-aligned poll deadlines with legacy compatibility.
 

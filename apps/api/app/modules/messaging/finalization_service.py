@@ -3,7 +3,7 @@
 from datetime import datetime, timedelta
 from uuid import UUID
 
-from sqlalchemy import func, or_, select
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session, sessionmaker
 
 from app.modules.challenges.models import Challenge, ChallengeParticipant
@@ -35,7 +35,6 @@ SEQUENCE_AMBIGUITY_CODES = (
     "sequence_boundary_ambiguous",
     "sequence_boundary_unresolved",
 )
-VALIDATED_RESPONSE_CODES = frozenset({"poll_response_accepted", "poll_response_stale"})
 
 
 def finalize_due_response_evidence(
@@ -263,30 +262,78 @@ def _has_unresolved_evidence(
             MessagingInboundUpdate.event_kind == "poll_answer",
             MessagingInboundUpdate.received_at >= challenge.published_at,
             MessagingInboundUpdate.received_at < evidence_limit,
-            or_(
-                MessagingInboundUpdate.provider_poll_association_id == association.id,
-                MessagingInboundUpdate.normalized_payload["poll_id"].as_string()
-                == association.provider_poll_id,
-            ),
         )
         .order_by(MessagingInboundUpdate.received_at, MessagingInboundUpdate.id)
     ).all()
     for row in inbox_rows:
         payload = row.normalized_payload
-        if not isinstance(payload, dict):
-            if row.status in {"pending", "processing", "quarantined"}:
+        poll_id = payload.get("poll_id") if isinstance(payload, dict) else None
+        history_rows = session.scalars(
+            select(ChallengeResponseHistory).where(
+                ChallengeResponseHistory.inbound_update_id == row.id
+            )
+        ).all()
+
+        # Match DC-73's relevance rules: a known different poll is unrelated;
+        # a missing poll reference remains potentially relevant unless history
+        # proves which immutable association received it.
+        if row.provider_poll_association_id == association.id:
+            if isinstance(poll_id, str) and poll_id != association.provider_poll_id:
+                return True
+        elif row.provider_poll_association_id is not None:
+            if poll_id == association.provider_poll_id:
                 return True
             continue
-        poll_id = payload.get("poll_id")
-        if row.provider_poll_association_id not in (None, association.id):
-            return True
-        if poll_id is not None and poll_id != association.provider_poll_id:
-            return True
-        provider_user_id = payload.get("provider_user_id")
+        elif isinstance(poll_id, str) and poll_id:
+            if poll_id != association.provider_poll_id:
+                continue
+        elif history_rows:
+            if len(history_rows) != 1:
+                return True
+            history = history_rows[0]
+            if history.provider_poll_association_id != association.id:
+                continue
+        elif (
+            row.status == "rejected"
+            and row.last_error_code in DEFINITIVE_POLL_REJECTIONS
+        ):
+            continue
+
+        if history_rows:
+            if len(history_rows) != 1:
+                return True
+            history = history_rows[0]
+            if history.provider_poll_association_id != association.id:
+                return True
+            if history.challenge_id != challenge.id:
+                return True
+            if history.student_id != student_id:
+                continue
+            expected_error = (
+                "poll_response_accepted"
+                if history.acceptance_disposition == "applied_current"
+                else "poll_response_stale"
+            )
+            if (
+                row.status != "processed"
+                or row.last_error_code != expected_error
+                or history.received_at != row.received_at
+                or history.sequence_epoch != row.sequence_epoch
+                or history.provider_sequence != row.provider_sequence
+            ):
+                return True
+            continue
+
+        if (
+            row.status == "rejected"
+            and row.last_error_code in DEFINITIVE_POLL_REJECTIONS
+        ):
+            continue
+        provider_user_id = (
+            payload.get("provider_user_id") if isinstance(payload, dict) else None
+        )
         if not isinstance(provider_user_id, str):
-            if row.status in {"pending", "processing", "quarantined"}:
-                return True
-            continue
+            return True
         valid_for_student = provider_user_id in provider_user_ids and any(
             identity.provider_user_id == provider_user_id
             and identity.verified_at < row.received_at
@@ -308,21 +355,6 @@ def _has_unresolved_evidence(
             and row.last_error_code not in DEFINITIVE_POLL_REJECTIONS
         ):
             return True
-        if (
-            row.status == "processed"
-            and row.last_error_code in VALIDATED_RESPONSE_CODES
-        ):
-            history_exists = session.scalar(
-                select(ChallengeResponseHistory.id).where(
-                    ChallengeResponseHistory.inbound_update_id == row.id,
-                    ChallengeResponseHistory.challenge_id == challenge.id,
-                    ChallengeResponseHistory.student_id == student_id,
-                    ChallengeResponseHistory.provider_poll_association_id
-                    == association.id,
-                )
-            )
-            if history_exists is None:
-                return True
-        elif row.status == "processed":
+        if row.status == "processed":
             return True
     return False

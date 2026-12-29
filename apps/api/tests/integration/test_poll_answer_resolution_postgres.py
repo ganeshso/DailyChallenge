@@ -10,6 +10,7 @@ from threading import Event, get_ident
 from uuid import UUID, uuid4
 
 import pytest
+from fastapi import HTTPException
 from pydantic import SecretStr
 from sqlalchemy import Engine, event, func, select, text
 from sqlalchemy.exc import DBAPIError
@@ -1328,6 +1329,190 @@ def test_finalization_caps_revision_at_challenge_cutoff_and_records_unanswered(
     assert unanswered.first_valid_received_at is None
     assert unanswered.revision_deadline_at is None
     assert unanswered.final_response_history_id is None
+
+
+def test_finalization_uses_dc73_relevance_and_requires_cleared_payload_history(
+    integration_session: Session, profile_identity: UUID
+) -> None:
+    now = integration_session.scalar(select(func.clock_timestamp()))
+    publication_at = now - timedelta(minutes=20)
+    bot_id = 8_000_000_000 + uuid4().int % 900_000_000
+    challenge, _identity, inbox, _first_option, _second_option = _make_scenario(
+        integration_session,
+        profile_identity,
+        lifecycle_policy_version="participation-v1",
+        account_id=str(bot_id),
+        bot_id=bot_id,
+        publication_at=publication_at,
+        receipt_at=publication_at + timedelta(minutes=1),
+        identity_verified_at=publication_at - timedelta(minutes=1),
+    )
+    payload_template = dict(inbox.normalized_payload)
+    assert _process(integration_session, inbox).disposition == "accepted"
+
+    sessions = sessionmaker(
+        bind=integration_session.connection(),
+        class_=Session,
+        expire_on_commit=False,
+        join_transaction_mode="create_savepoint",
+    )
+    missing_history = _add_poll_answer(
+        integration_session,
+        inbox,
+        payload_template=payload_template,
+        sequence=78,
+        option_ids=[1],
+        persistent_ids=["stable-second"],
+        receipt_at=publication_at + timedelta(minutes=3),
+    )
+    missing_history.provider_poll_association_id = inbox.provider_poll_association_id
+    integration_session.flush()
+    missing_history.normalized_payload = None
+    missing_history.status = "processed"
+    missing_history.claimed_at = None
+    missing_history.lease_expires_at = None
+    missing_history.claim_token = None
+    missing_history.processed_at = now
+    missing_history.last_error_code = "poll_response_accepted"
+
+    unrelated_payload = dict(payload_template)
+    unrelated_payload["poll_id"] = "different-original-poll"
+    unrelated = _add_poll_answer(
+        integration_session,
+        inbox,
+        payload_template=unrelated_payload,
+        sequence=79,
+        option_ids=[0],
+        persistent_ids=["stable-first"],
+        receipt_at=publication_at + timedelta(minutes=4),
+    )
+    unrelated.status = "pending"
+    unrelated.claimed_at = None
+    unrelated.lease_expires_at = None
+    unrelated.claim_token = None
+    unrelated.processed_at = None
+    integration_session.flush()
+
+    assert (
+        finalize_due_response_evidence(
+            sessions, provider_account_id=inbox.provider_account_id
+        )
+        == 0
+    )
+    missing_history.status = "rejected"
+    missing_history.last_error_code = "poll_event_invalid"
+    integration_session.flush()
+    assert (
+        finalize_due_response_evidence(
+            sessions, provider_account_id=inbox.provider_account_id
+        )
+        == 1
+    )
+
+
+def test_settlement_rechecks_complete_immutable_history_before_scoring(
+    integration_session: Session, profile_identity: UUID
+) -> None:
+    from app.modules.scoring.services import settle_challenge
+    from tests.integration.test_challenge_scoring_service_postgres import _teacher
+
+    now = integration_session.scalar(select(func.clock_timestamp()))
+    publication_at = now - timedelta(minutes=20)
+    bot_id = 8_000_000_000 + uuid4().int % 900_000_000
+    challenge, identity, inbox, _first_option, second_option = _make_scenario(
+        integration_session,
+        profile_identity,
+        lifecycle_policy_version="participation-v1",
+        account_id=str(bot_id),
+        bot_id=bot_id,
+        publication_at=publication_at,
+        receipt_at=publication_at + timedelta(minutes=1),
+        identity_verified_at=publication_at - timedelta(minutes=1),
+    )
+    assert identity is not None
+    payload_template = dict(inbox.normalized_payload)
+    assert _process(integration_session, inbox).disposition == "accepted"
+    integration_session.flush()
+    sessions = sessionmaker(
+        bind=integration_session.connection(),
+        class_=Session,
+        expire_on_commit=False,
+        join_transaction_mode="create_savepoint",
+    )
+    assert (
+        finalize_due_response_evidence(
+            sessions, provider_account_id=inbox.provider_account_id
+        )
+        == 1
+    )
+    finalization = integration_session.scalar(
+        select(ChallengeResponseFinalization).where(
+            ChallengeResponseFinalization.challenge_id == challenge.id
+        )
+    )
+    response = integration_session.scalar(
+        select(ChallengeResponse).where(ChallengeResponse.challenge_id == challenge.id)
+    )
+    assert finalization is not None and response is not None
+    association_id = inbox.provider_poll_association_id
+    assert association_id is not None
+
+    late_inbox = MessagingInboundUpdate(
+        provider="telegram",
+        provider_account_id=inbox.provider_account_id,
+        provider_update_id=f"dc83-late-history-{uuid4()}",
+        provider_sequence=99,
+        sequence_epoch=0,
+        event_kind="poll_answer",
+        provider_poll_association_id=None,
+        normalized_payload=payload_template,
+        status="processing",
+        attempt_count=1,
+        received_at=publication_at + timedelta(minutes=4),
+        available_at=publication_at + timedelta(minutes=4),
+        claimed_at=now,
+        lease_expires_at=now + timedelta(minutes=5),
+        claim_token=uuid4(),
+    )
+    integration_session.add(late_inbox)
+    integration_session.flush()
+    late_inbox.provider_poll_association_id = association_id
+    integration_session.flush()
+    late_inbox.status = "processed"
+    late_inbox.claimed_at = None
+    late_inbox.lease_expires_at = None
+    late_inbox.claim_token = None
+    late_inbox.processed_at = now
+    late_inbox.normalized_payload = None
+    late_inbox.last_error_code = "poll_response_stale"
+    integration_session.flush()
+    integration_session.add(
+        ChallengeResponseHistory(
+            challenge_response_id=response.id,
+            challenge_id=challenge.id,
+            student_id=response.student_id,
+            inbound_update_id=late_inbox.id,
+            external_identity_id=identity.id,
+            provider_poll_association_id=association_id,
+            action="answered",
+            acceptance_disposition="stale_sequence",
+            selected_option_index=1,
+            selected_question_option_id=second_option,
+            sequence_epoch=0,
+            provider_sequence=99,
+            received_at=late_inbox.received_at,
+        )
+    )
+    integration_session.execute(
+        text("SET CONSTRAINTS trg_challenge_participants_sealed IMMEDIATE")
+    )
+    challenge.status = "closed"
+    challenge.closed_at = publication_at + timedelta(minutes=30)
+    integration_session.flush()
+
+    with pytest.raises(HTTPException) as exc_info:
+        settle_challenge(integration_session, _teacher(profile_identity), challenge.id)
+    assert exc_info.value.status_code == 409
 
 
 def test_provider_poll_association_is_private_and_uniquely_indexed(
