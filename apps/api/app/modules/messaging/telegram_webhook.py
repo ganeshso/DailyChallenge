@@ -158,12 +158,14 @@ def normalize_telegram_update(
     update: dict[str, Any], settings: Settings
 ) -> NormalizedInboundUpdate | None:
     """Return a minimal supported event; unsupported/malformed events return None."""
-    if set(update) - {"update_id", "poll_answer", "message"}:
+    if set(update) - {"update_id", "poll_answer", "message", "poll"}:
         return None
     update_id = update.get("update_id")
     if type(update_id) is not int or not 0 <= update_id <= _TELEGRAM_USER_ID_MAX:
         return None
-    event_fields = [name for name in ("poll_answer", "message") if name in update]
+    event_fields = [
+        name for name in ("poll_answer", "message", "poll") if name in update
+    ]
     if len(event_fields) != 1:
         return None
     pepper = settings.telegram_link_token_pepper
@@ -185,6 +187,24 @@ def normalize_telegram_update(
         ).digest()
         return NormalizedInboundUpdate(
             update_key, update_id, "poll_answer", payload, rate_digest
+        )
+
+    if event_fields[0] == "poll":
+        poll_state = _normalize_poll_state(update["poll"])
+        if poll_state is None:
+            return None
+        poll_id, is_closed = poll_state
+        rate_digest = hmac.new(
+            key,
+            f"poll-state:v1:telegram:{bot_id}:{poll_id}".encode(),
+            hashlib.sha256,
+        ).digest()
+        return NormalizedInboundUpdate(
+            update_key,
+            update_id,
+            "poll_state",
+            {"poll_id": poll_id, "is_closed": is_closed},
+            rate_digest,
         )
 
     normalized_start = _normalize_private_start(update["message"])
@@ -244,6 +264,20 @@ def _normalize_poll_answer(value: object) -> tuple[int, dict[str, object]] | Non
         "option_ids": option_ids,
         "option_persistent_ids": persistent_ids,
     }
+
+
+def _normalize_poll_state(value: object) -> tuple[str, bool] | None:
+    """Keep only poll identity and closure state from Telegram's Poll object."""
+    if not isinstance(value, dict):
+        return None
+    poll_id = value.get("id")
+    is_closed = value.get("is_closed")
+    if (
+        not _valid_identifier(poll_id, max_length=_POLL_ID_MAX_LENGTH)
+        or type(is_closed) is not bool
+    ):
+        return None
+    return poll_id, is_closed
 
 
 def _valid_option_indexes(value: object) -> bool:

@@ -1,0 +1,115 @@
+"""Manual lifecycle closure driven by frozen participation and poll time."""
+
+from datetime import datetime
+
+from sqlalchemy import func, select
+from sqlalchemy.orm import Session, sessionmaker
+
+from app.modules.challenges.models import Challenge, ChallengeParticipant
+from app.modules.groups.models import LearningGroup
+from app.modules.messaging import repository as outbox_repository
+from app.modules.messaging.lifecycle_service import (
+    stage_final_group_explanation_if_ready,
+)
+from app.modules.messaging.models import (
+    ChallengeResponseFinalization,
+)
+
+
+def close_due_participation_challenges(
+    session_factory: sessionmaker[Session], *, limit: int = 500
+) -> int:
+    """Close expired or early-complete participation-v1 challenges manually."""
+    if not 1 <= limit <= 500:
+        raise ValueError("invalid_lifecycle_close_limit")
+    closed_count = 0
+    with session_factory() as session:
+        candidate_rows = session.execute(
+            select(Challenge.id, Challenge.learning_group_id)
+            .where(
+                Challenge.lifecycle_policy_version == "participation-v1",
+                Challenge.status == "published",
+            )
+            .order_by(Challenge.learning_group_id, Challenge.id)
+            .limit(limit)
+        ).all()
+        if not candidate_rows:
+            return 0
+
+        group_ids = {group_id for _challenge_id, group_id in candidate_rows}
+        session.scalars(
+            select(LearningGroup)
+            .where(LearningGroup.id.in_(group_ids))
+            .order_by(LearningGroup.id)
+            .with_for_update()
+        ).all()
+        challenge_rows = session.scalars(
+            select(Challenge)
+            .where(
+                Challenge.id.in_([challenge_id for challenge_id, _ in candidate_rows]),
+                Challenge.lifecycle_policy_version == "participation-v1",
+                Challenge.status == "published",
+            )
+            .order_by(Challenge.learning_group_id, Challenge.id)
+            .execution_options(populate_existing=True)
+            .with_for_update(skip_locked=True)
+        ).all()
+        now = session.scalar(select(func.clock_timestamp()))
+        for challenge in challenge_rows:
+            answered_count = session.scalar(
+                select(
+                    func.count(func.distinct(ChallengeResponseFinalization.student_id))
+                )
+                .join(
+                    ChallengeParticipant,
+                    (
+                        ChallengeParticipant.challenge_id
+                        == ChallengeResponseFinalization.challenge_id
+                    )
+                    & (
+                        ChallengeParticipant.student_id
+                        == ChallengeResponseFinalization.student_id
+                    ),
+                )
+                .where(
+                    ChallengeResponseFinalization.challenge_id == challenge.id,
+                    ChallengeResponseFinalization.lifecycle_policy_version
+                    == "participation-v1",
+                    ChallengeResponseFinalization.outcome == "answered",
+                )
+            )
+            early_completion_reached = (
+                challenge.early_completion_required_count is not None
+                and answered_count >= challenge.early_completion_required_count
+            )
+            if now < challenge.closes_at and not early_completion_reached:
+                continue
+            close_published_challenge_in_session(session, challenge, closed_at=now)
+            closed_count += 1
+        session.commit()
+    return closed_count
+
+
+def close_published_challenge_in_session(
+    session: Session, challenge: Challenge, *, closed_at: datetime
+) -> bool:
+    """Apply the already-authorized lifecycle transition and handoff checks."""
+    if challenge.status != "published":
+        return False
+    challenge.status = "closed"
+    challenge.closed_at = closed_at
+    outbox_repository.suppress_pending_participation_encouragement(
+        session, challenge.id
+    )
+    outbox_repository.add_event(
+        session,
+        challenge_id=challenge.id,
+        event_type="challenge_closed",
+        idempotency_key=f"challenge-closed:{challenge.id}",
+        payload={
+            "challenge_id": str(challenge.id),
+            "learning_group_id": str(challenge.learning_group_id),
+        },
+    )
+    stage_final_group_explanation_if_ready(session, challenge)
+    return True

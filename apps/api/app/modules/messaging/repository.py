@@ -16,9 +16,11 @@ def add_event(
     event_type: str,
     idempotency_key: str,
     payload: dict[str, object],
+    provider_poll_association_id: UUID | None = None,
 ) -> MessageOutbox:
     event = MessageOutbox(
         challenge_id=challenge_id,
+        provider_poll_association_id=provider_poll_association_id,
         event_type=event_type,
         idempotency_key=idempotency_key,
         payload=payload,
@@ -45,8 +47,10 @@ def due_event_statement(
         .where(
             MessageOutbox.delivery_status == "pending",
             MessageOutbox.available_at <= datetime.now(UTC),
-            # DC-79 persists this intent; DC-81 owns provider delivery.
-            MessageOutbox.event_type != "participation_threshold_reached",
+            # DC-81 owns both staged group-message event deliveries.
+            MessageOutbox.event_type.not_in(
+                ("participation_threshold_reached", "final_group_explanation")
+            ),
             ((MessageOutbox.event_type != "challenge_closed") | publication_ready),
         )
         .order_by(MessageOutbox.created_at, MessageOutbox.id)

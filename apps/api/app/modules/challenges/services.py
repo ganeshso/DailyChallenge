@@ -10,6 +10,9 @@ from sqlalchemy.exc import DBAPIError, IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from app.modules.challenges import repository
+from app.modules.challenges.lifecycle_service import (
+    close_published_challenge_in_session,
+)
 from app.modules.challenges.models import Challenge, ChallengeParticipant
 from app.modules.challenges.schemas import (
     DEFAULT_LIFECYCLE_SETTINGS,
@@ -426,21 +429,8 @@ def close_challenge(
             return _response(challenge)
         if challenge.status != "published":
             raise HTTPException(409, "Only published challenges can be closed.")
-        closed_at = datetime.now(UTC)
-        challenge.status = "closed"
-        challenge.closed_at = closed_at
-        outbox_repository.suppress_pending_participation_encouragement(
-            session, challenge.id
-        )
-        outbox_repository.add_event(
-            session,
-            challenge_id=challenge.id,
-            event_type="challenge_closed",
-            idempotency_key=f"challenge-closed:{challenge.id}",
-            payload={
-                "challenge_id": str(challenge.id),
-                "learning_group_id": str(source_group_id),
-            },
+        close_published_challenge_in_session(
+            session, challenge, closed_at=datetime.now(UTC)
         )
         session.commit()
         session.refresh(challenge)

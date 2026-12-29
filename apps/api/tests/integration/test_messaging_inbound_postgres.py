@@ -62,7 +62,7 @@ def test_inbox_security_and_transactional_deduplication(
     revision = integration_session.scalar(
         text("SELECT version_num FROM alembic_version")
     )
-    assert revision == "0022_participation_encouragement"
+    assert revision == "0023_final_group_explanation_handoff"
     assert (
         integration_session.scalar(
             text(

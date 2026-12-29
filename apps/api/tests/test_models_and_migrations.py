@@ -70,7 +70,7 @@ def test_alembic_configuration_has_no_database_url() -> None:
     baseline = script.get_revision("0001_empty_baseline")
     assert baseline is not None
     assert baseline.down_revision is None
-    assert script.get_heads() == ["0022_participation_encouragement"]
+    assert script.get_heads() == ["0023_final_group_explanation_handoff"]
     assert script.get_revision("0002_user_profiles").down_revision == baseline.revision
     assert (
         script.get_revision("0003_students_and_classes").down_revision
@@ -134,6 +134,7 @@ def test_message_outbox_model_has_approved_identity_and_delivery_fields() -> Non
     assert set(table.c.keys()) == {
         "id",
         "challenge_id",
+        "provider_poll_association_id",
         "event_type",
         "idempotency_key",
         "payload",
@@ -445,8 +446,8 @@ def test_offline_upgrade_and_downgrade_use_application_settings(
         assert "trg_badges_immutable" in upgrade_sql
         assert "trg_student_badges_immutable" in upgrade_sql
         assert "Approved badge definition mismatch" in upgrade_sql
-        assert upgrade_sql.count("ENABLE ROW LEVEL SECURITY") == 26
-        assert upgrade_sql.count("FROM PUBLIC, anon, authenticated") == 17
+        assert upgrade_sql.count("ENABLE ROW LEVEL SECURITY") == 27
+        assert upgrade_sql.count("FROM PUBLIC, anon, authenticated") == 18
         assert "FROM PUBLIC, anon, authenticated" in upgrade_sql
         assert "CREATE TABLE auth." not in upgrade_sql
         assert "DROP TABLE auth." not in upgrade_sql

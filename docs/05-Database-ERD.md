@@ -1,10 +1,10 @@
 # Core Domain Database ERD
 
-DC-78 implements lifecycle settings and frozen participant/required-count columns on `challenges`. DC-83 implements `challenge_response_finalizations` and the history acceptance disposition; the remaining messaging and provider-closure overlay below is still proposed.
+DC-78 implements lifecycle settings and frozen participant/required-count columns on `challenges`. DC-83 implements `challenge_response_finalizations` and the history acceptance disposition. DC-80 implements original-poll closure evidence and the final group explanation outbox handoff; provider delivery remains DC-81.
 
 ## DC-77 proposed participation and finalization design
 
-This overlay combines implemented DC-78/DC-83 data with accepted future DC-79/80/81/82/84 design. `CHALLENGE_RESPONSE_FINALIZATIONS` and `CHALLENGE_RESPONSE_HISTORY.acceptance_disposition` are implemented by revision `0021_response_finalization`. Explanation outbox fields and provider-closure evidence remain proposed. See [ADR-013](decisions/ADR-013-participation-answer-finalization-and-explanations.md) for exact checks, cardinality, and lifecycle semantics.
+This overlay combines implemented DC-78/DC-83 data with accepted DC-79/DC-80 behavior and future DC-81/82/84 design. Revision `0021_response_finalization` implements terminal response evidence. Revision `0023_final_group_explanation_handoff` implements `provider_poll_closure_evidence` and pins a single final explanation outbox row to the original provider poll association. See [ADR-013](decisions/ADR-013-participation-answer-finalization-and-explanations.md) for exact checks, cardinality, and lifecycle semantics.
 
 ![Proposed DC-77 participation and answer finalization ERD](images/dc77-participation-finalization-erd.svg)
 
@@ -16,6 +16,7 @@ erDiagram
     CHALLENGES ||--o{ MESSAGE_OUTBOX : creates_intents
     PROVIDER_POLL_ASSOCIATIONS ||--o{ PROVIDER_POLL_CLOSURE_EVIDENCE : confirms
     PROVIDER_POLL_ASSOCIATIONS o|--o{ MESSAGE_OUTBOX : pins_destination
+    PROVIDER_POLL_CLOSURE_EVIDENCE ||--o{ MESSAGE_OUTBOX : gates_final_explanation
     CHALLENGE_RESPONSE_FINALIZATIONS o|--o| MESSAGE_OUTBOX : private_intent
     CHALLENGE_RESPONSE_FINALIZATIONS o|--o| POINT_TRANSACTIONS : settled_from
     CHALLENGE_SCORE_SETTLEMENTS ||--|{ POINT_TRANSACTIONS : writes
@@ -53,6 +54,7 @@ erDiagram
     }
     PROVIDER_POLL_CLOSURE_EVIDENCE {
         uuid id PK
+        uuid challenge_id FK
         uuid provider_poll_association_id FK
         text evidence_source
         uuid inbound_update_id FK
@@ -91,7 +93,7 @@ erDiagram
     }
 ```
 
-This diagram shows implemented application tables, including DC-53 challenges, DC-55 participant snapshots, the DC-57 outbox, the DC-60 Telegram group mapping, the DC-65 inbound inbox, DC-66 identities, the DC-67 original poll association, DC-68 response history, and DC-83 finalizations. `CHALLENGE_RESPONSE_FINALIZATIONS` and the response-history acceptance disposition are implemented in revision `0021_response_finalization`. Explanation and provider-closure overlay entities remain proposed. Other migration references are detailed in [Database Design](04-Database-Design.md).
+This diagram shows implemented application tables, including DC-53 challenges, DC-55 participant snapshots, the DC-57 outbox, the DC-60 Telegram group mapping, the DC-65 inbound inbox, DC-66 identities, the DC-67 original poll association, DC-68 response history, DC-83 finalizations, and DC-80 closure evidence and explanation handoff. Other migration references are detailed in [Database Design](04-Database-Design.md).
 
 ```mermaid
 erDiagram

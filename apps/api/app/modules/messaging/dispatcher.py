@@ -14,13 +14,22 @@ from app.modules.challenges.models import Challenge
 from app.modules.groups import repository as group_repository
 from app.modules.messaging.contracts import (
     ClosePollRequest,
+    ClosePollResult,
     GroupMessageRequest,
     MessageResult,
     PublishPollRequest,
     PublishPollResult,
 )
 from app.modules.messaging.errors import MessagingErrorCode, MessagingProviderError
-from app.modules.messaging.models import MessageOutbox, ProviderPollAssociation
+from app.modules.messaging.inbound_repository import acquire_provider_sequence_lock
+from app.modules.messaging.lifecycle_service import (
+    stage_final_group_explanation_if_ready,
+)
+from app.modules.messaging.models import (
+    MessageOutbox,
+    ProviderPollAssociation,
+    ProviderPollClosureEvidence,
+)
 from app.modules.messaging.provider import MessagingProvider
 from app.modules.messaging.providers.telegram import (
     TelegramDispatchContext,
@@ -171,7 +180,7 @@ def dispatch_telegram_outbox_events(
                 continue
             processed += 1
             try:
-                _run_provider(
+                close_result = _run_provider(
                     provider.close_poll(  # type: ignore[attr-defined]
                         ClosePollRequest(
                             challenge_id=claimed.challenge_id,
@@ -183,7 +192,7 @@ def dispatch_telegram_outbox_events(
             except MessagingProviderError as error:
                 _record_failure(session_factory, claimed.id, error)
             else:
-                _record_success(session_factory, claimed.id, None)
+                _record_success(session_factory, claimed.id, close_result)
 
     remaining = limit - processed
     if remaining > 0:
@@ -470,13 +479,12 @@ def _deliver(
     provider: MessagingProvider,
     operation: str,
     request: PublishPollRequest | GroupMessageRequest | ClosePollRequest,
-) -> PublishPollResult | MessageResult | None:
+) -> PublishPollResult | ClosePollResult | MessageResult:
     if operation == "publish_poll":
         return _run_provider(provider.publish_poll(request))  # type: ignore[arg-type]
     if operation == "send_group_message":
         return _run_provider(provider.send_group_message(request))  # type: ignore[arg-type]
-    _run_provider(provider.close_poll(request))  # type: ignore[arg-type]
-    return None
+    return _run_provider(provider.close_poll(request))  # type: ignore[arg-type,return-value]
 
 
 def _run_provider(awaitable: Any) -> Any:
@@ -493,8 +501,22 @@ def _run_provider(awaitable: Any) -> Any:
 def _record_success(
     session_factory: sessionmaker[Session],
     event_id: UUID,
-    result: PublishPollResult | MessageResult | None,
+    result: PublishPollResult | ClosePollResult | MessageResult,
 ) -> None:
+    if isinstance(result, ClosePollResult):
+        _record_poll_closure_success(session_factory, event_id, result)
+        return
+    with session_factory() as session:
+        event_type = session.scalar(
+            select(MessageOutbox.event_type).where(MessageOutbox.id == event_id)
+        )
+    if event_type == "challenge_closed":
+        _record_failure(
+            session_factory,
+            event_id,
+            MessagingProviderError(MessagingErrorCode.UNKNOWN_DELIVERY_OUTCOME),
+        )
+        return
     with session_factory.begin() as session:
         event = session.scalar(
             select(MessageOutbox)
@@ -507,6 +529,113 @@ def _record_success(
         if event is None:
             return
         _apply_success_in_session(session, event, result)
+
+
+def _record_poll_closure_success(
+    session_factory: sessionmaker[Session], event_id: UUID, result: ClosePollResult
+) -> None:
+    """Persist stopPoll confirmation with the original association atomically."""
+    with session_factory() as session:
+        challenge_id = session.scalar(
+            select(MessageOutbox.challenge_id).where(
+                MessageOutbox.id == event_id,
+                MessageOutbox.event_type == "challenge_closed",
+                MessageOutbox.delivery_status == "processing",
+            )
+        )
+        provider_details = session.execute(
+            select(
+                ProviderPollAssociation.provider,
+                ProviderPollAssociation.provider_account_id,
+            )
+            .join(
+                MessageOutbox,
+                MessageOutbox.id == ProviderPollAssociation.publication_outbox_id,
+            )
+            .where(
+                ProviderPollAssociation.challenge_id == challenge_id,
+                MessageOutbox.challenge_id == challenge_id,
+                MessageOutbox.event_type == "challenge_published",
+                MessageOutbox.delivery_status == "sent",
+                MessageOutbox.provider_reference == result.poll_reference,
+            )
+        ).first()
+    if challenge_id is None or provider_details is None or result.closed is not True:
+        _record_failure(
+            session_factory,
+            event_id,
+            MessagingProviderError(MessagingErrorCode.UNKNOWN_DELIVERY_OUTCOME),
+        )
+        return
+
+    with session_factory.begin() as session:
+        acquire_provider_sequence_lock(
+            session,
+            provider=provider_details.provider,
+            provider_account_id=provider_details.provider_account_id,
+        )
+        event_snapshot = session.execute(
+            select(MessageOutbox.challenge_id).where(
+                MessageOutbox.id == event_id,
+                MessageOutbox.event_type == "challenge_closed",
+                MessageOutbox.delivery_status == "processing",
+            )
+        ).first()
+        if event_snapshot is None:
+            return
+        challenge = session.scalar(
+            select(Challenge)
+            .where(Challenge.id == event_snapshot.challenge_id)
+            .execution_options(populate_existing=True)
+            .with_for_update()
+        )
+        event = session.scalar(
+            select(MessageOutbox)
+            .where(
+                MessageOutbox.id == event_id,
+                MessageOutbox.challenge_id == event_snapshot.challenge_id,
+                MessageOutbox.event_type == "challenge_closed",
+                MessageOutbox.delivery_status == "processing",
+            )
+            .with_for_update()
+        )
+        association = session.scalar(
+            select(ProviderPollAssociation)
+            .join(
+                MessageOutbox,
+                MessageOutbox.id == ProviderPollAssociation.publication_outbox_id,
+            )
+            .where(
+                ProviderPollAssociation.challenge_id == event_snapshot.challenge_id,
+                MessageOutbox.challenge_id == event_snapshot.challenge_id,
+                MessageOutbox.event_type == "challenge_published",
+                MessageOutbox.delivery_status == "sent",
+                MessageOutbox.provider_reference == result.poll_reference,
+            )
+        )
+        if event is None:
+            return
+        if challenge is None or association is None or result.closed is not True:
+            event.delivery_status = "failed"
+            event.claimed_at = None
+            event.sent_at = None
+            event.last_error = MessagingErrorCode.UNKNOWN_DELIVERY_OUTCOME.value
+            return
+        session.add(
+            ProviderPollClosureEvidence(
+                challenge_id=challenge.id,
+                provider_poll_association_id=association.id,
+                evidence_source="stop_poll_result",
+                close_outbox_id=event.id,
+            )
+        )
+        event.provider_reference = result.poll_reference
+        event.delivery_status = "sent"
+        event.claimed_at = None
+        event.sent_at = datetime.now(UTC)
+        event.last_error = None
+        session.flush()
+        stage_final_group_explanation_if_ready(session, challenge)
 
 
 def _apply_success_in_session(
@@ -547,6 +676,7 @@ def _apply_success_in_session(
                 ):
                     raise ValueError("publication_reference_mismatch")
             association = ProviderPollAssociation(
+                challenge_id=event.challenge_id,
                 publication_outbox_id=event.id,
                 provider=result.provider,
                 provider_account_id=result.provider_account_id,

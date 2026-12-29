@@ -1,13 +1,13 @@
 # ADR-013: Participation, Answer Finalization, and Explanation Lifecycle
 
-- Status: **Accepted** (product-owner approval, 2026-12-29). DC-78 implements lifecycle settings, DC-83 implements response finalization and frozen-answer settlement, and DC-79 stages once-only finalized-participation encouragement intents. Remaining lifecycle work is tracked in DC-80/81/82/84.
+- Status: **Accepted** (product-owner approval, 2026-12-29). DC-78 implements lifecycle settings, DC-83 implements response finalization and frozen-answer settlement, DC-79 stages once-only finalized-participation encouragement intents, and DC-80 implements closure reconciliation and the transactional final-group explanation handoff. Provider delivery and private messages remain DC-81/82/84.
 - Date: 2026-12-29
 - Scope: Design only for DC-77. No application behavior, schema migration, or provider interaction is implemented by this ADR.
 - Depends on: [ADR-009](ADR-009-challenge-lifecycle-and-outbox.md), [ADR-010](ADR-010-telegram-integration-and-external-identity-mapping.md), [ADR-011](ADR-011-secure-inbound-responses-and-student-identity-linking.md), [ADR-012](ADR-012-scoring-and-rewards-architecture.md), and DC-52â€“76.
 
 ## Context and status vocabulary
 
-DC-77 records the approved product baseline and accepted minimal design extension needed to finalize individual responses, count participation from immutable outcomes, and deliver messages safely. Existing ADRs and completed stories describe implemented behavior. DC-78, DC-83, and DC-79 implement the configuration snapshot, finalization, and encouragement-intent portions respectively; provider delivery and remaining lifecycle work stay in their assigned stories. This approval does not authorize schema changes or live provider calls as part of DC-77. DC-70 remains the mandatory pre-pilot live gate.
+DC-77 records the approved product baseline and accepted minimal design extension needed to finalize individual responses, count participation from immutable outcomes, and hand off messages safely. Existing ADRs and completed stories describe implemented behavior. DC-78, DC-83, DC-79, and DC-80 implement the configuration snapshot, finalization, encouragement-intent, and final group explanation handoff portions respectively; provider delivery and private messages stay in their assigned stories. This approval does not authorize schema changes or live provider calls as part of DC-77. DC-70 remains the mandatory pre-pilot live gate.
 
 ## Approved product decisions
 
