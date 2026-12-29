@@ -6,7 +6,7 @@ import subprocess
 import sys
 from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, timedelta
-from threading import Event, get_ident
+from threading import Barrier, Event, get_ident
 from uuid import UUID, uuid4
 
 import pytest
@@ -55,6 +55,7 @@ from app.modules.messaging.providers.telegram import (
     _encode_reference,
     _PollReference,
 )
+from app.modules.messaging.repository import claim_due_events
 from app.modules.messaging.response_resolution import resolve_poll_answer_in_session
 from app.modules.messaging.response_service import (
     process_poll_answer_claim,
@@ -105,6 +106,9 @@ def _make_scenario(
     lifecycle_policy_version: str = "legacy-current-v1",
     poll_duration_minutes: int = 240,
     answer_revision_minutes: int = 5,
+    participation_threshold_percent: int = 60,
+    participation_evaluation_delay_minutes: int = 60,
+    early_completion_threshold_percent: int = 100,
 ) -> tuple[
     Challenge,
     StudentExternalIdentity | None,
@@ -183,10 +187,12 @@ def _make_scenario(
         {
             "poll_duration_minutes": poll_duration_minutes,
             "answer_revision_minutes": answer_revision_minutes,
-            "participation_threshold_percent": 60,
-            "participation_evaluation_delay_minutes": 60,
+            "participation_threshold_percent": participation_threshold_percent,
+            "participation_evaluation_delay_minutes": (
+                participation_evaluation_delay_minutes
+            ),
             "private_explanation_delay_minutes": 60,
-            "early_completion_threshold_percent": 100,
+            "early_completion_threshold_percent": early_completion_threshold_percent,
         }
         if lifecycle_policy_version == "participation-v1"
         else {}
@@ -241,8 +247,12 @@ def _make_scenario(
             minutes=poll_duration_minutes
         )
         challenge.eligible_participant_count = participant_count
-        challenge.participation_required_count = (participant_count * 60 + 99) // 100
-        challenge.early_completion_required_count = participant_count
+        challenge.participation_required_count = (
+            participant_count * participation_threshold_percent + 99
+        ) // 100
+        challenge.early_completion_required_count = (
+            participant_count * early_completion_threshold_percent + 99
+        ) // 100
     session.flush()
     if challenge_status == "closed":
         challenge.status = "closed"
@@ -981,6 +991,70 @@ def _add_poll_answer(
     return inbox
 
 
+def _record_participation_answer(
+    session: Session,
+    challenge: Challenge,
+    source: MessagingInboundUpdate,
+    student_id: UUID,
+    *,
+    sequence: int,
+    received_at: datetime,
+    option_index: int = 0,
+    withdraw: bool = False,
+) -> None:
+    association = session.get(
+        ProviderPollAssociation, source.provider_poll_association_id
+    )
+    assert association is not None
+    identity = StudentExternalIdentity(
+        student_id=student_id,
+        provider="telegram",
+        provider_account_id=source.provider_account_id,
+        provider_user_id=str(7_100_000_000 + uuid4().int % 800_000_000),
+        status="active",
+        verified_at=challenge.published_at - timedelta(minutes=1),
+    )
+    session.add(identity)
+    session.flush()
+    option_indexes = [] if withdraw else [option_index]
+    persistent_ids = (
+        [] if withdraw else ["stable-first" if option_index == 0 else "stable-second"]
+    )
+    inbox = MessagingInboundUpdate(
+        provider="telegram",
+        provider_account_id=source.provider_account_id,
+        provider_update_id=f"dc79-answer-{uuid4()}",
+        provider_sequence=sequence,
+        sequence_epoch=source.sequence_epoch,
+        event_kind="poll_answer",
+        normalized_payload={
+            "poll_id": association.provider_poll_id,
+            "provider_user_id": identity.provider_user_id,
+            "option_ids": option_indexes,
+            "option_persistent_ids": persistent_ids,
+        },
+        status="processing",
+        attempt_count=1,
+        received_at=received_at,
+        available_at=received_at,
+        claimed_at=received_at,
+        lease_expires_at=received_at + timedelta(minutes=5),
+        claim_token=uuid4(),
+    )
+    session.add(inbox)
+    session.flush()
+    result = process_poll_answer_in_session(
+        session,
+        Settings(
+            _env_file=None,
+            telegram_webhook_bot_id=int(source.provider_account_id),
+        ),
+        InboundClaim(inbox.id, inbox.claim_token),
+    )
+    assert result.disposition == "accepted"
+    session.flush()
+
+
 def test_participation_policy_persists_stale_validated_receipt_history(
     integration_session: Session, profile_identity: UUID
 ) -> None:
@@ -1329,6 +1403,622 @@ def test_finalization_caps_revision_at_challenge_cutoff_and_records_unanswered(
     assert unanswered.first_valid_received_at is None
     assert unanswered.revision_deadline_at is None
     assert unanswered.final_response_history_id is None
+
+
+@pytest.mark.parametrize(
+    ("answered_count", "expected_event_count"),
+    ((2, 0), (3, 1), (4, 1)),
+)
+def test_dc79_encouragement_uses_frozen_threshold_and_only_finalized_answers(
+    integration_session: Session,
+    profile_identity: UUID,
+    answered_count: int,
+    expected_event_count: int,
+) -> None:
+    from app.modules.messaging.finalization_service import (
+        PARTICIPATION_ENCOURAGEMENT_EVENT,
+    )
+
+    now = integration_session.scalar(select(func.clock_timestamp()))
+    publication_at = now - timedelta(minutes=65)
+    bot_id = 8_000_000_000 + uuid4().int % 900_000_000
+    challenge, identity, inbox, _first_option, _second_option = _make_scenario(
+        integration_session,
+        profile_identity,
+        lifecycle_policy_version="participation-v1",
+        account_id=str(bot_id),
+        bot_id=bot_id,
+        extra_participants=4,
+        publication_at=publication_at,
+        receipt_at=publication_at + timedelta(minutes=1),
+        identity_verified_at=publication_at - timedelta(minutes=1),
+        participation_threshold_percent=60,
+        participation_evaluation_delay_minutes=60,
+    )
+    assert identity is not None
+    assert _process(integration_session, inbox).disposition == "accepted"
+    participants = integration_session.scalars(
+        select(ChallengeParticipant.student_id)
+        .where(ChallengeParticipant.challenge_id == challenge.id)
+        .order_by(ChallengeParticipant.student_id)
+    ).all()
+    first_identity_id = identity.student_id
+    assert first_identity_id in participants
+    integration_session.flush()
+    extra_student_ids = [
+        student_id for student_id in participants if student_id != first_identity_id
+    ]
+    for index, student_id in enumerate(extra_student_ids[: answered_count - 1]):
+        _record_participation_answer(
+            integration_session,
+            challenge,
+            inbox,
+            student_id,
+            sequence=78 + index,
+            received_at=publication_at + timedelta(minutes=2 + index),
+            option_index=index % 2,
+        )
+
+    sessions = sessionmaker(
+        bind=integration_session.connection(),
+        class_=Session,
+        expire_on_commit=False,
+        join_transaction_mode="create_savepoint",
+    )
+    assert (
+        finalize_due_response_evidence(
+            sessions, provider_account_id=inbox.provider_account_id
+        )
+        == answered_count
+    )
+    events = integration_session.scalars(
+        select(MessageOutbox).where(
+            MessageOutbox.challenge_id == challenge.id,
+            MessageOutbox.event_type == PARTICIPATION_ENCOURAGEMENT_EVENT,
+        )
+    ).all()
+    assert len(events) == expected_event_count
+    if events:
+        event_row = events[0]
+        assert event_row.delivery_status == "pending"
+        assert event_row.attempt_count == 0
+        assert event_row.idempotency_key == (
+            f"participation-threshold-reached:{challenge.id}"
+        )
+        assert event_row.payload["text"] == (
+            "Great participation in today's challenge! Keep it up."
+        )
+        assert not {"answers", "explanation", "correct", "student_id"}.intersection(
+            event_row.payload
+        )
+    assert (
+        finalize_due_response_evidence(
+            sessions, provider_account_id=inbox.provider_account_id
+        )
+        == 0
+    )
+    assert (
+        integration_session.scalar(
+            select(func.count())
+            .select_from(MessageOutbox)
+            .where(
+                MessageOutbox.challenge_id == challenge.id,
+                MessageOutbox.event_type == PARTICIPATION_ENCOURAGEMENT_EVENT,
+            )
+        )
+        == expected_event_count
+    )
+
+
+def test_dc79_unfinalized_answer_does_not_count_but_finalized_threshold_stages(
+    integration_session: Session, profile_identity: UUID
+) -> None:
+    now = integration_session.scalar(select(func.clock_timestamp()))
+    publication_at = now - timedelta(minutes=10)
+    bot_id = 8_000_000_000 + uuid4().int % 900_000_000
+    challenge, identity, inbox, _first_option, _second_option = _make_scenario(
+        integration_session,
+        profile_identity,
+        lifecycle_policy_version="participation-v1",
+        account_id=str(bot_id),
+        bot_id=bot_id,
+        extra_participants=1,
+        publication_at=publication_at,
+        receipt_at=publication_at + timedelta(minutes=1),
+        identity_verified_at=publication_at - timedelta(minutes=1),
+        participation_threshold_percent=50,
+        participation_evaluation_delay_minutes=5,
+    )
+    assert identity is not None
+    payload_template = dict(inbox.normalized_payload)
+    assert _process(integration_session, inbox).disposition == "accepted"
+    student_id = integration_session.scalar(
+        select(ChallengeParticipant.student_id).where(
+            ChallengeParticipant.challenge_id == challenge.id,
+            ChallengeParticipant.student_id != identity.student_id,
+        )
+    )
+    assert student_id is not None
+    pending_identity = StudentExternalIdentity(
+        student_id=student_id,
+        provider="telegram",
+        provider_account_id=inbox.provider_account_id,
+        provider_user_id=str(7_900_000_000 + uuid4().int % 100_000_000),
+        status="active",
+        verified_at=publication_at - timedelta(minutes=1),
+    )
+    integration_session.add(pending_identity)
+    integration_session.flush()
+    pending_payload = dict(payload_template)
+    association = integration_session.get(
+        ProviderPollAssociation, inbox.provider_poll_association_id
+    )
+    assert association is not None
+    pending_payload["poll_id"] = association.provider_poll_id
+    pending_payload["provider_user_id"] = pending_identity.provider_user_id
+    pending = MessagingInboundUpdate(
+        provider="telegram",
+        provider_account_id=inbox.provider_account_id,
+        provider_update_id=f"dc79-pending-{uuid4()}",
+        provider_sequence=78,
+        sequence_epoch=0,
+        event_kind="poll_answer",
+        normalized_payload=pending_payload,
+        status="pending",
+        attempt_count=0,
+        received_at=publication_at + timedelta(minutes=2),
+        available_at=publication_at + timedelta(minutes=2),
+    )
+    integration_session.add(pending)
+    integration_session.flush()
+
+    sessions = sessionmaker(
+        bind=integration_session.connection(),
+        class_=Session,
+        expire_on_commit=False,
+        join_transaction_mode="create_savepoint",
+    )
+    assert (
+        finalize_due_response_evidence(
+            sessions, provider_account_id=inbox.provider_account_id
+        )
+        == 1
+    )
+    assert (
+        integration_session.scalar(
+            select(ChallengeResponseFinalization.outcome).where(
+                ChallengeResponseFinalization.challenge_id == challenge.id,
+                ChallengeResponseFinalization.student_id == student_id,
+            )
+        )
+        is None
+    )
+    assert (
+        integration_session.scalar(
+            select(MessageOutbox.id).where(
+                MessageOutbox.challenge_id == challenge.id,
+                MessageOutbox.event_type == "participation_threshold_reached",
+            )
+        )
+        is not None
+    )
+
+
+def test_dc79_limit_reached_stages_threshold_with_finalization_atomically(
+    integration_session: Session, profile_identity: UUID
+) -> None:
+    from app.modules.messaging.finalization_service import (
+        PARTICIPATION_ENCOURAGEMENT_EVENT,
+    )
+
+    now = integration_session.scalar(select(func.clock_timestamp()))
+    publication_at = now - timedelta(minutes=10)
+    bot_id = 8_000_000_000 + uuid4().int % 900_000_000
+    challenge, identity, inbox, _first_option, _second_option = _make_scenario(
+        integration_session,
+        profile_identity,
+        lifecycle_policy_version="participation-v1",
+        account_id=str(bot_id),
+        bot_id=bot_id,
+        extra_participants=2,
+        publication_at=publication_at,
+        receipt_at=publication_at + timedelta(minutes=1),
+        identity_verified_at=publication_at - timedelta(minutes=1),
+        participation_threshold_percent=34,
+        participation_evaluation_delay_minutes=5,
+    )
+    assert identity is not None
+    assert challenge.participation_required_count == 2
+    assert challenge.early_completion_required_count == 3
+    first_two_participants = integration_session.scalars(
+        select(ChallengeParticipant.student_id)
+        .where(ChallengeParticipant.challenge_id == challenge.id)
+        .order_by(ChallengeParticipant.student_id)
+        .limit(2)
+    ).all()
+    assert len(first_two_participants) == 2
+
+    if identity.student_id in first_two_participants:
+        assert _process(integration_session, inbox).disposition == "accepted"
+    for index, student_id in enumerate(first_two_participants):
+        if student_id == identity.student_id:
+            continue
+        _record_participation_answer(
+            integration_session,
+            challenge,
+            inbox,
+            student_id,
+            sequence=78 + index,
+            received_at=publication_at + timedelta(minutes=2 + index),
+        )
+
+    sessions = sessionmaker(
+        bind=integration_session.connection(),
+        class_=Session,
+        expire_on_commit=False,
+        join_transaction_mode="create_savepoint",
+    )
+    assert (
+        finalize_due_response_evidence(
+            sessions, provider_account_id=inbox.provider_account_id, limit=2
+        )
+        == 2
+    )
+    assert (
+        integration_session.scalar(
+            select(func.count())
+            .select_from(ChallengeResponseFinalization)
+            .where(ChallengeResponseFinalization.challenge_id == challenge.id)
+        )
+        == 2
+    )
+    assert (
+        integration_session.scalar(
+            select(func.count())
+            .select_from(MessageOutbox)
+            .where(
+                MessageOutbox.challenge_id == challenge.id,
+                MessageOutbox.event_type == PARTICIPATION_ENCOURAGEMENT_EVENT,
+            )
+        )
+        == 1
+    )
+    assert (
+        finalize_due_response_evidence(
+            sessions, provider_account_id=inbox.provider_account_id, limit=2
+        )
+        == 0
+    )
+    assert (
+        integration_session.scalar(
+            select(func.count())
+            .select_from(MessageOutbox)
+            .where(
+                MessageOutbox.challenge_id == challenge.id,
+                MessageOutbox.event_type == PARTICIPATION_ENCOURAGEMENT_EVENT,
+            )
+        )
+        == 1
+    )
+
+
+def test_dc79_withdrawn_finalization_is_not_participation(
+    integration_session: Session, profile_identity: UUID
+) -> None:
+    now = integration_session.scalar(select(func.clock_timestamp()))
+    publication_at = now - timedelta(minutes=10)
+    bot_id = 8_000_000_000 + uuid4().int % 900_000_000
+    challenge, identity, inbox, _first_option, _second_option = _make_scenario(
+        integration_session,
+        profile_identity,
+        lifecycle_policy_version="participation-v1",
+        account_id=str(bot_id),
+        bot_id=bot_id,
+        extra_participants=1,
+        publication_at=publication_at,
+        receipt_at=publication_at + timedelta(minutes=1),
+        identity_verified_at=publication_at - timedelta(minutes=1),
+        participation_threshold_percent=50,
+        participation_evaluation_delay_minutes=5,
+    )
+    payload_template = dict(inbox.normalized_payload)
+    assert _process(integration_session, inbox).disposition == "accepted"
+    withdrawal = _add_poll_answer(
+        integration_session,
+        inbox,
+        payload_template=payload_template,
+        sequence=78,
+        option_ids=[],
+        persistent_ids=[],
+        receipt_at=publication_at + timedelta(minutes=2),
+    )
+    assert _process(integration_session, withdrawal).disposition == "accepted"
+    response_history = integration_session.scalars(
+        select(ChallengeResponseHistory)
+        .where(ChallengeResponseHistory.challenge_id == challenge.id)
+        .order_by(ChallengeResponseHistory.provider_sequence)
+    ).all()
+    assert [history.action for history in response_history] == ["answered", "retracted"]
+    assert integration_session.scalar(select(func.clock_timestamp())) >= (
+        response_history[0].received_at + timedelta(minutes=5)
+    )
+    sessions = sessionmaker(
+        bind=integration_session.connection(),
+        class_=Session,
+        expire_on_commit=False,
+        join_transaction_mode="create_savepoint",
+    )
+    assert (
+        finalize_due_response_evidence(
+            sessions, provider_account_id=inbox.provider_account_id
+        )
+        == 1
+    )
+    assert (
+        integration_session.scalar(
+            select(ChallengeResponseFinalization.outcome).where(
+                ChallengeResponseFinalization.challenge_id == challenge.id
+            )
+        )
+        == "withdrawn"
+    )
+    assert (
+        integration_session.scalar(
+            select(MessageOutbox.id).where(
+                MessageOutbox.challenge_id == challenge.id,
+                MessageOutbox.event_type == "participation_threshold_reached",
+            )
+        )
+        is None
+    )
+
+
+def test_dc79_early_completion_suppresses_encouragement(
+    integration_session: Session, profile_identity: UUID
+) -> None:
+    now = integration_session.scalar(select(func.clock_timestamp()))
+    publication_at = now - timedelta(minutes=10)
+    bot_id = 8_000_000_000 + uuid4().int % 900_000_000
+    challenge, identity, inbox, _first_option, _second_option = _make_scenario(
+        integration_session,
+        profile_identity,
+        lifecycle_policy_version="participation-v1",
+        account_id=str(bot_id),
+        bot_id=bot_id,
+        extra_participants=3,
+        publication_at=publication_at,
+        receipt_at=publication_at + timedelta(minutes=1),
+        identity_verified_at=publication_at - timedelta(minutes=1),
+        participation_threshold_percent=25,
+        participation_evaluation_delay_minutes=5,
+        early_completion_threshold_percent=50,
+    )
+    assert identity is not None
+    assert challenge.participation_required_count == 1
+    assert challenge.early_completion_required_count == 2
+    assert _process(integration_session, inbox).disposition == "accepted"
+    student_id = integration_session.scalar(
+        select(ChallengeParticipant.student_id).where(
+            ChallengeParticipant.challenge_id == challenge.id,
+            ChallengeParticipant.student_id != identity.student_id,
+        )
+    )
+    assert student_id is not None
+    _record_participation_answer(
+        integration_session,
+        challenge,
+        inbox,
+        student_id,
+        sequence=78,
+        received_at=publication_at + timedelta(minutes=2),
+    )
+    sessions = sessionmaker(
+        bind=integration_session.connection(),
+        class_=Session,
+        expire_on_commit=False,
+        join_transaction_mode="create_savepoint",
+    )
+    assert (
+        finalize_due_response_evidence(
+            sessions, provider_account_id=inbox.provider_account_id
+        )
+        == 2
+    )
+    assert (
+        integration_session.scalar(
+            select(MessageOutbox.id).where(
+                MessageOutbox.challenge_id == challenge.id,
+                MessageOutbox.event_type == "participation_threshold_reached",
+            )
+        )
+        is None
+    )
+
+
+def test_dc79_closure_suppresses_pending_encouragement_without_claiming_it(
+    integration_session: Session, profile_identity: UUID
+) -> None:
+    from app.modules.challenges.services import close_challenge
+    from app.modules.messaging.repository import add_event
+    from tests.integration.test_challenge_scoring_service_postgres import _teacher
+
+    now = integration_session.scalar(select(func.clock_timestamp()))
+    challenge, _identity, _inbox, _first_option, _second_option = _make_scenario(
+        integration_session,
+        profile_identity,
+        lifecycle_policy_version="participation-v1",
+        publication_at=now - timedelta(minutes=10),
+    )
+    event_row = add_event(
+        integration_session,
+        challenge_id=challenge.id,
+        event_type="participation_threshold_reached",
+        idempotency_key=f"participation-threshold-reached:{challenge.id}",
+        payload={
+            "challenge_id": str(challenge.id),
+            "learning_group_id": str(challenge.learning_group_id),
+            "text": "Great participation in today's challenge! Keep it up.",
+            "idempotency_key": f"participation-threshold-reached:{challenge.id}",
+        },
+    )
+    event_row.attempt_count = 3
+    integration_session.flush()
+    claimed = claim_due_events(integration_session, limit=10)
+    assert event_row.id not in {event.id for event in claimed}
+    assert event_row.delivery_status == "pending"
+
+    local_sessions = sessionmaker(
+        bind=integration_session.connection(),
+        class_=Session,
+        expire_on_commit=False,
+        join_transaction_mode="create_savepoint",
+    )
+    with local_sessions() as session:
+        close_challenge(session, _teacher(profile_identity), challenge.id)
+    integration_session.expire_all()
+    suppressed = integration_session.get(MessageOutbox, event_row.id)
+    assert suppressed is not None
+    assert suppressed.delivery_status == "failed"
+    assert suppressed.last_error == "suppressed_after_challenge_close"
+    assert suppressed.attempt_count == 3
+    assert suppressed.claimed_at is None
+
+
+def test_dc79_encouragement_and_finalization_rollback_together(
+    integration_session: Session,
+    profile_identity: UUID,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from app.modules.messaging import finalization_service
+
+    now = integration_session.scalar(select(func.clock_timestamp()))
+    publication_at = now - timedelta(minutes=10)
+    bot_id = 8_000_000_000 + uuid4().int % 900_000_000
+    challenge, _identity, inbox, _first_option, _second_option = _make_scenario(
+        integration_session,
+        profile_identity,
+        lifecycle_policy_version="participation-v1",
+        account_id=str(bot_id),
+        bot_id=bot_id,
+        extra_participants=1,
+        publication_at=publication_at,
+        receipt_at=publication_at + timedelta(minutes=1),
+        identity_verified_at=publication_at - timedelta(minutes=1),
+        participation_threshold_percent=50,
+        participation_evaluation_delay_minutes=5,
+    )
+    assert _process(integration_session, inbox).disposition == "accepted"
+    integration_session.flush()
+    sessions = sessionmaker(
+        bind=integration_session.connection(),
+        class_=Session,
+        expire_on_commit=False,
+        join_transaction_mode="create_savepoint",
+    )
+
+    def fail_outbox_insert(*_args, **_kwargs):
+        raise RuntimeError("synthetic_encouragement_insert_failure")
+
+    monkeypatch.setattr(
+        finalization_service.outbox_repository, "add_event", fail_outbox_insert
+    )
+    with pytest.raises(RuntimeError, match="synthetic_encouragement_insert_failure"):
+        finalize_due_response_evidence(
+            sessions, provider_account_id=inbox.provider_account_id
+        )
+    integration_session.expire_all()
+    assert (
+        integration_session.scalar(
+            select(ChallengeResponseFinalization.id).where(
+                ChallengeResponseFinalization.challenge_id == challenge.id
+            )
+        )
+        is None
+    )
+    assert (
+        integration_session.scalar(
+            select(MessageOutbox.id).where(
+                MessageOutbox.challenge_id == challenge.id,
+                MessageOutbox.event_type == "participation_threshold_reached",
+            )
+        )
+        is None
+    )
+
+    monkeypatch.undo()
+    assert (
+        finalize_due_response_evidence(
+            sessions, provider_account_id=inbox.provider_account_id
+        )
+        == 1
+    )
+    assert (
+        integration_session.scalar(
+            select(func.count())
+            .select_from(MessageOutbox)
+            .where(
+                MessageOutbox.challenge_id == challenge.id,
+                MessageOutbox.event_type == "participation_threshold_reached",
+            )
+        )
+        == 1
+    )
+
+
+def test_dc79_concurrent_manual_runs_stage_once(
+    integration_session: Session,
+    profile_identity: UUID,
+    migrated_integration_engine: Engine,
+) -> None:
+    now = integration_session.scalar(select(func.clock_timestamp()))
+    publication_at = now - timedelta(minutes=10)
+    bot_id = 8_000_000_000 + uuid4().int % 900_000_000
+    challenge, _identity, inbox, _first_option, _second_option = _make_scenario(
+        integration_session,
+        profile_identity,
+        lifecycle_policy_version="participation-v1",
+        account_id=str(bot_id),
+        bot_id=bot_id,
+        extra_participants=1,
+        publication_at=publication_at,
+        receipt_at=publication_at + timedelta(minutes=1),
+        identity_verified_at=publication_at - timedelta(minutes=1),
+        participation_threshold_percent=50,
+        participation_evaluation_delay_minutes=5,
+    )
+    assert _process(integration_session, inbox).disposition == "accepted"
+    provider_account_id = inbox.provider_account_id
+    integration_session.commit()
+    independent_sessions = sessionmaker(
+        bind=migrated_integration_engine,
+        class_=Session,
+        expire_on_commit=False,
+    )
+    barrier = Barrier(2)
+
+    def run_manual_processing() -> int:
+        barrier.wait(timeout=5)
+        return finalize_due_response_evidence(
+            independent_sessions, provider_account_id=provider_account_id
+        )
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        first = executor.submit(run_manual_processing)
+        second = executor.submit(run_manual_processing)
+        finalized_counts = sorted((first.result(timeout=15), second.result(timeout=15)))
+    assert finalized_counts == [0, 1]
+    with independent_sessions() as session:
+        assert (
+            session.scalar(
+                select(func.count())
+                .select_from(MessageOutbox)
+                .where(
+                    MessageOutbox.challenge_id == challenge.id,
+                    MessageOutbox.event_type == "participation_threshold_reached",
+                )
+            )
+            == 1
+        )
 
 
 def test_finalization_uses_dc73_relevance_and_requires_cleared_payload_history(

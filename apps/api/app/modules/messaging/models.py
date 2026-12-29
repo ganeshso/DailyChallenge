@@ -40,7 +40,7 @@ class MessageOutbox(Base):
         ),
         CheckConstraint(
             "event_type IN ('challenge_published', 'threshold_reached', "
-            "'challenge_closed')",
+            "'challenge_closed', 'participation_threshold_reached')",
             name="ck_message_outbox_event_type",
         ),
         CheckConstraint(
