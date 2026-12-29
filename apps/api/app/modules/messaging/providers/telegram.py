@@ -92,6 +92,7 @@ class TelegramMessagingProvider:
             chat_id,
             request.question_text,
             tuple(option.text for option in request.options),
+            request.closes_at,
         )
         reference = _encode_reference(
             _PollReference(

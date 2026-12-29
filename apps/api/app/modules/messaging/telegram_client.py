@@ -4,8 +4,10 @@ import json
 import math
 import re
 import ssl
+import time
 from collections.abc import Mapping
 from dataclasses import dataclass
+from datetime import datetime
 from http.client import HTTPResponse
 from typing import Protocol
 from urllib.error import HTTPError, URLError
@@ -158,21 +160,31 @@ class TelegramBotClient:
         )
 
     def send_poll(
-        self, chat_id: int, question: str, options: tuple[str, ...]
+        self,
+        chat_id: int,
+        question: str,
+        options: tuple[str, ...],
+        closes_at: datetime | None = None,
     ) -> TelegramPollSent:
+        parameters: dict[str, object] = {
+            "chat_id": chat_id,
+            "question": question,
+            "options": [{"text": option} for option in options],
+            "is_anonymous": False,
+            "type": "regular",
+            "allows_multiple_answers": False,
+            "allows_revoting": True,
+            "shuffle_options": False,
+            "allow_adding_options": False,
+        }
+        if closes_at is not None:
+            close_timestamp = int(closes_at.timestamp())
+            if close_timestamp - time.time() < 5:
+                raise MessagingProviderError(MessagingErrorCode.STALE_PUBLICATION)
+            parameters["close_date"] = close_timestamp
         result = self._result_object(
             "sendPoll",
-            {
-                "chat_id": chat_id,
-                "question": question,
-                "options": [{"text": option} for option in options],
-                "is_anonymous": False,
-                "type": "regular",
-                "allows_multiple_answers": False,
-                "allows_revoting": True,
-                "shuffle_options": False,
-                "allow_adding_options": False,
-            },
+            parameters,
             ambiguous=True,
         )
         chat = result.get("chat")

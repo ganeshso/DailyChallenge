@@ -125,7 +125,7 @@ def test_scoring_tables_are_registered_with_approved_constraints() -> None:
 
 def test_scoring_revision_is_current_head_and_has_database_guards() -> None:
     scripts = ScriptDirectory.from_config(Config(str(API_ROOT / "alembic.ini")))
-    assert scripts.get_current_head() == "0019_badges"
+    assert scripts.get_current_head() == "0020_challenge_settings"
     source = (API_ROOT / "alembic/versions/0017_scoring_ledger.py").read_text()
     assert "ENABLE ROW LEVEL SECURITY" in source
     assert "REVOKE ALL" in source

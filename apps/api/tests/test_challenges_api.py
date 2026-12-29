@@ -59,6 +59,7 @@ def challenge_row(
         challenge_date=local_now.date(),
         time_zone="Asia/Kolkata",
         status=status_value,
+        lifecycle_policy_version="legacy-current-v1",
         closes_at=local_close.astimezone(UTC),
         published_at=now if status_value in {"published", "closed"} else None,
         closed_at=now if status_value == "closed" else None,
@@ -188,6 +189,13 @@ def test_publication_atomically_stages_snapshot_and_outbox_event(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     challenge, group = challenge_row()
+    challenge.lifecycle_policy_version = "participation-v1"
+    challenge.poll_duration_minutes = 240
+    challenge.answer_revision_minutes = 5
+    challenge.participation_threshold_percent = 60
+    challenge.participation_evaluation_delay_minutes = 60
+    challenge.private_explanation_delay_minutes = 60
+    challenge.early_completion_threshold_percent = 100
     question = Question(
         id=challenge.question_id,
         topic_id=uuid4(),
@@ -239,12 +247,21 @@ def test_publication_atomically_stages_snapshot_and_outbox_event(
 
     assert result.status == "published"
     assert challenge.status == "published"
+    assert challenge.closes_at == challenge.published_at + timedelta(minutes=240)
+    assert challenge.eligible_participant_count == 1
+    assert challenge.participation_required_count == 1
+    assert challenge.early_completion_required_count == 1
     snapshot.assert_called_once()
     add_event.assert_called_once()
     assert add_event.call_args.kwargs["event_type"] == "challenge_published"
     payload = add_event.call_args.kwargs["payload"]
     assert "explanation" not in payload
     assert all("is_correct" not in option for option in payload["options"])
+    assert (
+        datetime.fromisoformat(payload["closes_at"].replace("Z", "+00:00"))
+        == challenge.closes_at
+    )
+    assert "first valid answer" in payload["question_text"]
     database.commit.assert_called_once()
     database.rollback.assert_not_called()
 
@@ -309,3 +326,69 @@ def test_repeat_close_returns_closed_challenge_without_update(
     assert response.status == "closed"
     database.commit.assert_not_called()
     database.execute.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "count,percent,expected", [(1, 60, 1), (3, 60, 2), (5, 60, 3), (7, 60, 5)]
+)
+def test_participation_and_early_threshold_counts_round_up(
+    count: int, percent: int, expected: int
+) -> None:
+    assert services._required_count(count, percent) == expected
+
+
+def test_publication_deadline_can_cross_midnight() -> None:
+    published_at = datetime(2026, 12, 29, 23, 30, tzinfo=UTC)
+    closes_at = services._publication_deadline(published_at, 240)
+    assert closes_at == datetime(2026, 12, 30, 3, 30, tzinfo=UTC)
+
+
+def test_new_lifecycle_schema_defaults_and_bounds() -> None:
+    request = ChallengeCreate.model_validate(
+        {
+            "learning_group_id": str(uuid4()),
+            "question_id": str(uuid4()),
+            "challenge_date": "2026-12-23",
+        }
+    )
+    assert request.poll_duration_minutes == 240
+    assert request.answer_revision_minutes == 5
+    assert request.participation_threshold_percent == 60
+    assert request.participation_evaluation_delay_minutes == 60
+    assert request.private_explanation_delay_minutes == 60
+    assert request.early_completion_threshold_percent == 100
+    bounds = {
+        "poll_duration_minutes": (1, 600),
+        "answer_revision_minutes": (1, 60),
+        "participation_threshold_percent": (1, 100),
+        "participation_evaluation_delay_minutes": (1, 600),
+        "private_explanation_delay_minutes": (1, 600),
+        "early_completion_threshold_percent": (1, 100),
+    }
+    base = {
+        "learning_group_id": str(uuid4()),
+        "question_id": str(uuid4()),
+        "challenge_date": "2026-12-23",
+    }
+    for field, (minimum, maximum) in bounds.items():
+        assert (
+            ChallengeCreate.model_validate({**base, field: minimum}).model_dump()[field]
+            == minimum
+        )
+        assert (
+            ChallengeCreate.model_validate({**base, field: maximum}).model_dump()[field]
+            == maximum
+        )
+        for value in (minimum - 1, maximum + 1):
+            with pytest.raises(ValueError):
+                ChallengeCreate.model_validate({**base, field: value})
+
+
+def test_required_poll_instructions_respect_provider_question_limit() -> None:
+    value = services._poll_question_with_instructions("Question?", 5)
+    assert "after your first valid answer" in value
+    assert "Latest valid answer" in value
+    assert "late edits do not affect score" in value
+    assert len(value) <= 300
+    with pytest.raises(HTTPException, match="300-character"):
+        services._poll_question_with_instructions("Q" * 200, 60)

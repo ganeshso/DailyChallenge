@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- DC-78: add validated challenge lifecycle settings, immutable publication snapshots, and Telegram-aligned poll deadlines with legacy compatibility.
+
 - DC-77: Product owner accepted ADR-013 on 2026-12-29. Retain 240-minute poll, five-minute revision and 60% threshold; freeze configurable 60-minute participation evaluation/private explanation delays and 100% early completion threshold. Early completion closes the original poll; group explanation follows confirmed closure and complete finalization. Incorrect private explanations wait for the time gate or actual full finalized participation; correct settled answers get congratulations and earned badges only. No application code, migration, scheduler or live calls.
 
 - DC-77 review follow-up specifies order-independent receipt/deadline/final-event evidence, the minimal DC-83 stale-history compatibility change, frozen-evidence settlement, original-destination validation, provider closure reconciliation, and independent suppression/retry behavior for encouragement. Documents outbox partial uniqueness, same-challenge foreign keys, additive migration sequencing, recommended bounds, and unresolved decisions across ADRs, ERD, API, database, Telegram, messaging, and security docs. ADR-013 remains Proposed. Documentation only; no code, migration, dependency, database access, live Telegram call, or scheduler.

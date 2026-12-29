@@ -28,9 +28,13 @@ The fake is a test seam, not an automatic production transport. DC-57 implements
 
 The dispatcher claims due rows with `FOR UPDATE SKIP LOCKED`, commits claims before provider calls, and records outcomes in separate transactions. Temporary/rate-limited failures return to pending with a delay. Permanent/configuration failures and provider-reported ambiguous outcomes become failed and are not retried automatically. Invalid persisted payloads are failed before provider I/O. Unexpected provider exceptions, process interruption after the remote call, and database failure while recording success leave the row processing: the remote outcome may be unknown, so the dispatcher never treats those cases as confirmed non-delivery or automatically requeues them. Operators must reconcile the provider outcome before manually recovering a processing row. The local fake can demonstrate flows, but its idempotency is instance-local and does not imply durable exactly-once delivery. Threshold events are supported by the schema and contract but are not generated in DC-57.
 
+## DC-78 poll deadline
+
+The provider-neutral publication request carries an optional absolute `closes_at`. New-policy challenges pass the immutable database deadline through the outbox to Telegram; legacy publication requests omit it and preserve existing behavior.
+
 ## Deferred work
 
-DC-60 implements approved Telegram group mappings. DC-61 implements the Telegram provider for regular poll delivery/closure and approved group messages; DC-62 implements publication dispatch with a captured-destination context and no change to `PublishPollRequest`. Inbound vote processing, threshold evaluation, explanation delivery, and automatic workers remain unimplemented. Telegram remains disabled by default and is not registered automatically. Quiz-mode polls are a possible future standalone practice/assessment feature; Sprint 5 uses regular polls. See [Telegram Integration](08-Telegram-Integration.md).
+DC-60 implements approved Telegram group mappings. DC-61 implements the Telegram provider for regular poll delivery/closure and approved group messages; DC-62 implements publication dispatch with a captured-destination context. DC-78 adds an optional provider-neutral absolute close deadline to `PublishPollRequest`. Inbound vote processing, threshold evaluation, explanation delivery, and automatic workers remain unimplemented. Telegram remains disabled by default and is not registered automatically. Quiz-mode polls are a possible future standalone practice/assessment feature; Sprint 5 uses regular polls. See [Telegram Integration](08-Telegram-Integration.md).
 
 ## Proposed inbound provider-neutral contract (DC-64)
 

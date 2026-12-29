@@ -371,3 +371,5 @@ Revision `0007_challenges` implements the SQLAlchemy `Challenge` model and datab
 # Telegram mapping setup (DC-60)
 
 Set the server-side `DAILY_CHALLENGE_TELEGRAM_ENABLED=true` and provide the bot token through the local secret environment described above before an Admin confirms a destination. The integration remains disabled unless explicitly enabled. Automated tests use mocked transports and do not require credentials or contact Telegram. The `0011_telegram_group_mappings` migration is applied through the normal Alembic workflow; never grant browser roles direct table access. DC-61's provider supports Regular Poll publication/closure and approved group messaging. DC-62 hands the destination captured under group → mapping → publication outbox locks to the adapter through a call-scoped `TelegramDispatchContext`; after claim commit, the adapter does not re-resolve it. Private messages remain unavailable pending secure student identity registration.
+
+Alembic revision `0020_challenge_settings` adds validated lifecycle settings and publication snapshots while retaining legacy rows without backfilled policy values.

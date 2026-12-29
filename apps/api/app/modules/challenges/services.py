@@ -1,7 +1,7 @@
 """Authorized challenge management use cases."""
 
 from dataclasses import dataclass
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta
 from uuid import UUID
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
@@ -12,6 +12,7 @@ from sqlalchemy.orm import Session
 from app.modules.challenges import repository
 from app.modules.challenges.models import Challenge, ChallengeParticipant
 from app.modules.challenges.schemas import (
+    DEFAULT_LIFECYCLE_SETTINGS,
     ChallengeCreate,
     ChallengeResponse,
     ChallengeUpdate,
@@ -100,8 +101,11 @@ def create_challenge(
         )
         question = _require_published_question(session, data.question_id)
         _require_compatible_class(group, question)
-        closes_at = _future_close_time(data.closes_at, data.time_zone)
-        _validate_challenge_day(data.challenge_date, closes_at, data.time_zone)
+        closes_at = (
+            _future_close_time(data.closes_at, data.time_zone)
+            if data.closes_at is not None
+            else datetime.now(UTC) + timedelta(minutes=data.poll_duration_minutes)
+        )
         challenge = Challenge(
             learning_group_id=group.id,
             question_id=question.id,
@@ -110,6 +114,8 @@ def create_challenge(
             time_zone=data.time_zone,
             status="draft",
             closes_at=closes_at,
+            lifecycle_policy_version="participation-v1",
+            **_configuration_values(data.model_dump()),
         )
         session.add(challenge)
         session.commit()
@@ -149,6 +155,10 @@ def update_challenge(
             snapshot.challenge_date,
             snapshot.time_zone,
             snapshot.closes_at,
+            snapshot.lifecycle_policy_version,
+            *_configuration_values(
+                {name: getattr(snapshot, name) for name in DEFAULT_LIFECYCLE_SETTINGS}
+            ).values(),
         )
         changes = data.model_dump(exclude_unset=True)
         group_id = changes.get("learning_group_id", snapshot.learning_group_id)
@@ -170,8 +180,9 @@ def update_challenge(
             closes_at = _future_close_time(closes_at, time_zone)
         else:
             closes_at = snapshot.closes_at
+        if snapshot.lifecycle_policy_version == "legacy-current-v1":
             _require_future(closes_at)
-        _validate_challenge_day(date_value, closes_at, time_zone)
+            _validate_challenge_day(date_value, closes_at, time_zone)
 
         challenge = repository.get_challenge(session, challenge_id, for_update=True)
         if challenge is None:
@@ -182,6 +193,10 @@ def update_challenge(
             challenge.challenge_date,
             challenge.time_zone,
             challenge.closes_at,
+            challenge.lifecycle_policy_version,
+            *_configuration_values(
+                {name: getattr(challenge, name) for name in DEFAULT_LIFECYCLE_SETTINGS}
+            ).values(),
         )
         if locked_fields != source_fields:
             raise HTTPException(
@@ -189,6 +204,22 @@ def update_challenge(
             )
         if challenge.status != "draft":
             raise HTTPException(409, "Only draft challenges can be edited.")
+        setting_names = set(DEFAULT_LIFECYCLE_SETTINGS)
+        if setting_names.intersection(changes):
+            values = _configuration_values(
+                {
+                    name: changes.get(
+                        name,
+                        getattr(challenge, name)
+                        if challenge.lifecycle_policy_version == "participation-v1"
+                        else DEFAULT_LIFECYCLE_SETTINGS[name],
+                    )
+                    for name in setting_names
+                }
+            )
+            challenge.lifecycle_policy_version = "participation-v1"
+            for name, value in values.items():
+                setattr(challenge, name, value)
         if "closes_at" in changes:
             changes["closes_at"] = closes_at
         for field_name, value in changes.items():
@@ -271,10 +302,11 @@ def publish_challenge(
         if challenge.status != "draft":
             raise HTTPException(409, "Only draft challenges can be published.")
         _require_compatible_class(context.group, context.question)
-        _require_future(challenge.closes_at)
-        _validate_challenge_day(
-            challenge.challenge_date, challenge.closes_at, challenge.time_zone
-        )
+        if challenge.lifecycle_policy_version == "legacy-current-v1":
+            _require_future(challenge.closes_at)
+            _validate_challenge_day(
+                challenge.challenge_date, challenge.closes_at, challenge.time_zone
+            )
         if (
             datetime.now(ZoneInfo(challenge.time_zone)).date()
             != challenge.challenge_date
@@ -286,21 +318,58 @@ def publish_challenge(
             raise HTTPException(
                 422, "At least one eligible active student is required to publish."
             )
-        published_at = datetime.now(UTC)
+        options = question_repository.get_options(session, source_question_id)
+        published_at = datetime.now(UTC).replace(microsecond=0)
+        poll_question_text = context.question.question_text
+        if challenge.lifecycle_policy_version == "participation-v1":
+            settings = _configuration_values(
+                {name: getattr(challenge, name) for name in DEFAULT_LIFECYCLE_SETTINGS}
+            )
+            closes_at = _publication_deadline(
+                published_at, settings["poll_duration_minutes"]
+            )
+            participant_count = len(context.eligible_students)
+            participation_count = _required_count(
+                participant_count, settings["participation_threshold_percent"]
+            )
+            early_completion_count = _required_count(
+                participant_count, settings["early_completion_threshold_percent"]
+            )
+            poll_question_text = _poll_question_with_instructions(
+                context.question.question_text, settings["answer_revision_minutes"]
+            )
+            if not 2 <= len(options) <= 12 or any(
+                not option.option_text.strip() or len(option.option_text) > 100
+                for option in options
+            ):
+                raise HTTPException(
+                    422,
+                    "Published poll options must fit the provider's 2–12 option, "
+                    "100-character limits.",
+                )
+            challenge.closes_at = closes_at
         create_participant_snapshot(
             session,
             challenge=challenge,
             publication_context=context,
             snapshot_at=published_at,
         )
+        if challenge.lifecycle_policy_version == "participation-v1":
+            challenge.eligible_participant_count = participant_count
+            challenge.participation_required_count = participation_count
+            challenge.early_completion_required_count = early_completion_count
         challenge.status = "published"
         challenge.published_at = published_at
-        options = question_repository.get_options(session, source_question_id)
         poll_request = PublishPollRequest(
             challenge_id=challenge.id,
             learning_group_id=source_group_id,
             question_id=source_question_id,
-            question_text=context.question.question_text,
+            question_text=poll_question_text,
+            closes_at=(
+                challenge.closes_at
+                if challenge.lifecycle_policy_version == "participation-v1"
+                else None
+            ),
             options=tuple(
                 PollOption(
                     option_id=option.id,
@@ -577,6 +646,44 @@ def _validate_time_zone(time_zone: str) -> None:
         ZoneInfo(time_zone)
     except (ValueError, ZoneInfoNotFoundError):
         raise HTTPException(422, "A valid IANA time_zone is required.") from None
+
+
+def _configuration_values(values: dict[str, object]) -> dict[str, int]:
+    """Return all six validated settings, filling only legacy draft defaults."""
+    return {
+        name: int(default if values.get(name) is None else values[name])
+        for name, default in DEFAULT_LIFECYCLE_SETTINGS.items()
+    }
+
+
+def _required_count(participant_count: int, threshold_percent: int) -> int:
+    """Compute exact integer ceiling for a percent of a nonempty snapshot."""
+    if participant_count < 1 or not 1 <= threshold_percent <= 100:
+        raise HTTPException(422, "A nonempty participant snapshot is required.")
+    return (participant_count * threshold_percent + 99) // 100
+
+
+def _publication_deadline(
+    published_at: datetime, poll_duration_minutes: int
+) -> datetime:
+    """Anchor the sole new-policy deadline to actual publication time."""
+    return published_at + timedelta(minutes=poll_duration_minutes)
+
+
+def _poll_question_with_instructions(question_text: str, revision_minutes: int) -> str:
+    instructions = (
+        f" [Revise for {revision_minutes} min after your first valid answer. "
+        "Latest valid answer before your deadline or poll close counts; "
+        "late edits do not affect score.]"
+    )
+    value = f"{question_text}{instructions}"
+    if len(value) > 300:
+        raise HTTPException(
+            422,
+            "Question text plus required timing instructions must fit Telegram's "
+            "300-character poll question limit.",
+        )
+    return value
 
 
 def _future_close_time(value: datetime, time_zone: str) -> datetime:

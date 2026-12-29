@@ -388,7 +388,19 @@ def _claim_telegram_publication(
             return None, True
 
         now = datetime.now(UTC)
-        if challenge.status != "published" or challenge.closes_at <= now:
+        lifecycle_poll = (
+            getattr(challenge, "lifecycle_policy_version", "legacy-current-v1")
+            == "participation-v1"
+        )
+        deadline_invalid = lifecycle_poll and (
+            request.closes_at != challenge.closes_at
+            or (challenge.closes_at - now).total_seconds() < 5
+        )
+        if (
+            challenge.status != "published"
+            or (not lifecycle_poll and challenge.closes_at <= now)
+            or deadline_invalid
+        ):
             _fail_claim(event, MessagingErrorCode.STALE_PUBLICATION)
             session.commit()
             return None, True

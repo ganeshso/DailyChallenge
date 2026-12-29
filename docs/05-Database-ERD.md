@@ -1,5 +1,7 @@
 # Core Domain Database ERD
 
+DC-78 implements lifecycle settings and frozen participant/required-count columns on `challenges`; the later response-finalization and messaging overlay below remains proposed.
+
 ## DC-77 proposed participation and finalization design
 
 This overlay is **accepted design, not implemented**. It shows the additive policy snapshot and one terminal outcome per eligible participant. Existing response history and provider-neutral outbox are reused. Same-challenge composite foreign keys enforce finalization/history, participant, and original poll-association relationships; recipient-specific partial indexes allow one private intent per student/event while preserving one group intent per challenge/event. See [ADR-013](decisions/ADR-013-participation-answer-finalization-and-explanations.md) for exact checks, cardinality, and lifecycle semantics.
