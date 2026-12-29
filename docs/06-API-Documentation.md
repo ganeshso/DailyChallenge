@@ -6,6 +6,8 @@ DC-77 adds no route. Future staff configuration schemas are described in [Propos
 
 The existing challenge API paragraph below documents the currently implemented same-local-day deadline validation. That behavior remains in place until a later accepted design is implemented; for new lifecycle-policy challenges, ADR-013 proposes replacing it with a frozen duration from actual publication.
 
+For future `participation-v1` settlement, the existing staff settle route remains the entry point but readiness changes: require one immutable finalization per publication-snapshot participant and complete relevant receipt evidence, then derive ledger references/outcomes from those frozen rows. Provider close-message delivery and provider closure reconciliation do not block points or badges. The complete group explanation handoff is separate and waits for authoritative closure evidence for the original poll. `legacy-current-v1` challenges keep the existing settle contract and current-response/history checks. No route or response schema changes are implemented in DC-77.
+
 ## Telegram group mappings (DC-60)
 
 - `GET /api/v1/groups/{group_id}/telegram-mapping`: Admins may read any mapping; Teachers may read only an owned group's mapping. Missing groups/mappings follow the group API's 404 behavior.

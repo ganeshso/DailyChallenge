@@ -138,6 +138,10 @@ The older statement above that threshold evaluation uses mutable current `answer
 
 The existing per-account sequence lock and student → identity → group → question → challenge → response progression remains the basis for future finalization transactions. Any lock extension must be reviewed against that order. The proposed immutable finalization row and explanation intents are not implemented by DC-65–69; no student API or webhook response may expose them. Private explanations are proposed only after incorrect finalization and require rechecking the original verified student/bot identity before dispatch. Provider closure is separate from database closure. See [ADR-013](ADR-013-participation-answer-finalization-and-explanations.md).
 
+DC-68 currently marks a sequence-stale inbox row processed and clears `normalized_payload` without a `challenge_response_history` row. DC-83 must make one minimal transactional compatibility change: after the same identity, original association, participant, option, receipt-time, and sequence validation, append minimized history evidence for both `applied_current` and `stale_sequence` dispositions before clearing the payload. Add `acceptance_disposition` with a legacy-safe default, keep one history row per inbound update, and replace sequence-wide uniqueness with uniqueness for applied-current rows so distinct stale same-sequence evidence is not discarded. A stale row never overwrites `challenge_responses`. `participation-v1` finalization consumes the complete validated history set; legacy challenges keep the existing accepted-current semantics and settlement path.
+
+If provider poll state is added for closure reconciliation, normalize only the original account/poll ID and `is_closed` result, deduplicate it through the existing authenticated inbox, and link it to the unique original poll association. Keep it separate from student vote state and do not expose it via student APIs.
+
 ## Official Telegram API sources reviewed
 
 - [Bot API — Update and getUpdates](https://core.telegram.org/bots/api#update): `update_id` deduplication/order and the random-ID reset after a week without updates.

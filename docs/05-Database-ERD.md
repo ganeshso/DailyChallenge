@@ -2,7 +2,7 @@
 
 ## DC-77 proposed participation and finalization design
 
-This overlay is **proposed and not implemented**. It shows the additive policy snapshot and one terminal outcome per eligible participant. Existing response history and provider-neutral outbox are reused. See [ADR-013](decisions/ADR-013-participation-answer-finalization-and-explanations.md) for cardinality constraints and lifecycle semantics.
+This overlay is **proposed and not implemented**. It shows the additive policy snapshot and one terminal outcome per eligible participant. Existing response history and provider-neutral outbox are reused. Same-challenge composite foreign keys enforce finalization/history, participant, and original poll-association relationships; recipient-specific partial indexes allow one private explanation per student while preserving one group intent per challenge/event. See [ADR-013](decisions/ADR-013-participation-answer-finalization-and-explanations.md) for exact checks, cardinality, and lifecycle semantics.
 
 ![Proposed DC-77 participation and answer finalization ERD](images/dc77-participation-finalization-erd.svg)
 
@@ -12,6 +12,11 @@ erDiagram
     CHALLENGE_PARTICIPANTS ||--o| CHALLENGE_RESPONSE_FINALIZATIONS : finalizes
     CHALLENGE_RESPONSE_HISTORY o|--o| CHALLENGE_RESPONSE_FINALIZATIONS : evidence_for
     CHALLENGES ||--o{ MESSAGE_OUTBOX : creates_intents
+    PROVIDER_POLL_ASSOCIATIONS ||--o{ PROVIDER_POLL_CLOSURE_EVIDENCE : confirms
+    PROVIDER_POLL_ASSOCIATIONS o|--o{ MESSAGE_OUTBOX : pins_destination
+    CHALLENGE_RESPONSE_FINALIZATIONS o|--o| MESSAGE_OUTBOX : private_intent
+    CHALLENGE_RESPONSE_FINALIZATIONS o|--o| POINT_TRANSACTIONS : settled_from
+    CHALLENGE_SCORE_SETTLEMENTS ||--|{ POINT_TRANSACTIONS : writes
     CHALLENGES {
         uuid id PK
         smallint poll_duration_minutes
@@ -24,8 +29,9 @@ erDiagram
         uuid student_id PK,FK
     }
     CHALLENGE_RESPONSE_FINALIZATIONS {
-        uuid challenge_id PK,FK
-        uuid student_id PK,FK
+        uuid id PK
+        uuid challenge_id FK
+        uuid student_id FK
         timestamptz first_valid_received_at
         timestamptz revision_deadline_at
         text outcome
@@ -33,17 +39,50 @@ erDiagram
         timestamptz finalized_at
         text lifecycle_policy_version
     }
+    PROVIDER_POLL_ASSOCIATIONS {
+        uuid id PK
+        uuid challenge_id FK
+        uuid publication_outbox_id FK
+        text provider_poll_id
+        text provider_chat_id
+    }
+    PROVIDER_POLL_CLOSURE_EVIDENCE {
+        uuid id PK
+        uuid provider_poll_association_id FK
+        text evidence_source
+        uuid inbound_update_id FK
+        uuid close_outbox_id FK
+        timestamptz observed_at
+    }
     CHALLENGE_RESPONSE_HISTORY {
         uuid id PK
         uuid challenge_id FK
         uuid student_id FK
         timestamptz received_at
+        text acceptance_disposition
     }
     MESSAGE_OUTBOX {
         uuid id PK
         uuid challenge_id FK
         text event_type
+        uuid student_id FK
+        uuid finalization_id FK
+        uuid provider_poll_association_id FK
         text idempotency_key UK
+    }
+    CHALLENGE_SCORE_SETTLEMENTS {
+        uuid id PK
+        uuid challenge_id UK
+        text lifecycle_policy_version_snapshot
+    }
+    POINT_TRANSACTIONS {
+        uuid id PK
+        uuid challenge_id FK
+        uuid student_id FK
+        uuid finalization_id FK
+        uuid final_response_history_id FK
+        text outcome
+        integer points
     }
 ```
 
