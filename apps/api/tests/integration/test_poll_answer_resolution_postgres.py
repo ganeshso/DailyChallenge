@@ -99,6 +99,7 @@ def _make_scenario(
     eligible_student_id: UUID | None = None,
     eligible_display_name_snapshot: str = "DC67 eligible student",
     challenge_date: date | None = None,
+    lifecycle_policy_version: str = "legacy-current-v1",
 ) -> tuple[
     Challenge,
     StudentExternalIdentity | None,
@@ -173,6 +174,18 @@ def _make_scenario(
             ),
             {"id": linked_student_id, "grade": grade_id},
         )
+    policy_settings = (
+        {
+            "poll_duration_minutes": 240,
+            "answer_revision_minutes": 5,
+            "participation_threshold_percent": 60,
+            "participation_evaluation_delay_minutes": 60,
+            "private_explanation_delay_minutes": 60,
+            "early_completion_threshold_percent": 100,
+        }
+        if lifecycle_policy_version == "participation-v1"
+        else {}
+    )
     challenge = Challenge(
         learning_group_id=group_id,
         question_id=question,
@@ -180,6 +193,8 @@ def _make_scenario(
         challenge_date=challenge_date or date.today(),
         time_zone="Asia/Kolkata",
         closes_at=now + timedelta(days=1),
+        lifecycle_policy_version=lifecycle_policy_version,
+        **policy_settings,
     )
     session.add(challenge)
     session.flush()
@@ -213,8 +228,14 @@ def _make_scenario(
             )
         )
     session.flush()
-    challenge.status = "published"
     challenge.published_at = publication_at or now - timedelta(minutes=5)
+    challenge.status = "published"
+    if lifecycle_policy_version == "participation-v1":
+        participant_count = extra_participants + 1
+        challenge.closes_at = challenge.published_at + timedelta(minutes=240)
+        challenge.eligible_participant_count = participant_count
+        challenge.participation_required_count = (participant_count * 60 + 99) // 100
+        challenge.early_completion_required_count = participant_count
     session.flush()
     if challenge_status == "closed":
         challenge.status = "closed"
@@ -943,6 +964,52 @@ def _add_poll_answer(
     session.add(inbox)
     session.flush()
     return inbox
+
+
+def test_participation_policy_quarantines_stale_validated_receipt_with_payload(
+    integration_session: Session, profile_identity: UUID
+) -> None:
+    challenge, _identity, first_inbox, first_option, second_option = _make_scenario(
+        integration_session,
+        profile_identity,
+        lifecycle_policy_version="participation-v1",
+    )
+    payload_template = dict(first_inbox.normalized_payload)
+    accepted = _process(integration_session, first_inbox)
+    assert accepted.disposition == "accepted"
+    integration_session.flush()
+
+    stale_inbox = _add_poll_answer(
+        integration_session,
+        first_inbox,
+        payload_template=payload_template,
+        sequence=76,
+        option_ids=[1],
+        persistent_ids=["stable-second"],
+    )
+    stale_result = _process(integration_session, stale_inbox)
+    assert stale_result.disposition == "quarantined"
+    assert stale_inbox.status == "quarantined"
+    assert stale_inbox.last_error_code == "poll_response_stale_evidence_preserved"
+    assert stale_inbox.normalized_payload == {
+        **payload_template,
+        "option_ids": [1],
+        "option_persistent_ids": ["stable-second"],
+    }
+    assert (
+        integration_session.scalar(
+            select(func.count())
+            .select_from(ChallengeResponseHistory)
+            .where(ChallengeResponseHistory.challenge_id == challenge.id)
+        )
+        == 1
+    )
+    response = integration_session.scalar(
+        select(ChallengeResponse).where(ChallengeResponse.challenge_id == challenge.id)
+    )
+    assert response is not None
+    assert response.selected_question_option_id == first_option
+    assert response.selected_question_option_id != second_option
 
 
 def test_provider_poll_association_is_private_and_uniquely_indexed(

@@ -83,6 +83,8 @@ def settle_challenge(
         if initial_group is None:
             raise _not_found()
         _authorize_group(current, initial_group)
+        if initial.lifecycle_policy_version == "participation-v1":
+            raise _not_ready()
         if initial.status != "closed" or initial.closed_at is None:
             raise _not_settleable()
 

@@ -88,6 +88,31 @@ def _client_for(integration_session: Session, current: ActiveUserProfile) -> Tes
     return TestClient(app)
 
 
+def test_participation_policy_refuses_legacy_current_response_scoring(
+    integration_session: Session, profile_identity: UUID
+) -> None:
+    challenge, _identity, _inbox, _correct_option, _incorrect_option = (
+        _scoring_scenario(
+            integration_session,
+            profile_identity,
+            challenge_status="closed",
+            lifecycle_policy_version="participation-v1",
+        )
+    )
+    with pytest.raises(HTTPException) as blocked:
+        settle_challenge(integration_session, _teacher(profile_identity), challenge.id)
+    assert blocked.value.status_code == 409
+    assert blocked.value.detail == "settlement_not_ready"
+    assert (
+        integration_session.scalar(
+            select(func.count())
+            .select_from(ChallengeScoreSettlement)
+            .where(ChallengeScoreSettlement.challenge_id == challenge.id)
+        )
+        == 0
+    )
+
+
 def test_dc73_settlement_waits_for_inbound_and_is_idempotent(
     integration_session: Session, profile_identity: UUID
 ) -> None:

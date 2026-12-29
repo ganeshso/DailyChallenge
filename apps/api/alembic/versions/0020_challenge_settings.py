@@ -120,11 +120,17 @@ def upgrade() -> None:
         "private_explanation_delay_minutes IS NULL AND "
         "early_completion_threshold_percent IS NULL) OR "
         "(lifecycle_policy_version='participation-v1' AND "
+        "poll_duration_minutes IS NOT NULL AND "
         "poll_duration_minutes BETWEEN 1 AND 600 AND "
+        "answer_revision_minutes IS NOT NULL AND "
         "answer_revision_minutes BETWEEN 1 AND 60 AND "
+        "participation_threshold_percent IS NOT NULL AND "
         "participation_threshold_percent BETWEEN 1 AND 100 AND "
+        "participation_evaluation_delay_minutes IS NOT NULL AND "
         "participation_evaluation_delay_minutes BETWEEN 1 AND 600 AND "
+        "private_explanation_delay_minutes IS NOT NULL AND "
         "private_explanation_delay_minutes BETWEEN 1 AND 600 AND "
+        "early_completion_threshold_percent IS NOT NULL AND "
         "early_completion_threshold_percent BETWEEN 1 AND 100)",
         schema="public",
     )
@@ -134,8 +140,11 @@ def upgrade() -> None:
         "(eligible_participant_count IS NULL AND "
         "participation_required_count IS NULL AND "
         "early_completion_required_count IS NULL) OR "
-        "(eligible_participant_count > 0 AND "
+        "(eligible_participant_count IS NOT NULL AND "
+        "eligible_participant_count > 0 AND "
+        "participation_required_count IS NOT NULL AND "
         "participation_required_count BETWEEN 1 AND eligible_participant_count AND "
+        "early_completion_required_count IS NOT NULL AND "
         "early_completion_required_count BETWEEN 1 AND eligible_participant_count)",
         schema="public",
     )
