@@ -99,10 +99,8 @@ def finalize_due_response_evidence(
                 .order_by(ChallengeParticipant.student_id)
                 .with_for_update()
             ).all()
+            limit_reached = False
             for participant in participants:
-                if finalized >= limit:
-                    session.commit()
-                    return finalized
                 existing = session.scalar(
                     select(ChallengeResponseFinalization.id).where(
                         ChallengeResponseFinalization.challenge_id == challenge.id,
@@ -196,12 +194,18 @@ def finalize_due_response_evidence(
                 session.add(finalization)
                 session.flush()
                 finalized += 1
+                if finalized >= limit:
+                    limit_reached = True
+                    break
             if challenge.status == "closed" or challenge.closed_at is not None:
                 outbox_repository.suppress_pending_participation_encouragement(
                     session, challenge.id
                 )
             else:
                 _stage_due_participation_encouragement(session, challenge)
+            if limit_reached:
+                session.commit()
+                return finalized
         session.commit()
     return finalized
 

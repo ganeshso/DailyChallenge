@@ -1604,6 +1604,104 @@ def test_dc79_unfinalized_answer_does_not_count_but_finalized_threshold_stages(
     )
 
 
+def test_dc79_limit_reached_stages_threshold_with_finalization_atomically(
+    integration_session: Session, profile_identity: UUID
+) -> None:
+    from app.modules.messaging.finalization_service import (
+        PARTICIPATION_ENCOURAGEMENT_EVENT,
+    )
+
+    now = integration_session.scalar(select(func.clock_timestamp()))
+    publication_at = now - timedelta(minutes=10)
+    bot_id = 8_000_000_000 + uuid4().int % 900_000_000
+    challenge, identity, inbox, _first_option, _second_option = _make_scenario(
+        integration_session,
+        profile_identity,
+        lifecycle_policy_version="participation-v1",
+        account_id=str(bot_id),
+        bot_id=bot_id,
+        extra_participants=2,
+        publication_at=publication_at,
+        receipt_at=publication_at + timedelta(minutes=1),
+        identity_verified_at=publication_at - timedelta(minutes=1),
+        participation_threshold_percent=34,
+        participation_evaluation_delay_minutes=5,
+    )
+    assert identity is not None
+    assert challenge.participation_required_count == 2
+    assert challenge.early_completion_required_count == 3
+    first_two_participants = integration_session.scalars(
+        select(ChallengeParticipant.student_id)
+        .where(ChallengeParticipant.challenge_id == challenge.id)
+        .order_by(ChallengeParticipant.student_id)
+        .limit(2)
+    ).all()
+    assert len(first_two_participants) == 2
+
+    if identity.student_id in first_two_participants:
+        assert _process(integration_session, inbox).disposition == "accepted"
+    for index, student_id in enumerate(first_two_participants):
+        if student_id == identity.student_id:
+            continue
+        _record_participation_answer(
+            integration_session,
+            challenge,
+            inbox,
+            student_id,
+            sequence=78 + index,
+            received_at=publication_at + timedelta(minutes=2 + index),
+        )
+
+    sessions = sessionmaker(
+        bind=integration_session.connection(),
+        class_=Session,
+        expire_on_commit=False,
+        join_transaction_mode="create_savepoint",
+    )
+    assert (
+        finalize_due_response_evidence(
+            sessions, provider_account_id=inbox.provider_account_id, limit=2
+        )
+        == 2
+    )
+    assert (
+        integration_session.scalar(
+            select(func.count())
+            .select_from(ChallengeResponseFinalization)
+            .where(ChallengeResponseFinalization.challenge_id == challenge.id)
+        )
+        == 2
+    )
+    assert (
+        integration_session.scalar(
+            select(func.count())
+            .select_from(MessageOutbox)
+            .where(
+                MessageOutbox.challenge_id == challenge.id,
+                MessageOutbox.event_type == PARTICIPATION_ENCOURAGEMENT_EVENT,
+            )
+        )
+        == 1
+    )
+    assert (
+        finalize_due_response_evidence(
+            sessions, provider_account_id=inbox.provider_account_id, limit=2
+        )
+        == 0
+    )
+    assert (
+        integration_session.scalar(
+            select(func.count())
+            .select_from(MessageOutbox)
+            .where(
+                MessageOutbox.challenge_id == challenge.id,
+                MessageOutbox.event_type == PARTICIPATION_ENCOURAGEMENT_EVENT,
+            )
+        )
+        == 1
+    )
+
+
 def test_dc79_withdrawn_finalization_is_not_participation(
     integration_session: Session, profile_identity: UUID
 ) -> None:
