@@ -202,6 +202,13 @@ def claim_due_inbound_updates(
                         (MessagingInboundUpdate.status == "processing")
                         & (MessagingInboundUpdate.lease_expires_at <= now)
                     ),
+                    (
+                        (MessagingInboundUpdate.status == "quarantined")
+                        & (
+                            MessagingInboundUpdate.last_error_code
+                            == "poll_response_stale_evidence_preserved"
+                        )
+                    ),
                 )
                 & (MessagingInboundUpdate.provider == PROVIDER_TELEGRAM)
                 & (MessagingInboundUpdate.provider_account_id == provider_account_id)

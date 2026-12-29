@@ -1,10 +1,10 @@
 # Core Domain Database ERD
 
-DC-78 implements lifecycle settings and frozen participant/required-count columns on `challenges`; the later response-finalization and messaging overlay below remains proposed.
+DC-78 implements lifecycle settings and frozen participant/required-count columns on `challenges`. DC-83 implements `challenge_response_finalizations` and the history acceptance disposition; the remaining messaging and provider-closure overlay below is still proposed.
 
 ## DC-77 proposed participation and finalization design
 
-This overlay is **accepted design, not implemented**. It shows the additive policy snapshot and one terminal outcome per eligible participant. Existing response history and provider-neutral outbox are reused. Same-challenge composite foreign keys enforce finalization/history, participant, and original poll-association relationships; recipient-specific partial indexes allow one private intent per student/event while preserving one group intent per challenge/event. See [ADR-013](decisions/ADR-013-participation-answer-finalization-and-explanations.md) for exact checks, cardinality, and lifecycle semantics.
+This overlay combines implemented DC-78/DC-83 data with accepted future DC-79/80/81/82/84 design. `CHALLENGE_RESPONSE_FINALIZATIONS` and `CHALLENGE_RESPONSE_HISTORY.acceptance_disposition` are implemented by revision `0021_response_finalization`. Explanation outbox fields and provider-closure evidence remain proposed. See [ADR-013](decisions/ADR-013-participation-answer-finalization-and-explanations.md) for exact checks, cardinality, and lifecycle semantics.
 
 ![Proposed DC-77 participation and answer finalization ERD](images/dc77-participation-finalization-erd.svg)
 
@@ -91,7 +91,7 @@ erDiagram
     }
 ```
 
-This diagram shows implemented application tables, including DC-53 challenges, DC-55 participant snapshots, the DC-57 outbox, the DC-60 Telegram group mapping, the DC-65 inbound inbox, DC-66 identities, and the DC-67 original poll association. `CHALLENGES` is implemented in revision `0007_challenges`; `CHALLENGE_PARTICIPANTS` in `0008_challenge_participants`; `MESSAGE_OUTBOX` in `0009_message_outbox` with provider-reference checks in `0010_outbox_refs`; `TELEGRAM_GROUP_MAPPINGS` in `0011_telegram_group_mappings`; `MESSAGING_INBOUND_UPDATES` in `0012_messaging_inbound_updates`; `STUDENT_EXTERNAL_IDENTITIES` and `STUDENT_IDENTITY_LINK_REQUESTS` in `0013_student_identity_linking` with one-way lifecycle guards in `0014_identity_lifecycle`; `PROVIDER_POLL_ASSOCIATIONS` in `0015_provider_poll_associations`. `auth_users` represents the externally managed Supabase `auth.users` table. Column types and constraints are detailed in [Database Design](04-Database-Design.md).
+This diagram shows implemented application tables, including DC-53 challenges, DC-55 participant snapshots, the DC-57 outbox, the DC-60 Telegram group mapping, the DC-65 inbound inbox, DC-66 identities, the DC-67 original poll association, DC-68 response history, and DC-83 finalizations. `CHALLENGE_RESPONSE_FINALIZATIONS` and the response-history acceptance disposition are implemented in revision `0021_response_finalization`. Explanation and provider-closure overlay entities remain proposed. Other migration references are detailed in [Database Design](04-Database-Design.md).
 
 ```mermaid
 erDiagram

@@ -99,8 +99,14 @@ def _persist_intent(
             )
         )
         if lifecycle_policy == "participation-v1":
-            _quarantine_stale_inbox(inbox)
-            return ResponseProcessingResult(True, "quarantined")
+            _append_history(
+                session,
+                response,
+                intent,
+                "stale_sequence",
+            )
+            _complete_inbox(inbox, "poll_response_stale")
+            return ResponseProcessingResult(True, "stale")
         _complete_inbox(inbox, "poll_response_stale")
         return ResponseProcessingResult(True, "stale")
 
@@ -140,6 +146,17 @@ def _persist_intent(
         response.received_at = intent.received_at
     session.flush()
 
+    _append_history(session, response, intent, "applied_current")
+    _complete_inbox(inbox, "poll_response_accepted")
+    return ResponseProcessingResult(True, "accepted", is_correct)
+
+
+def _append_history(
+    session: Session,
+    response: ChallengeResponse,
+    intent: ValidatedResponseIntent,
+    acceptance_disposition: str,
+) -> None:
     session.add(
         ChallengeResponseHistory(
             challenge_response_id=response.id,
@@ -148,7 +165,8 @@ def _persist_intent(
             inbound_update_id=intent.inbound_update_id,
             external_identity_id=intent.external_identity_id,
             provider_poll_association_id=intent.poll_association_id,
-            action=status,
+            action="answered" if intent.action == "answer" else "retracted",
+            acceptance_disposition=acceptance_disposition,
             selected_option_index=intent.selected_option_index,
             selected_question_option_id=intent.selected_question_option_id,
             sequence_epoch=intent.sequence_epoch,
@@ -157,18 +175,6 @@ def _persist_intent(
         )
     )
     session.flush()
-    _complete_inbox(inbox, "poll_response_accepted")
-    return ResponseProcessingResult(True, "accepted", is_correct)
-
-
-def _quarantine_stale_inbox(inbox: MessagingInboundUpdate) -> None:
-    """Retain validated stale evidence for the later participation finalizer."""
-    inbox.status = "quarantined"
-    inbox.claimed_at = None
-    inbox.lease_expires_at = None
-    inbox.claim_token = None
-    inbox.processed_at = func.clock_timestamp()
-    inbox.last_error_code = "poll_response_stale_evidence_preserved"
 
 
 def _complete_inbox(inbox: MessagingInboundUpdate, error_code: str) -> None:
