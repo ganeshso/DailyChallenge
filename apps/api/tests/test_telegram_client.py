@@ -4,6 +4,7 @@ import json
 import ssl
 import traceback
 from collections.abc import Mapping
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import pytest
@@ -496,7 +497,10 @@ def test_poll_message_and_close_use_exact_minimal_regular_poll_fields() -> None:
 
     transport = MutationTransport()
     client = TelegramBotClient(settings(), transport)
-    poll = client.send_poll(-10055, "Question?", ("First", "Second"))
+    closes_at = datetime.now(UTC) + timedelta(minutes=10)
+    poll = client.send_poll(
+        -10055, "Question?", ("First", "Second"), closes_at=closes_at
+    )
     client.stop_poll(-10055, poll.message_id, poll.poll_id)
     message = client.send_message(-10055, "Group message")
 
@@ -513,10 +517,25 @@ def test_poll_message_and_close_use_exact_minimal_regular_poll_fields() -> None:
             "allows_revoting": True,
             "shuffle_options": False,
             "allow_adding_options": False,
+            "close_date": int(closes_at.timestamp()),
         },
         {"chat_id": -10055, "message_id": 71},
         {"chat_id": -10055, "text": "Group message"},
     ]
+
+
+def test_send_poll_rejects_deadline_inside_provider_minimum_window() -> None:
+    transport = FakeTransport()
+    client = TelegramBotClient(settings(), transport)
+    with pytest.raises(MessagingProviderError) as error:
+        client.send_poll(
+            -10055,
+            "Question?",
+            ("First", "Second"),
+            closes_at=datetime.now(UTC) + timedelta(seconds=4),
+        )
+    assert error.value.code is MessagingErrorCode.STALE_PUBLICATION
+    assert transport.calls == []
 
 
 def test_send_poll_returns_persistent_option_ids_in_display_order() -> None:

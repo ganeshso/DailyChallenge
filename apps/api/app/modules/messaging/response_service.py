@@ -7,6 +7,7 @@ from sqlalchemy import func, select
 from sqlalchemy.orm import Session, sessionmaker
 
 from app.core.config import Settings
+from app.modules.challenges.models import Challenge
 from app.modules.messaging.inbound_repository import (
     InboundClaim,
 )
@@ -92,6 +93,14 @@ def _persist_intent(
         response.last_sequence_epoch,
         response.last_provider_sequence,
     ):
+        lifecycle_policy = session.scalar(
+            select(Challenge.lifecycle_policy_version).where(
+                Challenge.id == intent.challenge_id
+            )
+        )
+        if lifecycle_policy == "participation-v1":
+            _quarantine_stale_inbox(inbox)
+            return ResponseProcessingResult(True, "quarantined")
         _complete_inbox(inbox, "poll_response_stale")
         return ResponseProcessingResult(True, "stale")
 
@@ -150,6 +159,16 @@ def _persist_intent(
     session.flush()
     _complete_inbox(inbox, "poll_response_accepted")
     return ResponseProcessingResult(True, "accepted", is_correct)
+
+
+def _quarantine_stale_inbox(inbox: MessagingInboundUpdate) -> None:
+    """Retain validated stale evidence for the later participation finalizer."""
+    inbox.status = "quarantined"
+    inbox.claimed_at = None
+    inbox.lease_expires_at = None
+    inbox.claim_token = None
+    inbox.processed_at = func.clock_timestamp()
+    inbox.last_error_code = "poll_response_stale_evidence_preserved"
 
 
 def _complete_inbox(inbox: MessagingInboundUpdate, error_code: str) -> None:

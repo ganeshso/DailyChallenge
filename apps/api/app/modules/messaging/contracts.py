@@ -1,5 +1,6 @@
 """Validated, provider-neutral messaging requests and results."""
 
+from datetime import UTC, datetime
 from typing import Annotated
 from uuid import UUID
 
@@ -34,8 +35,16 @@ class PublishPollRequest(_Contract):
     learning_group_id: UUID
     question_id: UUID
     question_text: NonBlank
+    closes_at: datetime | None = None
     options: tuple[PollOption, ...] = Field(min_length=2)
     idempotency_key: NonBlank
+
+    @field_validator("closes_at")
+    @classmethod
+    def require_aware_close_time(cls, value: datetime | None) -> datetime | None:
+        if value is not None and (value.tzinfo is None or value.utcoffset() is None):
+            raise ValueError("Poll close time must include a timezone.")
+        return value.astimezone(UTC) if value is not None else None
 
     @field_validator("options")
     @classmethod

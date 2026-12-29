@@ -70,7 +70,7 @@ def test_alembic_configuration_has_no_database_url() -> None:
     baseline = script.get_revision("0001_empty_baseline")
     assert baseline is not None
     assert baseline.down_revision is None
-    assert script.get_heads() == ["0019_badges"]
+    assert script.get_heads() == ["0020_challenge_settings"]
     assert script.get_revision("0002_user_profiles").down_revision == baseline.revision
     assert (
         script.get_revision("0003_students_and_classes").down_revision
@@ -199,6 +199,16 @@ def test_challenge_model_is_registered_with_approved_constraints() -> None:
         "challenge_date",
         "time_zone",
         "status",
+        "lifecycle_policy_version",
+        "poll_duration_minutes",
+        "answer_revision_minutes",
+        "participation_threshold_percent",
+        "participation_evaluation_delay_minutes",
+        "private_explanation_delay_minutes",
+        "early_completion_threshold_percent",
+        "eligible_participant_count",
+        "participation_required_count",
+        "early_completion_required_count",
         "closes_at",
         "published_at",
         "closed_at",
@@ -213,6 +223,10 @@ def test_challenge_model_is_registered_with_approved_constraints() -> None:
         "fk_challenges_creator",
         "ck_challenges_status",
         "ck_challenges_timezone_nonblank",
+        "ck_challenges_lifecycle_policy_version",
+        "ck_challenges_lifecycle_settings",
+        "ck_challenges_participation_counts",
+        "ck_challenges_lifecycle_policy_snapshot",
         "ck_challenges_lifecycle_timestamps",
     }
 

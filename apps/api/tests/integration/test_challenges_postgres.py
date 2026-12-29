@@ -37,6 +37,91 @@ def rejected(
     raise AssertionError("Expected database operation to be rejected")
 
 
+def test_participation_policy_checks_reject_null_settings_and_partial_counts(
+    integration_session: Session, profile_identity
+) -> None:
+    group = integration_session.execute(
+        text(
+            "INSERT INTO learning_groups(name,owner_user_profile_id) "
+            "VALUES (:name,:owner) RETURNING id"
+        ),
+        {"name": f"DC78 null check {uuid4()}", "owner": profile_identity},
+    ).scalar_one()
+    challenge_id = integration_session.execute(
+        text(
+            "INSERT INTO challenges(learning_group_id,question_id,"
+            "created_by_user_profile_id,challenge_date,time_zone,closes_at) "
+            "SELECT :group,id,:creator,current_date,'Asia/Kolkata', "
+            "now()+interval '1 day' "
+            "FROM questions WHERE status='published' LIMIT 1 RETURNING id"
+        ),
+        {"group": group, "creator": profile_identity},
+    ).scalar_one()
+    integration_session.execute(
+        text(
+            "UPDATE challenges SET lifecycle_policy_version='participation-v1',"
+            "poll_duration_minutes=240,answer_revision_minutes=5,"
+            "participation_threshold_percent=60,"
+            "participation_evaluation_delay_minutes=60,"
+            "private_explanation_delay_minutes=60,"
+            "early_completion_threshold_percent=100 WHERE id=:id"
+        ),
+        {"id": challenge_id},
+    )
+    setting_names = (
+        "poll_duration_minutes",
+        "answer_revision_minutes",
+        "participation_threshold_percent",
+        "participation_evaluation_delay_minutes",
+        "private_explanation_delay_minutes",
+        "early_completion_threshold_percent",
+    )
+    for setting_name in setting_names:
+        rejected(
+            integration_session,
+            f"UPDATE challenges SET {setting_name}=NULL WHERE id=:id",
+            {"id": challenge_id},
+            sqlstate="23514",
+            constraint="ck_challenges_lifecycle_settings",
+        )
+    rejected(
+        integration_session,
+        "UPDATE challenges SET status='published',published_at=now(),"
+        "closes_at=now()+interval '240 minutes' WHERE id=:id",
+        {"id": challenge_id},
+        sqlstate="23514",
+        constraint="ck_challenges_lifecycle_policy_snapshot",
+    )
+    legacy_challenge_id = integration_session.execute(
+        text(
+            "INSERT INTO challenges(learning_group_id,question_id,"
+            "created_by_user_profile_id,challenge_date,time_zone,closes_at) "
+            "SELECT :group,id,:creator,current_date + 1,'Asia/Kolkata', "
+            "now()+interval '1 day' FROM questions WHERE status='published' "
+            "LIMIT 1 RETURNING id"
+        ),
+        {"group": group, "creator": profile_identity},
+    ).scalar_one()
+    rejected(
+        integration_session,
+        "UPDATE challenges SET eligible_participant_count=2,"
+        "participation_required_count=NULL,early_completion_required_count=2 "
+        "WHERE id=:id",
+        {"id": legacy_challenge_id},
+        sqlstate="23514",
+        constraint="ck_challenges_participation_counts",
+    )
+    rejected(
+        integration_session,
+        "UPDATE challenges SET eligible_participant_count=2,"
+        "participation_required_count=0,early_completion_required_count=2 "
+        "WHERE id=:id",
+        {"id": legacy_challenge_id},
+        sqlstate="23514",
+        constraint="ck_challenges_participation_counts",
+    )
+
+
 def test_challenge_constraints_lifecycle_and_access(
     integration_session: Session, profile_identity
 ) -> None:

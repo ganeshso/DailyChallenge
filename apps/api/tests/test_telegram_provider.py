@@ -3,6 +3,7 @@
 import asyncio
 import base64
 import json
+from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from uuid import uuid4
 
@@ -39,8 +40,10 @@ class _Client:
         self.calls.append(("getMe",))
         return SimpleNamespace(bot_id=self.bot_id)
 
-    def send_poll(self, chat_id: int, question: str, options: tuple[str, ...]):
-        self.calls.append(("sendPoll", chat_id, question, options))
+    def send_poll(
+        self, chat_id: int, question: str, options: tuple[str, ...], closes_at=None
+    ):
+        self.calls.append(("sendPoll", chat_id, question, options, closes_at))
         return self.poll
 
     def stop_poll(self, chat_id: int, message_id: int, poll_id: str) -> None:
@@ -114,8 +117,25 @@ def test_publish_uses_captured_destination_and_stable_regular_poll_content() -> 
     assert client.calls == [
         ("configured",),
         ("getMe",),
-        ("sendPoll", -10055, "Which is first?", ("First", "Second")),
+        ("sendPoll", -10055, "Which is first?", ("First", "Second"), None),
     ]
+
+
+def test_publish_passes_frozen_deadline_to_telegram_client() -> None:
+    request = _request().model_copy(
+        update={"closes_at": datetime.now(UTC) + timedelta(minutes=60)}
+    )
+    client = _Client()
+    asyncio.run(
+        _provider(client).publish_poll(
+            request,
+            dispatch_context=TelegramDispatchContext(
+                request.challenge_id, request.learning_group_id, -10055
+            ),
+        )
+    )
+    send = next(call for call in client.calls if call[0] == "sendPoll")
+    assert send[-1] == request.closes_at
 
 
 def test_missing_or_inactive_mapping_fails_closed() -> None:

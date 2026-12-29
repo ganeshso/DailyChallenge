@@ -106,24 +106,20 @@ def test_challenge_create_persists_draft_and_maps_duplicate_conflict(
         closes_at=local_now.replace(hour=23, minute=59, second=59, microsecond=0),
     )
 
-    invalid_day = ChallengeCreate(
-        learning_group_id=group_id,
-        question_id=question_id,
-        challenge_date=local_now.date(),
-        closes_at=local_now + timedelta(days=1),
-    )
-
     with Session(
         bind=integration_session.connection(),
         join_transaction_mode="create_savepoint",
         expire_on_commit=False,
     ) as service_session:
-        with pytest.raises(HTTPException) as invalid_deadline:
-            services.create_challenge(service_session, current, invalid_day)
-        assert invalid_deadline.value.status_code == 422
         created = services.create_challenge(service_session, current, request)
         assert created.status == "draft"
         assert created.created_by_user_profile_id == identity
+        assert created.poll_duration_minutes == 240
+        assert created.answer_revision_minutes == 5
+        assert created.participation_threshold_percent == 60
+        assert created.participation_evaluation_delay_minutes == 60
+        assert created.private_explanation_delay_minutes == 60
+        assert created.early_completion_threshold_percent == 100
 
         with pytest.raises(HTTPException) as error:
             services.create_challenge(service_session, current, request)
@@ -177,16 +173,28 @@ def test_challenge_create_persists_draft_and_maps_duplicate_conflict(
             service_session,
             current,
             created.id,
-            ChallengeUpdate(time_zone="Asia/Colombo"),
+            ChallengeUpdate(
+                time_zone="Asia/Colombo",
+                poll_duration_minutes=120,
+                answer_revision_minutes=7,
+                participation_threshold_percent=60,
+                participation_evaluation_delay_minutes=90,
+                private_explanation_delay_minutes=30,
+                early_completion_threshold_percent=100,
+            ),
         )
         assert changed_zone.time_zone == "Asia/Colombo"
         assert changed_zone.closes_at == original_deadline
+        assert changed_zone.poll_duration_minutes == 120
+        assert changed_zone.answer_revision_minutes == 7
+        assert changed_zone.participation_evaluation_delay_minutes == 90
+        assert changed_zone.private_explanation_delay_minutes == 30
         with pytest.raises(HTTPException) as mismatched_zone:
             services.update_challenge(
                 service_session,
                 current,
                 created.id,
-                ChallengeUpdate(time_zone="Pacific/Kiritimati"),
+                ChallengeUpdate(time_zone="Not/AZone"),
             )
         assert mismatched_zone.value.status_code == 422
 
@@ -241,6 +249,34 @@ def test_challenge_create_persists_draft_and_maps_duplicate_conflict(
 
         published = services.publish_challenge(service_session, current, created.id)
         assert published.status == "published"
+        assert published.closes_at == published.published_at + timedelta(
+            minutes=published.poll_duration_minutes
+        )
+        assert published.eligible_participant_count == 1
+        assert published.participation_required_count == 1
+        assert published.early_completion_required_count == 1
+        poll_payload = service_session.execute(
+            text(
+                "SELECT payload FROM message_outbox "
+                "WHERE challenge_id=:id AND event_type='challenge_published'"
+            ),
+            {"id": created.id},
+        ).scalar_one()
+        assert (
+            datetime.fromisoformat(
+                str(poll_payload["closes_at"]).replace("Z", "+00:00")
+            )
+            == published.closes_at
+        )
+        assert "first valid answer" in poll_payload["question_text"]
+        with pytest.raises(HTTPException) as frozen_settings:
+            services.update_challenge(
+                service_session,
+                current,
+                created.id,
+                ChallengeUpdate(poll_duration_minutes=120),
+            )
+        assert frozen_settings.value.status_code == 409
         assert (
             service_session.execute(
                 text("SELECT status FROM challenges WHERE id=:id"),

@@ -115,6 +115,75 @@ def test_publication_claim_locks_group_mapping_then_outbox(monkeypatch) -> None:
     assert event.attempt_count == 1
 
 
+def test_publication_claim_rejects_expired_new_policy_deadline(monkeypatch) -> None:
+    closes_at = datetime.now(UTC) + timedelta(seconds=3)
+    request = _request().model_copy(update={"closes_at": closes_at})
+    event = SimpleNamespace(
+        id=uuid4(),
+        challenge_id=request.challenge_id,
+        event_type="challenge_published",
+        delivery_status="pending",
+        available_at=datetime.now(UTC) - timedelta(seconds=1),
+        attempt_count=0,
+        claimed_at=None,
+        sent_at=None,
+        payload=request.model_dump(mode="json"),
+        idempotency_key=request.idempotency_key,
+        last_error=None,
+    )
+    group = SimpleNamespace(id=request.learning_group_id, status="active")
+    mapping = SimpleNamespace(telegram_chat_id=-10055, registration_status="active")
+    challenge = SimpleNamespace(
+        id=request.challenge_id,
+        learning_group_id=request.learning_group_id,
+        question_id=request.question_id,
+        status="published",
+        closes_at=closes_at,
+        lifecycle_policy_version="participation-v1",
+    )
+
+    class Session:
+        scalar_count = 0
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return None
+
+        def scalar(self, _statement):
+            self.scalar_count += 1
+            return challenge if self.scalar_count == 1 else event
+
+        def commit(self):
+            return None
+
+        def rollback(self):
+            return None
+
+    class Sessions:
+        def __call__(self):
+            return Session()
+
+    monkeypatch.setattr(
+        "app.modules.messaging.dispatcher.group_repository.get_group",
+        lambda *_args, **_kwargs: group,
+    )
+    monkeypatch.setattr(
+        "app.modules.messaging.dispatcher.telegram_group_repository.get_mapping",
+        lambda *_args, **_kwargs: mapping,
+    )
+
+    claimed, terminal = _claim_telegram_publication(
+        Sessions(), _PublicationCandidate(event.id, challenge.id, group.id)
+    )
+
+    assert claimed is None
+    assert terminal is True
+    assert event.delivery_status == "failed"
+    assert event.last_error == MessagingErrorCode.STALE_PUBLICATION.value
+
+
 def test_dispatch_passes_context_only_after_claim_commit(monkeypatch) -> None:
     request = _request()
     context = TelegramDispatchContext(

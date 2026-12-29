@@ -4,10 +4,18 @@ from datetime import date, datetime
 from typing import Literal
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 ChallengeStatus = Literal["draft", "published", "closed", "cancelled"]
 DEFAULT_CHALLENGE_TIME_ZONE = "Asia/Kolkata"
+DEFAULT_LIFECYCLE_SETTINGS = {
+    "poll_duration_minutes": 240,
+    "answer_revision_minutes": 5,
+    "participation_threshold_percent": 60,
+    "participation_evaluation_delay_minutes": 60,
+    "private_explanation_delay_minutes": 60,
+    "early_completion_threshold_percent": 100,
+}
 
 
 class ChallengeCreate(BaseModel):
@@ -19,7 +27,19 @@ class ChallengeCreate(BaseModel):
     question_id: UUID
     challenge_date: date
     time_zone: str = DEFAULT_CHALLENGE_TIME_ZONE
-    closes_at: datetime
+    closes_at: datetime | None = None
+    poll_duration_minutes: int = Field(default=240, ge=1, le=600, strict=True)
+    answer_revision_minutes: int = Field(default=5, ge=1, le=60, strict=True)
+    participation_threshold_percent: int = Field(default=60, ge=1, le=100, strict=True)
+    participation_evaluation_delay_minutes: int = Field(
+        default=60, ge=1, le=600, strict=True
+    )
+    private_explanation_delay_minutes: int = Field(
+        default=60, ge=1, le=600, strict=True
+    )
+    early_completion_threshold_percent: int = Field(
+        default=100, ge=1, le=100, strict=True
+    )
 
     @field_validator("time_zone")
     @classmethod
@@ -40,6 +60,20 @@ class ChallengeUpdate(BaseModel):
     challenge_date: date | None = None
     time_zone: str | None = None
     closes_at: datetime | None = None
+    poll_duration_minutes: int | None = Field(default=None, ge=1, le=600, strict=True)
+    answer_revision_minutes: int | None = Field(default=None, ge=1, le=60, strict=True)
+    participation_threshold_percent: int | None = Field(
+        default=None, ge=1, le=100, strict=True
+    )
+    participation_evaluation_delay_minutes: int | None = Field(
+        default=None, ge=1, le=600, strict=True
+    )
+    private_explanation_delay_minutes: int | None = Field(
+        default=None, ge=1, le=600, strict=True
+    )
+    early_completion_threshold_percent: int | None = Field(
+        default=None, ge=1, le=100, strict=True
+    )
 
     @field_validator("time_zone")
     @classmethod
@@ -61,6 +95,7 @@ class ChallengeUpdate(BaseModel):
             "challenge_date",
             "time_zone",
             "closes_at",
+            *DEFAULT_LIFECYCLE_SETTINGS,
         ):
             if (
                 field_name in self.model_fields_set
@@ -83,6 +118,16 @@ class ChallengeResponse(BaseModel):
     time_zone: str
     status: ChallengeStatus
     closes_at: datetime
+    lifecycle_policy_version: str
+    poll_duration_minutes: int | None
+    answer_revision_minutes: int | None
+    participation_threshold_percent: int | None
+    participation_evaluation_delay_minutes: int | None
+    private_explanation_delay_minutes: int | None
+    early_completion_threshold_percent: int | None
+    eligible_participant_count: int | None
+    participation_required_count: int | None
+    early_completion_required_count: int | None
     published_at: datetime | None
     closed_at: datetime | None
     created_at: datetime
