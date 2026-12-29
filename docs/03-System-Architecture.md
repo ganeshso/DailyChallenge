@@ -2,7 +2,9 @@
 
 ## DC-77 proposed lifecycle design
 
-Timed answer finalization and explanation lifecycle are design-only and remain **Proposed** in [ADR-013](decisions/ADR-013-participation-answer-finalization-and-explanations.md). Existing inbound response processing and outbox are implemented; immutable finalization, finalized-participation messaging, and explanation handoffs are future work. Manual one-shot processing is proposed with no scheduler or exact five-minute delivery promise. DC-70 remains the pre-pilot live gate.
+Timed answer finalization and explanation lifecycle are accepted design-only decisions in [ADR-013](decisions/ADR-013-participation-answer-finalization-and-explanations.md). Existing inbound response processing and outbox are implemented; immutable finalization, finalized-participation messaging, and explanation handoffs are future work. Manual one-shot processing is proposed with no scheduler or exact five-minute delivery promise. DC-70 remains the pre-pilot live gate.
+
+All six frozen settings and the accepted notification rules are in ADR-013. The manual lifecycle processor reevaluates due encouragement and incorrect explanations; early-completion closes the poll before the group solution. Correct congratulations with earned badge(s) are staged after settlement.
 
 ## Architectural style
 

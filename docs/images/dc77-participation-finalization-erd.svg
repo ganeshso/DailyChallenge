@@ -17,13 +17,16 @@
   </defs>
   <rect x="15" y="15" width="1090" height="660" rx="10" fill="#ffffff" stroke="#cbd5e1" />
   <text x="40" y="52" class="title">DC-77 proposed additive lifecycle relations (not implemented)</text>
-  <rect x="55" y="100" width="300" height="155" rx="8" class="box" />
+  <rect x="55" y="100" width="300" height="226" rx="8" class="box" />
   <text x="75" y="130" class="title">challenges (existing)</text>
   <text x="75" y="160" class="field">id (PK)</text>
   <text x="75" y="184" class="field">poll_duration_minutes</text>
   <text x="75" y="208" class="field">answer_revision_minutes</text>
   <text x="75" y="232" class="field">participation_threshold_percent</text>
-  <text x="75" y="252" class="field">lifecycle_policy_version</text>
+  <text x="75" y="252" class="field">participation_evaluation_delay_minutes</text>
+  <text x="75" y="274" class="field">private_explanation_delay_minutes</text>
+  <text x="75" y="296" class="field">early_completion_threshold_percent</text>
+  <text x="75" y="318" class="field">lifecycle_policy_version</text>
   <rect x="55" y="340" width="300" height="115" rx="8" class="box" />
   <text x="75" y="370" class="title">challenge_participants (existing)</text>
   <text x="75" y="400" class="field">challenge_id + student_id (PK)</text>
@@ -34,7 +37,7 @@
   <text x="460" y="369" class="field">first_valid_received_at, revision_deadline_at</text>
   <text x="460" y="393" class="field">outcome, final history FK</text>
   <text x="460" y="417" class="field">finalized_at, policy version</text>
-  <text x="460" y="455" class="note">Mutable while unresolved; terminal row immutable</text>
+  <text x="460" y="455" class="note">Absent until ready; terminal row immutable</text>
   <rect x="875" y="95" width="205" height="155" rx="8" class="box" />
   <text x="895" y="125" class="title">response history</text>
   <text x="895" y="155" class="field">append-only validated</text>

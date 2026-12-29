@@ -2,7 +2,7 @@
 
 ## DC-77 proposed participation and finalization design
 
-This overlay is **proposed and not implemented**. It shows the additive policy snapshot and one terminal outcome per eligible participant. Existing response history and provider-neutral outbox are reused. Same-challenge composite foreign keys enforce finalization/history, participant, and original poll-association relationships; recipient-specific partial indexes allow one private explanation per student while preserving one group intent per challenge/event. See [ADR-013](decisions/ADR-013-participation-answer-finalization-and-explanations.md) for exact checks, cardinality, and lifecycle semantics.
+This overlay is **accepted design, not implemented**. It shows the additive policy snapshot and one terminal outcome per eligible participant. Existing response history and provider-neutral outbox are reused. Same-challenge composite foreign keys enforce finalization/history, participant, and original poll-association relationships; recipient-specific partial indexes allow one private intent per student/event while preserving one group intent per challenge/event. See [ADR-013](decisions/ADR-013-participation-answer-finalization-and-explanations.md) for exact checks, cardinality, and lifecycle semantics.
 
 ![Proposed DC-77 participation and answer finalization ERD](images/dc77-participation-finalization-erd.svg)
 
@@ -22,6 +22,9 @@ erDiagram
         smallint poll_duration_minutes
         smallint answer_revision_minutes
         smallint participation_threshold_percent
+        smallint participation_evaluation_delay_minutes
+        smallint private_explanation_delay_minutes
+        smallint early_completion_threshold_percent
         text lifecycle_policy_version
     }
     CHALLENGE_PARTICIPANTS {

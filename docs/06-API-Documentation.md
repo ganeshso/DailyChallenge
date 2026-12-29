@@ -2,11 +2,13 @@
 
 ## DC-77 API impact
 
-DC-77 adds no route. Future staff configuration schemas are described in [Proposed ADR-013](decisions/ADR-013-participation-answer-finalization-and-explanations.md) and must enforce stored-role and group-ownership checks. Future manual lifecycle processing is an operator command, not a public API. No student or webhook response may reveal correctness, frozen selections, explanation content, or raw inbox/outbox evidence.
+DC-77 adds no route. Future staff configuration schemas are described in [Accepted ADR-013](decisions/ADR-013-participation-answer-finalization-and-explanations.md) and must enforce stored-role and group-ownership checks. Future manual lifecycle processing is an operator command, not a public API. No student or webhook response may reveal correctness, frozen selections, explanation content, or raw inbox/outbox evidence.
 
 The existing challenge API paragraph below documents the currently implemented same-local-day deadline validation. That behavior remains in place until a later accepted design is implemented; for new lifecycle-policy challenges, ADR-013 proposes replacing it with a frozen duration from actual publication.
 
 For future `participation-v1` settlement, the existing staff settle route remains the entry point but readiness changes: require one immutable finalization per publication-snapshot participant and complete relevant receipt evidence, then derive ledger references/outcomes from those frozen rows. Provider close-message delivery and provider closure reconciliation do not block points or badges. The complete group explanation handoff is separate and waits for authoritative closure evidence for the original poll. `legacy-current-v1` challenges keep the existing settle contract and current-response/history checks. No route or response schema changes are implemented in DC-77.
+
+Future staff settings retain 240/5/60 and add 60-minute participation evaluation and private explanation delays plus 100% early-completion threshold; all six freeze at publication. No student-facing correctness or explanation response is added.
 
 ## Telegram group mappings (DC-60)
 
