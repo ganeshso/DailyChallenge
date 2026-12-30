@@ -8,6 +8,8 @@ import pytest
 
 from app.core.config import Settings
 from app.modules.messaging.contracts import (
+    GroupMessageRequest,
+    MessageResult,
     PollOption,
     PublishPollRequest,
     PublishPollResult,
@@ -15,7 +17,9 @@ from app.modules.messaging.contracts import (
 from app.modules.messaging.dispatcher import (
     _claim_telegram_publication,
     _ClaimedEvent,
+    _ClaimedTelegramGroupMessage,
     _ClaimedTelegramPublication,
+    _GroupMessageCandidate,
     _PublicationCandidate,
     dispatch_telegram_outbox_events,
 )
@@ -242,6 +246,75 @@ def test_dispatch_passes_context_only_after_claim_commit(monkeypatch) -> None:
 
     assert dispatch_telegram_outbox_events(lambda: None, Provider(), limit=1) == 1
     assert delivered == [context, "recorded"]
+
+
+def test_dispatch_sends_claimed_final_group_explanation_after_commit(
+    monkeypatch,
+) -> None:
+    challenge_id = uuid4()
+    group_id = uuid4()
+    event_id = uuid4()
+    association_id = uuid4()
+    idempotency_key = f"final-group-explanation:{challenge_id}"
+    request = GroupMessageRequest(
+        challenge_id=challenge_id,
+        learning_group_id=group_id,
+        text="Approved explanation.",
+        idempotency_key=idempotency_key,
+    )
+    event = _ClaimedEvent(
+        event_id,
+        challenge_id,
+        "final_group_explanation",
+        idempotency_key,
+        {
+            "challenge_id": str(challenge_id),
+            "learning_group_id": str(group_id),
+            "provider_poll_association_id": str(association_id),
+            "text": request.text,
+            "idempotency_key": idempotency_key,
+        },
+        "original-poll-reference",
+    )
+    context = TelegramDispatchContext(challenge_id, group_id, -10055, 123456789)
+    claimed = _ClaimedTelegramGroupMessage(event, request, context)
+    committed = False
+    outcomes: list[object] = []
+
+    class Provider:
+        requires_locked_publication_dispatch = True
+
+        async def send_group_message(self, actual_request, *, dispatch_context):
+            assert committed is True
+            assert actual_request == request
+            assert dispatch_context == context
+            return MessageResult(message_reference="telegram-message:v1:-10055:702")
+
+    def claim(*_args, **_kwargs):
+        nonlocal committed
+        committed = True
+        return claimed
+
+    monkeypatch.setattr(
+        "app.modules.messaging.dispatcher._publication_candidates",
+        lambda *_args, **_kwargs: [],
+    )
+    monkeypatch.setattr(
+        "app.modules.messaging.dispatcher._group_message_candidates",
+        lambda *_args, **_kwargs: [
+            _GroupMessageCandidate(event_id, challenge_id, group_id)
+        ],
+    )
+    monkeypatch.setattr(
+        "app.modules.messaging.dispatcher._claim_telegram_group_message", claim
+    )
+    monkeypatch.setattr(
+        "app.modules.messaging.dispatcher._record_success",
+        lambda *_args: outcomes.append("recorded"),
+    )
+
+    assert dispatch_telegram_outbox_events(lambda: None, Provider(), limit=1) == 1
+    assert outcomes == ["recorded"]
 
 
 @pytest.mark.parametrize(

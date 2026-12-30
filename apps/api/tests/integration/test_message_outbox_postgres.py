@@ -409,6 +409,75 @@ def test_telegram_dispatch_persists_reference_and_closes_original_poll(
         _cleanup_dispatch_rows(migrated_integration_engine, challenge_id)
 
 
+def test_telegram_dispatch_delivers_encouragement_to_original_poll_destination(
+    migrated_integration_engine: Engine, monkeypatch
+) -> None:
+    challenge_id, _publication_id = _create_dispatch_rows(
+        migrated_integration_engine,
+        fixture_name=f"DC-81 encouragement {uuid4()}",
+    )
+    chat_id = _prepare_telegram_fixture(migrated_integration_engine, challenge_id)
+    sessions = sessionmaker(migrated_integration_engine, expire_on_commit=False)
+    transport = _MockTelegramTransport()
+    provider = _telegram_provider(sessions, transport)
+    try:
+        # Produce the immutable original publication association through the
+        # real mocked Telegram dispatcher before inserting the DC-79 intent.
+        dispatch_telegram_outbox_events(sessions, provider, limit=2)
+        association_id = _read_association_id(migrated_integration_engine, challenge_id)
+        assert association_id is not None
+        event_id = uuid4()
+        idempotency_key = f"participation-threshold-reached:{challenge_id}"
+        with migrated_integration_engine.begin() as connection:
+            connection.execute(
+                text(
+                    "INSERT INTO message_outbox(id,challenge_id,event_type,"
+                    "idempotency_key,payload) VALUES (:id,:challenge,"
+                    "'participation_threshold_reached',:key,CAST(:payload AS jsonb))"
+                ),
+                {
+                    "id": event_id,
+                    "challenge": challenge_id,
+                    "key": idempotency_key,
+                    "payload": json.dumps(
+                        {
+                            "challenge_id": str(challenge_id),
+                            "learning_group_id": str(
+                                _read_challenge_group_id(
+                                    migrated_integration_engine, challenge_id
+                                )
+                            ),
+                            "text": (
+                                "Great participation in today's challenge! Keep it up."
+                            ),
+                            "idempotency_key": idempotency_key,
+                        }
+                    ),
+                },
+            )
+        monkeypatch.setattr(
+            "app.modules.messaging.dispatcher._participation_encouragement_is_due",
+            lambda *_args, **_kwargs: True,
+        )
+
+        assert dispatch_telegram_outbox_events(sessions, provider, limit=1) == 1
+        event = _read_event(migrated_integration_engine, event_id)
+        assert event.delivery_status == "sent"
+        assert event.attempt_count == 1
+        assert event.provider_reference.startswith("telegram-message:v1:")
+        assert [method for method, _body in transport.calls][-2:] == [
+            "getMe",
+            "sendMessage",
+        ]
+        assert transport.calls[-1][1] == {
+            "chat_id": chat_id,
+            "text": "Great participation in today's challenge! Keep it up.",
+        }
+        assert association_id is not None
+    finally:
+        _cleanup_dispatch_rows(migrated_integration_engine, challenge_id)
+
+
 @pytest.mark.parametrize("mapping_status", [None, "inactive"])
 def test_telegram_publication_fails_closed_without_active_mapping(
     migrated_integration_engine: Engine, mapping_status: str | None
@@ -1254,6 +1323,25 @@ def _read_event_by_type(engine: Engine, challenge_id: UUID, event_type: str):
             ),
             {"challenge": challenge_id, "type": event_type},
         ).one()
+
+
+def _read_association_id(engine: Engine, challenge_id: UUID) -> UUID | None:
+    with Session(engine) as session:
+        return session.execute(
+            text(
+                "SELECT id FROM provider_poll_associations "
+                "WHERE challenge_id=:challenge"
+            ),
+            {"challenge": challenge_id},
+        ).scalar_one_or_none()
+
+
+def _read_challenge_group_id(engine: Engine, challenge_id: UUID) -> UUID:
+    with Session(engine) as session:
+        return session.execute(
+            text("SELECT learning_group_id FROM challenges WHERE id=:challenge"),
+            {"challenge": challenge_id},
+        ).scalar_one()
 
 
 def _close_event_pending(engine: Engine, challenge_id: UUID) -> bool:
