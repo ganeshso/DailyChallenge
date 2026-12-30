@@ -1,5 +1,9 @@
 # Backend Setup
 
+## Accepted lifecycle automation design (DC-85; not implemented)
+
+[Accepted ADR-014](decisions/ADR-014-scheduling-and-automation.md) defines a 60-second external invocation cadence for a disabled-by-default one-shot command. No automation command, setting, schedule table, cursor or worker exists today; the existing manual commands remain the implemented entry points. The accepted design uses bounded passes and existing PostgreSQL/services, separate from FastAPI startup. Scheduler selection and secret setup await implementation work; DC-85 adds no setup steps or credentials.
+
 ## DC-83 manual finalization processing
 
 DC-84 adds no environment variable, dependency, scheduler, or worker. Run the existing one-shot inbound command with `uv run python -m app.modules.messaging.inbound_dispatch`; it processes private proofs and poll answers, finalizes due participants, and reevaluates private explanation eligibility. Run the existing one-shot Telegram outbox command with `uv run python -m app.modules.messaging.telegram_dispatch`; it dispatches eligible group and private intents after rechecking captured destinations. Exact notification timing is not promised. See [Accepted ADR-013](decisions/ADR-013-participation-answer-finalization-and-explanations.md); DC-70 remains the mandatory live pre-pilot gate.
