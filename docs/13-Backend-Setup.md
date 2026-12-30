@@ -1,5 +1,9 @@
 # Backend Setup
 
+## Proposed lifecycle automation (DC-85; not implemented)
+
+[Proposed ADR-014](decisions/ADR-014-scheduling-and-automation.md) recommends a separate one-shot automation command invoked by an external scheduler. No automation command, setting, schedule table, or worker exists today. Existing manual commands remain the only supported processing entry points. Any future runner must be explicitly enabled, use bounded passes and the existing PostgreSQL/services, and stay separate from FastAPI startup. DC-85 adds no setup steps or secrets.
+
 ## DC-83 manual finalization processing
 
 DC-84 adds no environment variable, dependency, scheduler, or worker. Run the existing one-shot inbound command with `uv run python -m app.modules.messaging.inbound_dispatch`; it processes private proofs and poll answers, finalizes due participants, and reevaluates private explanation eligibility. Run the existing one-shot Telegram outbox command with `uv run python -m app.modules.messaging.telegram_dispatch`; it dispatches eligible group and private intents after rechecking captured destinations. Exact notification timing is not promised. See [Accepted ADR-013](decisions/ADR-013-participation-answer-finalization-and-explanations.md); DC-70 remains the mandatory live pre-pilot gate.

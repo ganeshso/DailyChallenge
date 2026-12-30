@@ -72,9 +72,9 @@ flowchart LR
     Proc -->|append accepted updates| History[(challenge_response_history - implemented)]
 ```
 
-## Background work
+## Background work and proposed automation
 
-Start with a database-backed transactional outbox. Manual publishing is sufficient for the first POC. Add a lightweight scheduler only when required; avoid Redis/Celery initially.
+The implemented system still uses manually invoked inbound and outbox commands and has no scheduler or worker. [Proposed ADR-014](decisions/ADR-014-scheduling-and-automation.md) recommends a disabled-by-default, bounded one-shot automation command invoked by an external scheduler. If approved, it will reuse the existing PostgreSQL inbox/outbox and lifecycle services, with provider calls after domain commits. It will not run in FastAPI startup or add a broker. This architecture is proposed only; no automation command, schedule persistence, API, or runtime configuration is implemented.
 
 ## Challenge lifecycle and participant snapshot implementation
 

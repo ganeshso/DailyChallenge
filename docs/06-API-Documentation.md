@@ -1,5 +1,9 @@
 # API Documentation
 
+## Proposed schedule API (DC-85; not implemented)
+
+[Proposed ADR-014](decisions/ADR-014-scheduling-and-automation.md) recommends an explicitly authorized operation to create/update a publication schedule for an existing teacher-approved draft, plus pause, resume and cancel operations. These are design candidates, not registered routes or OpenAPI contracts. They must require the current verified staff identity and resource authorization, preserve manual publication, and reuse the existing publication transaction and snapshot. Scheduling cannot generate or approve questions. Exact route names, request/response schemas, pause semantics and audit representation require product-owner approval; no API behavior changes in DC-85.
+
 ## DC-77 API impact
 
 DC-83, DC-79, and DC-80 add no route. The existing one-shot inbound command processes validated receipts, due response finalizations, expired/early-complete closures, authenticated poll-state reconciliation, and eligible explanation handoff staging. Frozen responses and correctness remain private server-side evidence; no student or webhook response reveals them. Provider delivery remains a separate DC-81 operator action, not a public API.

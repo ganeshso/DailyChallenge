@@ -1,5 +1,9 @@
 # Database Design
 
+## Proposed scheduling data model (DC-85; not implemented)
+
+[Proposed ADR-014](decisions/ADR-014-scheduling-and-automation.md) recommends one API-owned schedule row per existing draft challenge, separate from `challenges.status`. Candidate fields are challenge FK/unique key, UTC `scheduled_for`, local time, IANA timezone, schedule status, initiating staff profile FK, audit timestamps, and automation-run provenance. The existing `uq_challenges_group_date` remains the authoritative one-challenge-per-group/local-date constraint. Publication must continue to atomically validate the question and roster, freeze lifecycle settings and participants, transition the challenge, and stage the publication outbox event. Exact table, checks, RLS/grants, audit history and migration are intentionally undecided until ADR approval; no schema or migration is added here.
+
 ## DC-84 implemented private-message intents
 
 Revision `0025_private_message_outbox` adds nullable `student_id` and `finalization_id` references to `message_outbox`, admits `private_incorrect_explanation` and `private_correct_congratulations`, and replaces challenge-wide uniqueness with partial group `(challenge_id,event_type)` and private `(challenge_id,student_id,event_type)` unique indexes. Private rows retain the original poll association and logical student plus allowlisted text/history/identity references; composite participant and finalization foreign keys prevent cross-challenge or cross-student binding. Incorrect events require immutable answered finalization; congratulations require a successful correct point ledger and may reference legacy history without a participation-v1 finalization. Identity routing is revalidated against response history and the active identity at claim.
