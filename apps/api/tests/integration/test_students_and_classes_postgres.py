@@ -42,7 +42,7 @@ def test_dc44_migration_persists_and_alembic_check_is_clean(
         MigrationContext.configure(
             integration_session.connection()
         ).get_current_revision()
-        == "0025_private_message_outbox"
+        == "0027_schedule_auth_audit"
     )
     grades = set(
         integration_session.execute(

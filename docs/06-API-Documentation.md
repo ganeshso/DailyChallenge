@@ -1,8 +1,18 @@
 # API Documentation
 
-## Accepted schedule API design (DC-85; not implemented)
+## DC-86 publication schedule APIs
 
-[Accepted ADR-014](decisions/ADR-014-scheduling-and-automation.md) defines explicit schedule, pause, resume and cancel operations for existing teacher-approved drafts. These routes are not implemented or registered in OpenAPI. They require current verified staff identity and resource authorization, preserve manual publication, and reuse the existing publication transaction and participant snapshot. Scheduling cannot generate or approve questions. Exact route names and schemas remain implementation work; no API behavior changes in DC-85.
+[Accepted ADR-014](decisions/ADR-014-scheduling-and-automation.md) is implemented for staff scheduling and due publication. Admins manage any group; Teachers manage only owned groups using the verified active profile and stored role. Scheduling requires an existing draft and an explicitly published compatible question. It never creates or approves questions.
+
+| Method and path | Operation |
+| --- | --- |
+| `POST /api/v1/challenges/{challenge_id}/publication-schedule` | Create and approve a schedule. Defaults to 17:00 Asia/Kolkata and a 15-minute grace. `authorize_automation` is an explicit human grant and defaults false. |
+| `GET /api/v1/challenges/{challenge_id}/publication-schedule` | Read the schedule for an authorized challenge group. |
+| `PATCH /api/v1/challenges/{challenge_id}/publication-schedule` | Change local time, timezone or grace; increments version, revokes the old grant and requires reapproval. |
+| `POST .../reapprove` | Approve the current schedule/resource version; automation authorization must be requested again explicitly. |
+| `POST .../pause`, `.../resume`, `.../cancel`, `.../revoke-automation` | Apply the corresponding authorized lifecycle operation. Cancellation retains the draft. |
+
+The internal `scheduling.publish_due_schedules` entry point scans at most 100 candidates and publishes at most 10. It has no HTTP route and does not accept an actor identity. It reuses existing publication snapshot/outbox logic and requires mapping preflight. Manual publication remains supported. No recurring automation runner or external scheduler is implemented by DC-86.
 
 The accepted design distinguishes manual-only challenges from challenges carrying an explicit, version-bound human grant for automation. Existing manual settlement remains available for both. Automatic settlement must revalidate the grant, initiator/ownership and complete eligible response evidence through a trusted internal authorization path; no route, JWT impersonation or automated settlement implementation is added here.
 

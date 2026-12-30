@@ -1,8 +1,8 @@
 # Backend Setup
 
-## Accepted lifecycle automation design (DC-85; not implemented)
+## DC-86 scheduled publication and future automation runner
 
-[Accepted ADR-014](decisions/ADR-014-scheduling-and-automation.md) defines a 60-second external invocation cadence for a disabled-by-default one-shot command. No automation command, setting, schedule table, cursor or worker exists today; the existing manual commands remain the implemented entry points. The accepted design uses bounded passes and existing PostgreSQL/services, separate from FastAPI startup. Scheduler selection and secret setup await implementation work; DC-85 adds no setup steps or credentials.
+[Accepted ADR-014](decisions/ADR-014-scheduling-and-automation.md) now has schedule persistence, authenticated schedule APIs and a bounded internal due-publication service. No recurring `run_once` command, scheduler setting/process, deployment credential or FastAPI startup task exists. The schedule operation uses the existing API database session and does not perform Telegram I/O inside the publication transaction. A one-shot automation runner remains later work; scheduler selection and trusted deployment capability provisioning are not part of DC-86.
 
 ## DC-83 manual finalization processing
 

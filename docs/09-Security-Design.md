@@ -1,8 +1,10 @@
 # Security Design
 
-## Accepted but unimplemented scheduling and automation security (DC-85)
+## DC-86 scheduling authorization and remaining automation security
 
-[Accepted ADR-014](decisions/ADR-014-scheduling-and-automation.md) adds no implemented authorization path. Scheduling operations use the existing verified Supabase JWT, active profile, stored role and Admin/Teacher group ownership. The future runner uses an explicit trusted capability restricted to required operations; it never fabricates a JWT, impersonates an Admin, accepts actor/role claims from arguments, or exposes a public administrative endpoint. Automated publication/settlement revalidate recorded human authorization and ownership. Automation is disabled by default. Operational summaries contain redacted run IDs, stages, counts and sanitized error codes and are retained 90 days; durable business audit evidence follows its established retention. Sensitive credentials, provider payloads, student data, selected answers, answer keys and explanations remain out of logs. No principal or runtime setting is implemented by DC-85.
+[Accepted ADR-014](decisions/ADR-014-scheduling-and-automation.md) is implemented for staff schedule management and the internal scheduled-publication entry point. Staff routes use verified Supabase JWTs, active profiles, stored roles, and Admin-any-group/Teacher-owned-group authorization; request data cannot supply actor IDs or roles. Due publication revalidates the approved profile's active status, current role and ownership in its domain transaction. It performs Telegram mapping permission preflight outside the transaction, then locks and compares the exact active mapping and rechecks its active Admin-confirmed registrar before publication. Challenge state, complete roster snapshot, outbox event and schedule consumption are atomic. RLS-protected append-only evidence records the actor, approved version, approval snapshot, grant and revocation times.
+
+The runner, its deployment capability/principal, automated settlement, operational summaries and 90-day deletion are not implemented. No JWT is fabricated, Admin impersonated, actor accepted from runner arguments, public automation endpoint exposed, or sensitive/provider/student/answer data added to logs. Future automation remains disabled by default.
 
 ## DC-84 private messaging safeguards
 

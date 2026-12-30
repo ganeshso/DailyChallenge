@@ -74,7 +74,7 @@ flowchart LR
 
 ## Background work and accepted automation design
 
-The implemented system still uses manually invoked inbound and outbox commands and has no scheduler or worker. [Accepted ADR-014](decisions/ADR-014-scheduling-and-automation.md) defines a disabled-by-default, bounded one-shot automation command invoked every 60 seconds by an external scheduler. It reuses the existing PostgreSQL inbox/outbox and lifecycle services, with provider calls after domain commits. One finalization pass also owns its existing due/early closure call; the orchestrator does not duplicate that lifecycle stage. The design is accepted; no automation command, schedule persistence, API, cursor state or runtime configuration is implemented.
+DC-86 implements one approved publication schedule per challenge, authenticated schedule management, and an internal bounded due-publication pass. It uses existing PostgreSQL state and the publication service: Telegram mapping preflight is outside the transaction, then challenge state, complete participant snapshot, outbox event and schedule consumption commit atomically. Each pass scans at most 100 candidates and publishes at most 10; it does not run at FastAPI startup. Inbound/outbox commands and lifecycle reevaluation remain manually invoked. The recurring one-shot automation runner, 60-second deployment cadence, lifecycle orchestration and automated settlement remain unimplemented as specified in [Accepted ADR-014](decisions/ADR-014-scheduling-and-automation.md).
 
 ## Challenge lifecycle and participant snapshot implementation
 

@@ -205,6 +205,7 @@ def test_publication_atomically_stages_snapshot_and_outbox_event(
         status="published",
     )
     database = Mock()
+    database.scalar.return_value = None
     monkeypatch.setattr(repository, "get_challenge", lambda *args, **kwargs: challenge)
     monkeypatch.setattr(
         services, "_require_active_group", lambda *args, **kwargs: group
@@ -279,6 +280,7 @@ def test_publication_rejects_empty_eligibility_before_mutating_challenge(
         status="published",
     )
     database = Mock()
+    database.scalar.return_value = None
     monkeypatch.setattr(repository, "get_challenge", lambda *args, **kwargs: challenge)
     monkeypatch.setattr(
         services, "_require_active_group", lambda *args, **kwargs: group
