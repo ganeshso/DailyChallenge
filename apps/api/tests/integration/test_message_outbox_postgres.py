@@ -32,6 +32,7 @@ from app.modules.messaging.telegram_client import (
 from app.modules.telegram_groups import services as telegram_group_services
 from app.modules.users.models import ApplicationRole, UserProfile
 from app.modules.users.services import ActiveUserProfile
+from tests.integration_support.outbox import challenge_scoped_sessionmaker
 
 pytestmark = pytest.mark.integration
 
@@ -140,7 +141,11 @@ def test_dispatch_retries_respect_delay_and_close_uses_stored_reference(
     migrated_integration_engine: Engine,
 ) -> None:
     challenge_id, publication_id = _create_dispatch_rows(migrated_integration_engine)
-    sessions = sessionmaker(migrated_integration_engine, expire_on_commit=False)
+    sessions = challenge_scoped_sessionmaker(
+        migrated_integration_engine,
+        challenge_id,
+        expire_on_commit=False,
+    )
     provider = FakeMessagingProvider()
     try:
         provider.fail_next(
@@ -201,7 +206,11 @@ def test_nonretryable_and_unknown_delivery_failures_are_not_retried(
     migrated_integration_engine: Engine, error_code: MessagingErrorCode
 ) -> None:
     challenge_id, publication_id = _create_dispatch_rows(migrated_integration_engine)
-    sessions = sessionmaker(migrated_integration_engine, expire_on_commit=False)
+    sessions = challenge_scoped_sessionmaker(
+        migrated_integration_engine,
+        challenge_id,
+        expire_on_commit=False,
+    )
     provider = FakeMessagingProvider()
     try:
         provider.fail_next(FakeOperation.PUBLISH_POLL, error_code)
@@ -221,7 +230,11 @@ def test_invalid_payload_is_terminal_without_provider_call(
     migrated_integration_engine: Engine,
 ) -> None:
     challenge_id, publication_id = _create_dispatch_rows(migrated_integration_engine)
-    sessions = sessionmaker(migrated_integration_engine, expire_on_commit=False)
+    sessions = challenge_scoped_sessionmaker(
+        migrated_integration_engine,
+        challenge_id,
+        expire_on_commit=False,
+    )
     provider = FakeMessagingProvider()
     try:
         with Session(migrated_integration_engine) as session:

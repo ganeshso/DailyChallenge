@@ -10,7 +10,7 @@ import pytest
 from fastapi import HTTPException
 from sqlalchemy import text
 from sqlalchemy.exc import SQLAlchemyError
-from sqlalchemy.orm import Session, sessionmaker
+from sqlalchemy.orm import Session
 
 from app.modules.challenges import services
 from app.modules.challenges.models import Challenge
@@ -21,6 +21,7 @@ from app.modules.messaging.providers.fake import FakeMessagingProvider
 from app.modules.questions.models import Question
 from app.modules.users.models import ApplicationRole, UserProfile
 from app.modules.users.services import ActiveUserProfile
+from tests.integration_support.outbox import challenge_scoped_sessionmaker
 
 pytestmark = pytest.mark.integration
 
@@ -378,8 +379,9 @@ def test_challenge_create_persists_draft_and_maps_duplicate_conflict(
         )
 
         fake_provider = FakeMessagingProvider()
-        dispatch_sessions = sessionmaker(
+        dispatch_sessions = challenge_scoped_sessionmaker(
             bind=service_session.connection(),
+            challenge_id=created.id,
             join_transaction_mode="create_savepoint",
             expire_on_commit=False,
         )
