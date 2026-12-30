@@ -83,6 +83,7 @@ def create_schedule(
                 current.profile.id if data.authorize_automation else None
             ),
             automation_authorized_at=now if data.authorize_automation else None,
+            automation_authorized_version=1 if data.authorize_automation else None,
         )
         session.add(schedule)
         _record_authorization_event(
@@ -207,6 +208,7 @@ def reapprove_schedule(
             _revoke_grant(session, schedule, current.profile.id)
             schedule.automation_authorized_by_user_profile_id = current.profile.id
             schedule.automation_authorized_at = now
+            schedule.automation_authorized_version = schedule.version
             schedule.automation_revoked_at = None
             _record_authorization_event(
                 session, schedule, "automation_authorized", current.profile.id
@@ -330,8 +332,11 @@ def publish_due_schedules(
         ).all()
     )
     session.rollback()
-    published = expired = held = failed = 0
+    published = expired = held = failed = scanned = 0
     for challenge_id, version in candidates:
+        if published >= MAX_PUBLICATIONS_PER_PASS:
+            break
+        scanned += 1
         try:
             touched = session.execute(
                 update(ChallengePublicationSchedule)
@@ -379,7 +384,7 @@ def publish_due_schedules(
                     == challenge.learning_group_id
                 )
             )
-            approver_id = schedule.approved_by_user_profile_id
+            automation_profile_id = schedule.automation_authorized_by_user_profile_id
             mapping_values = (
                 None
                 if mapping is None
@@ -391,7 +396,11 @@ def publish_due_schedules(
                 )
             )
             session.rollback()
-            if mapping_values is None or mapping_values[3] != "active":
+            if (
+                mapping_values is None
+                or mapping_values[3] != "active"
+                or automation_profile_id is None
+            ):
                 held += 1
                 continue
             try:
@@ -403,7 +412,7 @@ def publish_due_schedules(
                 session,
                 challenge_id=challenge_id,
                 expected_schedule_version=version,
-                automation_profile_id=approver_id,
+                automation_profile_id=automation_profile_id,
                 mapping_id=mapping_values[0],
                 telegram_chat_id=mapping_values[1],
                 mapping_updated_at=mapping_values[2],
@@ -413,7 +422,7 @@ def publish_due_schedules(
             session.rollback()
             failed += 1
     return PublicationPassSummary(
-        scanned=len(candidates),
+        scanned=scanned,
         published=published,
         expired=expired,
         held=held,
@@ -498,12 +507,13 @@ def _locked_challenge_for_state(
     source = repository.get_challenge(session, challenge_id)
     if source is None:
         raise _not_found()
-    group = repository.get_group(session, source.learning_group_id, for_update=True)
+    original_group_id = source.learning_group_id
+    group = repository.get_group(session, original_group_id, for_update=True)
     _require_group_access(current, group)
     challenge = repository.get_challenge(session, challenge_id, for_update=True)
     if challenge is None:
         raise _not_found()
-    if challenge.learning_group_id != source.learning_group_id:
+    if challenge.learning_group_id != original_group_id:
         raise HTTPException(409, "Challenge changed during validation. Please retry.")
     return challenge
 

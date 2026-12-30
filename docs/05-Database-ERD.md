@@ -51,6 +51,7 @@ erDiagram
         timestamptz approved_at
         uuid automation_authorized_by_user_profile_id FK
         timestamptz automation_authorized_at
+        integer automation_authorized_version
         timestamptz automation_revoked_at
         timestamptz last_checked_at
     }

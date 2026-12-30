@@ -52,9 +52,14 @@ class ChallengePublicationSchedule(Base):
         ),
         CheckConstraint(
             "(automation_authorized_by_user_profile_id IS NULL AND "
-            "automation_authorized_at IS NULL AND automation_revoked_at IS NULL) OR "
+            "automation_authorized_at IS NULL AND "
+            "automation_authorized_version IS NULL AND "
+            "automation_revoked_at IS NULL) OR "
             "(automation_authorized_by_user_profile_id IS NOT NULL AND "
-            "automation_authorized_at IS NOT NULL)",
+            "automation_authorized_at IS NOT NULL AND "
+            "automation_authorized_version IS NOT NULL AND "
+            "automation_authorized_version > 0 AND "
+            "automation_authorized_version <= version)",
             name="ck_challenge_publication_schedules_grant_provenance",
         ),
         Index(
@@ -119,6 +124,7 @@ class ChallengePublicationSchedule(Base):
     automation_authorized_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True)
     )
+    automation_authorized_version: Mapped[int | None] = mapped_column(Integer)
     automation_revoked_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True)
     )

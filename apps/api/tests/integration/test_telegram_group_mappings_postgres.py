@@ -32,7 +32,7 @@ def test_telegram_mapping_migration_security_and_metadata_are_current(
         MigrationContext.configure(
             integration_session.connection()
         ).get_current_revision()
-        == "0027_schedule_auth_audit"
+        == "0029_grant_version_bound"
     )
     protected = integration_session.scalar(
         text(

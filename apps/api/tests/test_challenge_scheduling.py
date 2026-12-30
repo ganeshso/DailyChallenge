@@ -168,6 +168,9 @@ def _publication_objects() -> tuple[Challenge, ChallengePublicationSchedule, obj
         ),
         approved_by_user_profile_id=profile_id,
         approved_at=now,
+        automation_authorized_by_user_profile_id=profile_id,
+        automation_authorized_at=now,
+        automation_authorized_version=5,
         created_at=now,
         updated_at=now,
     )
@@ -291,6 +294,92 @@ def test_scheduled_publication_rejects_stale_schedule_without_commit(
     assert challenge.status == "draft"
     session.commit.assert_not_called()
     session.rollback.assert_called_once()
+
+
+@pytest.mark.parametrize(
+    ("has_grant", "authorized_version", "revoked"),
+    [
+        (False, None, False),
+        (True, 5, True),
+        (True, 4, False),
+    ],
+    ids=["missing-grant", "revoked-grant", "old-version-grant"],
+)
+def test_scheduled_publication_rejects_missing_revoked_or_stale_grant(
+    monkeypatch: pytest.MonkeyPatch,
+    has_grant: bool,
+    authorized_version: int | None,
+    revoked: bool,
+) -> None:
+    challenge, schedule, question = _publication_objects()
+    grantor = schedule.approved_by_user_profile_id
+    schedule.automation_authorized_by_user_profile_id = grantor if has_grant else None
+    schedule.automation_authorized_at = datetime.now(UTC) if has_grant else None
+    schedule.automation_authorized_version = authorized_version
+    schedule.automation_revoked_at = datetime.now(UTC) if revoked else None
+    context = SimpleNamespace(
+        challenge_group_id=challenge.learning_group_id,
+        challenge_question_id=challenge.question_id,
+        group=SimpleNamespace(id=challenge.learning_group_id),
+        question=question,
+        eligible_students=(object(),),
+        academic_class=object(),
+        telegram_mapping=object(),
+    )
+    session = Mock()
+    session.scalar.return_value = schedule
+    monkeypatch.setattr(
+        challenge_services.repository,
+        "get_challenge",
+        lambda *args, **kwargs: challenge,
+    )
+    monkeypatch.setattr(
+        challenge_services,
+        "_lock_publication_context",
+        lambda *args, **kwargs: context,
+    )
+
+    with pytest.raises(HTTPException, match="stale or inactive"):
+        challenge_services.publish_scheduled_challenge(
+            session,
+            challenge_id=challenge.id,
+            expected_schedule_version=5,
+            automation_profile_id=grantor,
+            mapping_id=uuid4(),
+            telegram_chat_id=-123,
+            mapping_updated_at=datetime.now(UTC),
+        )
+
+    session.commit.assert_not_called()
+    session.rollback.assert_called_once()
+
+
+def test_state_lock_rejects_group_reassignment_after_locking_original_group(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    challenge_id, original_group_id, moved_group_id = uuid4(), uuid4(), uuid4()
+    source = SimpleNamespace(learning_group_id=original_group_id)
+    refreshed = SimpleNamespace(learning_group_id=moved_group_id)
+    locked_groups: list[object] = []
+    monkeypatch.setattr(
+        scheduling.repository,
+        "get_challenge",
+        lambda *args, **kwargs: source if not kwargs.get("for_update") else refreshed,
+    )
+    monkeypatch.setattr(
+        scheduling.repository,
+        "get_group",
+        lambda _session, group_id, **kwargs: (
+            locked_groups.append(group_id)
+            or SimpleNamespace(id=group_id, owner_user_profile_id=uuid4())
+        ),
+    )
+    monkeypatch.setattr(scheduling, "_require_group_access", lambda *args: None)
+
+    with pytest.raises(HTTPException, match="Challenge changed"):
+        scheduling._locked_challenge_for_state(Mock(), staff(), challenge_id)
+
+    assert locked_groups == [original_group_id]
 
 
 def test_schedule_creation_records_explicit_authorization_and_defaults(

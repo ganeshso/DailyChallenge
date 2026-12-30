@@ -383,7 +383,11 @@ def _publish_challenge(
                 schedule.status != "scheduled"
                 or schedule.version != expected_schedule_version
                 or schedule.approved_version != expected_schedule_version
-                or schedule.approved_by_user_profile_id != automation_profile_id
+                or schedule.automation_authorized_by_user_profile_id
+                != automation_profile_id
+                or schedule.automation_authorized_at is None
+                or schedule.automation_authorized_version != expected_schedule_version
+                or schedule.automation_revoked_at is not None
                 or _publication_resource_snapshot(challenge)
                 != schedule.approved_resource_snapshot
             ):
@@ -410,6 +414,9 @@ def _publish_challenge(
                     409, "Publication schedule crossed its local-date boundary."
                 )
             _require_automation_group_access(
+                session, schedule.approved_by_user_profile_id, context.group
+            )
+            _require_automation_group_access(
                 session, automation_profile_id, context.group
             )
             if context.telegram_mapping is None:
@@ -429,6 +436,7 @@ def _publish_challenge(
                 schedule.status = "published"
                 grant_active = (
                     schedule.automation_authorized_by_user_profile_id is not None
+                    and schedule.automation_authorized_version == schedule.version
                     and schedule.automation_revoked_at is None
                 )
                 if grant_active:
@@ -787,10 +795,17 @@ def _require_automation_group_access(
     """Revalidate the recorded human approver's active profile and stored role."""
     if group is None:
         raise _not_found()
-    profile = session.get(UserProfile, profile_id)
+    profile = session.scalar(
+        select(UserProfile)
+        .where(UserProfile.id == profile_id)
+        .execution_options(populate_existing=True)
+        .with_for_update()
+    )
     roles = set(
         session.scalars(
-            select(UserProfileRole.role).where(UserProfileRole.profile_id == profile_id)
+            select(UserProfileRole.role)
+            .where(UserProfileRole.profile_id == profile_id)
+            .with_for_update()
         ).all()
     )
     if profile is None or profile.account_status != "active":

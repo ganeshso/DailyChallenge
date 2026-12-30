@@ -1,11 +1,14 @@
 """Guarded PostgreSQL schema and access checks for DC-86 schedules."""
 
+from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
 from json import dumps
+from threading import Barrier, Event
 from uuid import UUID, uuid4
 
 import pytest
 from alembic.migration import MigrationContext
+from fastapi import HTTPException
 from sqlalchemy import Engine, text
 from sqlalchemy.exc import DBAPIError, SQLAlchemyError
 from sqlalchemy.orm import Session
@@ -16,6 +19,8 @@ from app.modules.challenges.models import Challenge
 from app.modules.challenges.schedule_models import (
     ChallengeScheduleAuthorizationEvent,
 )
+from app.modules.users.models import ApplicationRole, UserProfile
+from app.modules.users.services import ActiveUserProfile
 from tests.integration_support.database import (
     IntegrationTarget,
     require_permission_denied,
@@ -94,11 +99,16 @@ def _draft_challenge(session: Session, owner: UUID) -> UUID:
 
 
 def _add_due_schedule(
-    session: Session, owner: UUID, *, add_mapping: bool = True
+    session: Session,
+    owner: UUID,
+    *,
+    add_mapping: bool = True,
+    record_event: bool = True,
 ) -> UUID:
     session.execute(
         text(
-            "INSERT INTO user_profile_roles(profile_id,role) VALUES (:profile,'admin')"
+            "INSERT INTO user_profile_roles(profile_id,role) "
+            "VALUES (:profile,'admin') ON CONFLICT DO NOTHING"
         ),
         {"profile": owner},
     )
@@ -122,23 +132,26 @@ def _add_due_schedule(
         {"challenge": challenge_id, "student": student_id},
     )
     if add_mapping:
+        chat_id = -int(uuid4().hex[:10], 16)
         session.execute(
             text(
                 "INSERT INTO telegram_group_mappings(learning_group_id,"
                 "telegram_chat_id,registered_by_user_profile_id) "
-                "SELECT learning_group_id,-10012345,:admin FROM challenges "
+                "SELECT learning_group_id,:chat_id,:admin FROM challenges "
                 "WHERE id=:challenge"
             ),
-            {"challenge": challenge_id, "admin": owner},
+            {"challenge": challenge_id, "admin": owner, "chat_id": chat_id},
         )
     session.execute(
         text(
             "INSERT INTO challenge_publication_schedules("
             "challenge_id,scheduled_for,local_publication_time,time_zone,status,"
             "version,approved_version,approved_resource_snapshot,"
-            "approved_by_user_profile_id,approved_at) VALUES ("
+            "approved_by_user_profile_id,approved_at,"
+            "automation_authorized_by_user_profile_id,automation_authorized_at,"
+            "automation_authorized_version) VALUES ("
             ":challenge,:due,time '17:00','Asia/Kolkata','scheduled',1,1,"
-            "CAST(:snapshot AS jsonb),:approver,:approved_at)"
+            "CAST(:snapshot AS jsonb),:approver,:approved_at,:approver,:approved_at,1)"
         ),
         {
             "challenge": challenge_id,
@@ -148,19 +161,205 @@ def _add_due_schedule(
             "approved_at": now,
         },
     )
-    session.add(
-        ChallengeScheduleAuthorizationEvent(
-            challenge_id=challenge_id,
-            schedule_version=1,
-            action="schedule_approved",
-            actor_user_profile_id=owner,
-            approved_resource_snapshot=services._publication_resource_snapshot(
-                challenge
-            ),
+    if record_event:
+        session.add(
+            ChallengeScheduleAuthorizationEvent(
+                challenge_id=challenge_id,
+                schedule_version=1,
+                action="schedule_approved",
+                actor_user_profile_id=owner,
+                approved_resource_snapshot=services._publication_resource_snapshot(
+                    challenge
+                ),
+            )
         )
-    )
     session.flush()
     return challenge_id
+
+
+def _create_committed_schedule_fixture(engine: Engine) -> tuple[UUID, UUID]:
+    identity = uuid4()
+    with Session(engine) as session:
+        session.execute(
+            text(
+                "INSERT INTO auth.users(id,aud,role,email,raw_app_meta_data,"
+                "raw_user_meta_data,created_at,updated_at,is_anonymous) VALUES "
+                "(:id,'authenticated','authenticated',:email,'{}','{}',now(),now(),false)"
+            ),
+            {"id": identity, "email": f"dc86-race-{identity.hex}@example.test"},
+        )
+        session.execute(
+            text(
+                "INSERT INTO user_profiles(id,display_name) VALUES (:id,'DC-86 race')"
+            ),
+            {"id": identity},
+        )
+        challenge_id = _add_due_schedule(session, identity, record_event=False)
+        session.commit()
+    return identity, challenge_id
+
+
+def _cleanup_committed_schedule_fixture(
+    engine: Engine, identity: UUID, challenge_id: UUID
+) -> None:
+    """Retire committed fixtures because the database forbids challenge deletion."""
+    with engine.begin() as connection:
+        connection.execute(
+            text(
+                "UPDATE challenge_publication_schedules SET status='expired' "
+                "WHERE challenge_id=:id "
+                "AND status IN ('scheduled','paused','needs_reapproval')"
+            ),
+            {"id": challenge_id},
+        )
+
+
+def test_concurrent_manual_and_scheduled_publication_stage_once(
+    migrated_integration_engine: Engine,
+    integration_lock,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    identity, challenge_id = _create_committed_schedule_fixture(
+        migrated_integration_engine
+    )
+    monkeypatch.setattr(scheduling, "_verify_destination", lambda *args: None)
+    current = ActiveUserProfile(
+        profile=UserProfile(
+            id=identity, display_name="DC-86 race", account_status="active"
+        ),
+        roles=frozenset({ApplicationRole.ADMIN}),
+    )
+    start = Barrier(2)
+
+    def scheduled_publish() -> scheduling.PublicationPassSummary:
+        with Session(migrated_integration_engine) as session:
+            start.wait(timeout=5)
+            return scheduling.publish_due_schedules(session)
+
+    def manual_publish() -> object:
+        with Session(migrated_integration_engine) as session:
+            start.wait(timeout=5)
+            return services.publish_challenge(session, current, challenge_id)
+
+    try:
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            scheduled = executor.submit(scheduled_publish)
+            manual = executor.submit(manual_publish)
+            scheduled_result = scheduled.result(timeout=15)
+            assert manual.result(timeout=15).status == "published"
+        with Session(migrated_integration_engine) as verify:
+            assert (
+                verify.execute(
+                    text("SELECT status FROM challenges WHERE id=:id"),
+                    {"id": challenge_id},
+                ).scalar_one()
+                == "published"
+            )
+            assert (
+                verify.execute(
+                    text(
+                        "SELECT status FROM challenge_publication_schedules "
+                        "WHERE challenge_id=:id"
+                    ),
+                    {"id": challenge_id},
+                ).scalar_one()
+                == "published"
+            )
+            assert (
+                verify.execute(
+                    text(
+                        "SELECT count(*) FROM challenge_participants "
+                        "WHERE challenge_id=:id"
+                    ),
+                    {"id": challenge_id},
+                ).scalar_one()
+                == 1
+            )
+            assert (
+                verify.execute(
+                    text("SELECT count(*) FROM message_outbox WHERE challenge_id=:id"),
+                    {"id": challenge_id},
+                ).scalar_one()
+                == 1
+            )
+        assert scheduled_result.published in {0, 1}
+    finally:
+        _cleanup_committed_schedule_fixture(
+            migrated_integration_engine, identity, challenge_id
+        )
+
+
+def test_concurrent_group_reassignment_rejects_stale_teacher_ownership(
+    migrated_integration_engine: Engine,
+    integration_lock,
+) -> None:
+    identity, challenge_id = _create_committed_schedule_fixture(
+        migrated_integration_engine
+    )
+    current = ActiveUserProfile(
+        profile=UserProfile(
+            id=identity, display_name="DC-86 Teacher", account_status="active"
+        ),
+        roles=frozenset({ApplicationRole.TEACHER}),
+    )
+    with migrated_integration_engine.begin() as connection:
+        connection.execute(
+            text("DELETE FROM user_profile_roles WHERE profile_id=:id"),
+            {"id": identity},
+        )
+        connection.execute(
+            text(
+                "INSERT INTO user_profile_roles(profile_id,role) VALUES (:id,'teacher')"
+            ),
+            {"id": identity},
+        )
+        moved_group_id = connection.execute(
+            text(
+                "INSERT INTO learning_groups(name,owner_user_profile_id) "
+                "VALUES (:name,:owner) RETURNING id"
+            ),
+            {"name": f"DC-86 moved {uuid4().hex}", "owner": identity},
+        ).scalar_one()
+
+    group_locked = Event()
+    reassignment_finished = Event()
+    original_get_group = scheduling.repository.get_group
+
+    def lock_original_group(session, group_id, *, for_update=False):
+        group = original_get_group(session, group_id, for_update=for_update)
+        if for_update:
+            group_locked.set()
+            assert reassignment_finished.wait(timeout=10)
+        return group
+
+    scheduling.repository.get_group = lock_original_group
+
+    def reassign() -> None:
+        assert group_locked.wait(timeout=10)
+        try:
+            with Session(migrated_integration_engine) as session:
+                session.execute(
+                    text("UPDATE challenges SET learning_group_id=:group WHERE id=:id"),
+                    {"group": moved_group_id, "id": challenge_id},
+                )
+                session.commit()
+        finally:
+            reassignment_finished.set()
+
+    try:
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            update = executor.submit(reassign)
+            with Session(migrated_integration_engine) as session:
+                with pytest.raises(HTTPException, match="Challenge changed"):
+                    scheduling._locked_challenge_for_state(
+                        session, current, challenge_id
+                    )
+            update.result(timeout=12)
+    finally:
+        scheduling.repository.get_group = original_get_group
+        _cleanup_committed_schedule_fixture(
+            migrated_integration_engine, identity, challenge_id
+        )
 
 
 def _service_session(integration_session: Session) -> Session:
@@ -301,6 +500,122 @@ def test_due_publication_rolls_back_schedule_snapshot_and_outbox_together(
     )
 
 
+@pytest.mark.parametrize("grant_state", ["missing", "revoked"])
+def test_due_publication_rejects_missing_or_revoked_automation_grant(
+    integration_session: Session,
+    profile_identity: UUID,
+    monkeypatch: pytest.MonkeyPatch,
+    grant_state: str,
+) -> None:
+    challenge_id = _add_due_schedule(integration_session, profile_identity)
+    if grant_state == "missing":
+        integration_session.execute(
+            text(
+                "UPDATE challenge_publication_schedules SET "
+                "automation_authorized_by_user_profile_id=NULL,"
+                "automation_authorized_at=NULL,automation_authorized_version=NULL "
+                "WHERE challenge_id=:id"
+            ),
+            {"id": challenge_id},
+        )
+    else:
+        integration_session.execute(
+            text(
+                "UPDATE challenge_publication_schedules "
+                "SET automation_revoked_at=now() "
+                "WHERE challenge_id=:id"
+            ),
+            {"id": challenge_id},
+        )
+    monkeypatch.setattr(scheduling, "_verify_destination", lambda *args: None)
+    with _service_session(integration_session) as service_session:
+        summary = scheduling.publish_due_schedules(service_session)
+
+    assert summary.published == 0
+    assert summary.held + summary.failed == 1
+    assert (
+        integration_session.execute(
+            text("SELECT status FROM challenges WHERE id=:id"), {"id": challenge_id}
+        ).scalar_one()
+        == "draft"
+    )
+
+
+@pytest.mark.parametrize("authorization_change", ["suspended", "role-removed"])
+def test_due_publication_revalidates_stale_approver_authorization(
+    integration_session: Session,
+    profile_identity: UUID,
+    monkeypatch: pytest.MonkeyPatch,
+    authorization_change: str,
+) -> None:
+    challenge_id = _add_due_schedule(integration_session, profile_identity)
+    monkeypatch.setattr(scheduling, "_verify_destination", lambda *args: None)
+    with _service_session(integration_session) as service_session:
+        cached_approver = service_session.get(UserProfile, profile_identity)
+        assert (
+            cached_approver is not None and cached_approver.account_status == "active"
+        )
+        service_session.commit()
+        if authorization_change == "suspended":
+            integration_session.execute(
+                text(
+                    "UPDATE user_profiles SET account_status='suspended' WHERE id=:id"
+                ),
+                {"id": profile_identity},
+            )
+        else:
+            integration_session.execute(
+                text("DELETE FROM user_profile_roles WHERE profile_id=:id"),
+                {"id": profile_identity},
+            )
+        summary = scheduling.publish_due_schedules(service_session)
+
+    assert summary.published == 0
+    assert summary.failed == 1
+    assert (
+        integration_session.execute(
+            text("SELECT status FROM challenges WHERE id=:id"), {"id": challenge_id}
+        ).scalar_one()
+        == "draft"
+    )
+
+
+def test_publication_limit_counts_successes_and_leaves_fair_continuation(
+    integration_session: Session,
+    profile_identity: UUID,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    blocked_ids = [
+        _add_due_schedule(integration_session, profile_identity, add_mapping=False)
+        for _ in range(3)
+    ]
+    eligible_ids = [
+        _add_due_schedule(integration_session, profile_identity) for _ in range(12)
+    ]
+    monkeypatch.setattr(scheduling, "_verify_destination", lambda *args: None)
+
+    with _service_session(integration_session) as service_session:
+        first = scheduling.publish_due_schedules(service_session)
+        second = scheduling.publish_due_schedules(service_session)
+
+    assert first.scanned <= scheduling.MAX_PUBLICATION_CANDIDATES
+    assert first.published == scheduling.MAX_PUBLICATIONS_PER_PASS
+    assert first.held == len(blocked_ids)
+    assert second.published == len(eligible_ids) - first.published
+    published = integration_session.execute(
+        text(
+            "SELECT count(*) FROM challenges WHERE id = ANY(:ids) "
+            "AND status='published'"
+        ),
+        {"ids": eligible_ids},
+    ).scalar_one()
+    assert published == len(eligible_ids)
+    assert integration_session.execute(
+        text("SELECT count(*) FROM challenges WHERE id = ANY(:ids) AND status='draft'"),
+        {"ids": blocked_ids},
+    ).scalar_one() == len(blocked_ids)
+
+
 def test_dc86_schedule_migration_rls_and_metadata_are_current(
     integration_session: Session,
     migrated_integration_engine: Engine,
@@ -311,7 +626,7 @@ def test_dc86_schedule_migration_rls_and_metadata_are_current(
         MigrationContext.configure(
             integration_session.connection()
         ).get_current_revision()
-        == "0027_schedule_auth_audit"
+        == "0029_grant_version_bound"
     )
     for table in (
         "challenge_publication_schedules",
@@ -407,6 +722,14 @@ def test_schedule_unique_challenge_state_and_grant_provenance_constraints(
             "WHERE challenge_id=:id",
             {"id": schedule_id},
             "ck_challenge_publication_schedules_version",
+        ),
+        (
+            "UPDATE challenge_publication_schedules SET "
+            "automation_authorized_by_user_profile_id=:actor,"
+            "automation_authorized_at=now(),automation_authorized_version=version+1 "
+            "WHERE challenge_id=:id",
+            {"id": schedule_id, "actor": profile_identity},
+            "ck_challenge_publication_schedules_grant_provenance",
         ),
     ):
         try:
