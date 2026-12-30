@@ -1020,8 +1020,17 @@ def _record_participation_answer(
     option_index: int = 0,
     withdraw: bool = False,
 ) -> None:
-    association = session.get(
-        ProviderPollAssociation, source.provider_poll_association_id
+    association = session.scalar(
+        select(ProviderPollAssociation)
+        .join(
+            MessageOutbox,
+            MessageOutbox.id == ProviderPollAssociation.publication_outbox_id,
+        )
+        .where(
+            ProviderPollAssociation.challenge_id == challenge.id,
+            MessageOutbox.event_type == "challenge_published",
+            MessageOutbox.delivery_status == "sent",
+        )
     )
     assert association is not None
     identity = StudentExternalIdentity(
