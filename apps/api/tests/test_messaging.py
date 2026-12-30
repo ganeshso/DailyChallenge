@@ -15,6 +15,7 @@ from app.modules.messaging.contracts import (
     PublishPollRequest,
 )
 from app.modules.messaging.errors import MessagingErrorCode, MessagingProviderError
+from app.modules.messaging.lifecycle_service import _normalize_published_explanation
 from app.modules.messaging.provider import MessagingProvider
 from app.modules.messaging.providers.fake import (
     FakeCallOutcome,
@@ -28,6 +29,22 @@ QUESTION_ID = UUID("33333333-3333-4333-8333-333333333333")
 OPTION_A = UUID("44444444-4444-4444-8444-444444444444")
 OPTION_B = UUID("55555555-5555-4555-8555-555555555555")
 STUDENT_ID = UUID("66666666-6666-4666-8666-666666666666")
+
+
+@pytest.mark.parametrize(
+    "value,expected",
+    (
+        (None, None),
+        (" \t\n\r\v\f ", None),
+        ("A valid explanation.\n", "A valid explanation."),
+        ("Invalid\x01text", None),
+        ("x" * 4097, None),
+    ),
+)
+def test_published_explanation_normalization_handles_invalid_content(
+    value: str | None, expected: str | None
+) -> None:
+    assert _normalize_published_explanation(value) == expected
 
 
 def poll_request(**changes: object) -> PublishPollRequest:

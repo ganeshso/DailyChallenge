@@ -38,10 +38,40 @@ class MessageOutbox(Base):
         UniqueConstraint(
             "challenge_id", "event_type", name="uq_message_outbox_challenge_event"
         ),
+        ForeignKeyConstraint(
+            ["challenge_id", "provider_poll_association_id"],
+            [
+                "provider_poll_associations.challenge_id",
+                "provider_poll_associations.id",
+            ],
+            name="fk_message_outbox_original_poll_association",
+            ondelete="RESTRICT",
+            onupdate="RESTRICT",
+        ),
         CheckConstraint(
             "event_type IN ('challenge_published', 'threshold_reached', "
-            "'challenge_closed', 'participation_threshold_reached')",
+            "'challenge_closed', 'participation_threshold_reached', "
+            "'final_group_explanation')",
             name="ck_message_outbox_event_type",
+        ),
+        CheckConstraint(
+            "(event_type = 'final_group_explanation' AND "
+            "provider_poll_association_id IS NOT NULL) OR "
+            "(event_type <> 'final_group_explanation' AND "
+            "provider_poll_association_id IS NULL)",
+            name="ck_message_outbox_final_group_association",
+        ),
+        CheckConstraint(
+            "event_type <> 'final_group_explanation' OR ("
+            "payload - ARRAY['challenge_id', 'learning_group_id', 'question_id', "
+            "'provider_poll_association_id', 'text', 'idempotency_key'] "
+            "= '{}'::jsonb AND "
+            "payload ?& ARRAY['challenge_id', 'learning_group_id', 'question_id', "
+            "'provider_poll_association_id', 'text', 'idempotency_key'] AND "
+            "payload->>'text' IS NOT NULL AND "
+            "length(btrim(payload->>'text', ' ' || chr(9) || chr(10) || chr(11) "
+            "|| chr(12) || chr(13))) BETWEEN 1 AND 4096)",
+            name="ck_message_outbox_final_group_payload",
         ),
         CheckConstraint(
             "delivery_status IN ('pending', 'processing', 'sent', 'failed')",
@@ -87,6 +117,9 @@ class MessageOutbox(Base):
             onupdate="RESTRICT",
         ),
         nullable=False,
+    )
+    provider_poll_association_id: Mapped[UUID | None] = mapped_column(
+        Uuid(as_uuid=True)
     )
     event_type: Mapped[str] = mapped_column(Text, nullable=False)
     idempotency_key: Mapped[str] = mapped_column(Text, nullable=False)
@@ -144,7 +177,7 @@ class MessagingInboundUpdate(Base):
             name="ck_messaging_inbound_updates_sequence_epoch",
         ),
         CheckConstraint(
-            "event_kind IN ('poll_answer', 'private_identity_start')",
+            "event_kind IN ('poll_answer', 'private_identity_start', 'poll_state')",
             name="ck_messaging_inbound_updates_event_kind",
         ),
         CheckConstraint(
@@ -287,11 +320,22 @@ class ProviderPollAssociation(Base):
             "jsonb_typeof(provider_option_id_map) = 'object'",
             name="ck_provider_poll_associations_option_map",
         ),
+        ForeignKeyConstraint(
+            ["challenge_id"],
+            ["challenges.id"],
+            name="fk_provider_poll_associations_challenge",
+            ondelete="RESTRICT",
+            onupdate="RESTRICT",
+        ),
+        UniqueConstraint(
+            "challenge_id", "id", name="uq_provider_poll_associations_challenge_id"
+        ),
     )
 
     id: Mapped[UUID] = mapped_column(
         Uuid(as_uuid=True), primary_key=True, server_default=text("gen_random_uuid()")
     )
+    challenge_id: Mapped[UUID] = mapped_column(Uuid(as_uuid=True), nullable=False)
     publication_outbox_id: Mapped[UUID] = mapped_column(
         ForeignKey(
             "message_outbox.id",
@@ -313,6 +357,75 @@ class ProviderPollAssociation(Base):
         JSON().with_variant(JSONB, "postgresql"), nullable=False
     )
     published_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.clock_timestamp()
+    )
+
+
+class ProviderPollClosureEvidence(Base):
+    """Immutable authoritative closure evidence for an original provider poll."""
+
+    __tablename__ = "provider_poll_closure_evidence"
+    __table_args__ = (
+        PrimaryKeyConstraint("id", name="pk_provider_poll_closure_evidence"),
+        CheckConstraint(
+            "evidence_source IN ('stop_poll_result', 'telegram_poll_update')",
+            name="ck_provider_poll_closure_evidence_source",
+        ),
+        CheckConstraint(
+            "(evidence_source = 'stop_poll_result' AND close_outbox_id IS NOT NULL "
+            "AND inbound_update_id IS NULL) OR "
+            "(evidence_source = 'telegram_poll_update' AND "
+            "inbound_update_id IS NOT NULL AND close_outbox_id IS NULL)",
+            name="ck_provider_poll_closure_evidence_reference_shape",
+        ),
+        ForeignKeyConstraint(
+            ["challenge_id", "provider_poll_association_id"],
+            [
+                "provider_poll_associations.challenge_id",
+                "provider_poll_associations.id",
+            ],
+            name="fk_provider_poll_closure_evidence_poll_association",
+            ondelete="RESTRICT",
+            onupdate="RESTRICT",
+        ),
+        ForeignKeyConstraint(
+            ["close_outbox_id"],
+            ["message_outbox.id"],
+            name="fk_provider_poll_closure_evidence_close_outbox",
+            ondelete="RESTRICT",
+            onupdate="RESTRICT",
+        ),
+        ForeignKeyConstraint(
+            ["inbound_update_id"],
+            ["messaging_inbound_updates.id"],
+            name="fk_provider_poll_closure_evidence_inbound_update",
+            ondelete="RESTRICT",
+            onupdate="RESTRICT",
+        ),
+        UniqueConstraint(
+            "close_outbox_id", name="uq_provider_poll_closure_evidence_close_outbox"
+        ),
+        UniqueConstraint(
+            "inbound_update_id", name="uq_provider_poll_closure_evidence_inbound"
+        ),
+        Index(
+            "ix_provider_poll_closure_evidence_challenge_poll",
+            "challenge_id",
+            "provider_poll_association_id",
+        ),
+    )
+
+    id: Mapped[UUID] = mapped_column(
+        Uuid(as_uuid=True), primary_key=True, server_default=text("gen_random_uuid()")
+    )
+    challenge_id: Mapped[UUID] = mapped_column(Uuid(as_uuid=True), nullable=False)
+    provider_poll_association_id: Mapped[UUID] = mapped_column(
+        Uuid(as_uuid=True), nullable=False
+    )
+    evidence_source: Mapped[str] = mapped_column(Text, nullable=False)
+    close_outbox_id: Mapped[UUID | None] = mapped_column(Uuid(as_uuid=True))
+    inbound_update_id: Mapped[UUID | None] = mapped_column(Uuid(as_uuid=True))
+    observed_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=func.clock_timestamp()
     )
 

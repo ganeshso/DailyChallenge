@@ -80,7 +80,7 @@ def test_dc46_migration_persists_and_alembic_check_is_clean(
         MigrationContext.configure(
             integration_session.connection()
         ).get_current_revision()
-        == "0022_participation_encouragement"
+        == "0024_poll_assoc_guard"
     )
     verify_integration_lock(integration_lock)
     with migrated_integration_engine.connect() as connection:

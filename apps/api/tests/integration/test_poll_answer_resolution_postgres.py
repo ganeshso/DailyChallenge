@@ -17,14 +17,20 @@ from sqlalchemy.exc import DBAPIError
 from sqlalchemy.orm import Session, sessionmaker
 
 from app.core.config import Settings
+from app.modules.challenges.lifecycle_service import (
+    close_due_participation_challenges,
+    close_published_challenge_in_session,
+)
 from app.modules.challenges.models import Challenge, ChallengeParticipant
 from app.modules.messaging.contracts import (
+    ClosePollResult,
     PollOption,
     PublishPollRequest,
     PublishPollResult,
 )
 from app.modules.messaging.dispatcher import (
     _apply_success_in_session,
+    _record_success,
     dispatch_telegram_outbox_events,
 )
 from app.modules.messaging.finalization_service import finalize_due_response_evidence
@@ -42,6 +48,7 @@ from app.modules.messaging.inbound_repository import (
     claim_due_inbound_updates,
     persist_inbound_update,
 )
+from app.modules.messaging.lifecycle_service import process_poll_state_claim
 from app.modules.messaging.models import (
     ChallengeResponse,
     ChallengeResponseFinalization,
@@ -49,6 +56,7 @@ from app.modules.messaging.models import (
     MessageOutbox,
     MessagingInboundUpdate,
     ProviderPollAssociation,
+    ProviderPollClosureEvidence,
 )
 from app.modules.messaging.providers.telegram import (
     TelegramMessagingProvider,
@@ -98,6 +106,7 @@ def _make_scenario(
     identity_verified_at: datetime | None = None,
     payload_provider_user_id: str | None = None,
     link_identity: bool = True,
+    challenge_id: UUID | None = None,
     publication_at: datetime | None = None,
     learning_group_id: UUID | None = None,
     eligible_student_id: UUID | None = None,
@@ -109,6 +118,7 @@ def _make_scenario(
     participation_threshold_percent: int = 60,
     participation_evaluation_delay_minutes: int = 60,
     early_completion_threshold_percent: int = 100,
+    explanation: str | None = None,
 ) -> tuple[
     Challenge,
     StudentExternalIdentity | None,
@@ -147,6 +157,11 @@ def _make_scenario(
         ),
         {"topic": topic_id, "grade": grade_id},
     )
+    if explanation is not None:
+        session.execute(
+            text("UPDATE questions SET explanation=:explanation WHERE id=:id"),
+            {"explanation": explanation, "id": question},
+        )
     first_option = uuid4()
     second_option = uuid4()
     session.execute(
@@ -198,6 +213,7 @@ def _make_scenario(
         else {}
     )
     challenge = Challenge(
+        id=challenge_id,
         learning_group_id=group_id,
         question_id=question,
         created_by_user_profile_id=profile_id,
@@ -254,6 +270,8 @@ def _make_scenario(
             participant_count * early_completion_threshold_percent + 99
         ) // 100
     session.flush()
+    session.execute(text("SET CONSTRAINTS trg_challenge_participants_sealed IMMEDIATE"))
+    session.execute(text("SET CONSTRAINTS trg_challenge_participants_sealed DEFERRED"))
     if challenge_status == "closed":
         challenge.status = "closed"
         challenge.closed_at = closed_at or now + timedelta(seconds=10)
@@ -1002,8 +1020,17 @@ def _record_participation_answer(
     option_index: int = 0,
     withdraw: bool = False,
 ) -> None:
-    association = session.get(
-        ProviderPollAssociation, source.provider_poll_association_id
+    association = session.scalar(
+        select(ProviderPollAssociation)
+        .join(
+            MessageOutbox,
+            MessageOutbox.id == ProviderPollAssociation.publication_outbox_id,
+        )
+        .where(
+            ProviderPollAssociation.challenge_id == challenge.id,
+            MessageOutbox.event_type == "challenge_published",
+            MessageOutbox.delivery_status == "sent",
+        )
     )
     assert association is not None
     identity = StudentExternalIdentity(
@@ -1328,9 +1355,10 @@ def test_finalization_uses_earliest_receipt_and_frozen_sequence_for_settlement(
     integration_session.expire_all()
     challenge = integration_session.get(Challenge, challenge.id)
     assert challenge is not None
-    challenge.status = "closed"
-    challenge.closed_at = challenge.published_at + timedelta(minutes=30)
-    integration_session.flush()
+    if challenge.status != "closed":
+        challenge.status = "closed"
+        challenge.closed_at = challenge.published_at + timedelta(minutes=30)
+        integration_session.flush()
     settlement = settle_challenge(
         integration_session, _teacher(profile_identity), challenge.id
     ).settlement
@@ -2115,6 +2143,7 @@ def test_settlement_rechecks_complete_immutable_history_before_scoring(
         lifecycle_policy_version="participation-v1",
         account_id=str(bot_id),
         bot_id=bot_id,
+        extra_participants=1,
         publication_at=publication_at,
         receipt_at=publication_at + timedelta(minutes=1),
         identity_verified_at=publication_at - timedelta(minutes=1),
@@ -2196,9 +2225,10 @@ def test_settlement_rechecks_complete_immutable_history_before_scoring(
     integration_session.execute(
         text("SET CONSTRAINTS trg_challenge_participants_sealed IMMEDIATE")
     )
-    challenge.status = "closed"
-    challenge.closed_at = publication_at + timedelta(minutes=30)
-    integration_session.flush()
+    if challenge.status != "closed":
+        challenge.status = "closed"
+        challenge.closed_at = publication_at + timedelta(minutes=30)
+        integration_session.flush()
 
     with pytest.raises(HTTPException) as exc_info:
         settle_challenge(integration_session, _teacher(profile_identity), challenge.id)
@@ -3559,3 +3589,527 @@ def test_earlier_proof_retry_exhaustion_and_quarantine_retain_poll_payload(
     assert poll.last_error_code == expected_error
     assert poll.normalized_payload == original_payload
     assert poll.received_at >= challenge.published_at
+
+
+@pytest.mark.parametrize(
+    "explanation,stages_explanation",
+    (
+        ("A complete immutable explanation.", True),
+        (None, False),
+        (" \t\r\n ", False),
+        ("Invalid\x01explanation", False),
+    ),
+)
+def test_dispatcher_persists_stop_poll_evidence_and_stages_only_valid_explanation(
+    integration_session: Session,
+    profile_identity: UUID,
+    explanation: str | None,
+    stages_explanation: bool,
+) -> None:
+    challenge, _, _, _, _ = _make_scenario(
+        integration_session,
+        profile_identity,
+        lifecycle_policy_version="participation-v1",
+        explanation=explanation,
+        extra_participants=1,
+        participation_threshold_percent=100,
+        early_completion_threshold_percent=100,
+        poll_duration_minutes=30,
+        publication_at=datetime.now().astimezone() - timedelta(hours=2),
+    )
+    participants = integration_session.scalars(
+        select(ChallengeParticipant).where(
+            ChallengeParticipant.challenge_id == challenge.id
+        )
+    ).all()
+
+    now = integration_session.scalar(select(func.clock_timestamp()))
+    assert close_published_challenge_in_session(
+        integration_session, challenge, closed_at=now
+    )
+
+    for participant in participants:
+        integration_session.add(
+            ChallengeResponseFinalization(
+                challenge_id=challenge.id,
+                student_id=participant.student_id,
+                outcome="unanswered",
+                lifecycle_policy_version="participation-v1",
+            )
+        )
+    integration_session.flush()
+
+    association = integration_session.scalar(
+        select(ProviderPollAssociation).where(
+            ProviderPollAssociation.challenge_id == challenge.id
+        )
+    )
+    assert association is not None
+    sessions = sessionmaker(
+        bind=integration_session.connection(),
+        expire_on_commit=False,
+        join_transaction_mode="create_savepoint",
+    )
+    closing = integration_session.scalar(
+        select(MessageOutbox).where(
+            MessageOutbox.challenge_id == challenge.id,
+            MessageOutbox.event_type == "challenge_closed",
+        )
+    )
+    publication = integration_session.get(
+        MessageOutbox, association.publication_outbox_id
+    )
+    assert closing is not None and publication is not None
+    assert publication.provider_reference is not None
+    closing.delivery_status = "processing"
+    closing.claimed_at = now
+    closing.provider_reference = publication.provider_reference
+    integration_session.flush()
+    _record_success(
+        sessions,
+        closing.id,
+        ClosePollResult(poll_reference=publication.provider_reference),
+    )
+    integration_session.expire(closing)
+    assert closing is not None and closing.delivery_status == "sent"
+    evidence = integration_session.scalar(
+        select(ProviderPollClosureEvidence).where(
+            ProviderPollClosureEvidence.challenge_id == challenge.id
+        )
+    )
+    assert evidence is not None
+    assert evidence.provider_poll_association_id == association.id
+    final_event = integration_session.scalar(
+        select(MessageOutbox).where(
+            MessageOutbox.challenge_id == challenge.id,
+            MessageOutbox.event_type == "final_group_explanation",
+        )
+    )
+    assert (final_event is not None) is stages_explanation
+    if final_event is not None:
+        assert final_event.payload["text"] == "A complete immutable explanation."
+        assert final_event.provider_poll_association_id == association.id
+        assert final_event.delivery_status == "pending"
+
+
+def test_expired_poll_closure_stages_only_original_poll_close_intent(
+    integration_session: Session,
+    profile_identity: UUID,
+) -> None:
+    challenge, _, _, _, _ = _make_scenario(
+        integration_session,
+        profile_identity,
+        lifecycle_policy_version="participation-v1",
+        explanation="Published explanation.",
+        poll_duration_minutes=30,
+        publication_at=datetime.now().astimezone() - timedelta(hours=2),
+    )
+    savepoint_sessions = sessionmaker(
+        bind=integration_session.connection(), join_transaction_mode="create_savepoint"
+    )
+
+    assert close_due_participation_challenges(savepoint_sessions) == 1
+    integration_session.refresh(challenge)
+    assert challenge.status == "closed"
+    close_event = integration_session.scalar(
+        select(MessageOutbox).where(
+            MessageOutbox.challenge_id == challenge.id,
+            MessageOutbox.event_type == "challenge_closed",
+        )
+    )
+    assert close_event is not None and close_event.delivery_status == "pending"
+    assert (
+        integration_session.scalar(
+            select(ProviderPollClosureEvidence.id).where(
+                ProviderPollClosureEvidence.challenge_id == challenge.id
+            )
+        )
+        is None
+    )
+    assert (
+        integration_session.scalar(
+            select(MessageOutbox.id).where(
+                MessageOutbox.challenge_id == challenge.id,
+                MessageOutbox.event_type == "final_group_explanation",
+            )
+        )
+        is None
+    )
+
+
+def test_due_closure_candidate_is_not_starved_by_earlier_open_challenge(
+    integration_session: Session,
+    profile_identity: UUID,
+) -> None:
+    group_id = uuid4()
+    integration_session.execute(
+        text(
+            "INSERT INTO learning_groups(id,name,owner_user_profile_id) "
+            "VALUES (:id,:name,:owner)"
+        ),
+        {
+            "id": group_id,
+            "name": f"DC-80 batch limit {uuid4()}",
+            "owner": profile_identity,
+        },
+    )
+    base_id = 0xDC800000000000000000000000000001
+    open_challenge, *_ = _make_scenario(
+        integration_session,
+        profile_identity,
+        lifecycle_policy_version="participation-v1",
+        learning_group_id=group_id,
+        challenge_id=UUID(int=base_id),
+        challenge_date=date.today(),
+        publication_at=datetime.now().astimezone(),
+        poll_duration_minutes=240,
+    )
+    due_challenge, *_ = _make_scenario(
+        integration_session,
+        profile_identity,
+        lifecycle_policy_version="participation-v1",
+        learning_group_id=group_id,
+        challenge_id=UUID(int=base_id + 1),
+        challenge_date=date.today() + timedelta(days=1),
+        publication_at=datetime.now().astimezone() - timedelta(hours=2),
+        poll_duration_minutes=30,
+    )
+    savepoint_sessions = sessionmaker(
+        bind=integration_session.connection(), join_transaction_mode="create_savepoint"
+    )
+
+    assert close_due_participation_challenges(savepoint_sessions, limit=1) == 1
+    integration_session.refresh(open_challenge)
+    integration_session.refresh(due_challenge)
+    assert open_challenge.status == "published"
+    assert due_challenge.status == "closed"
+
+
+def _insert_poll_state_claim(
+    session: Session,
+    association: ProviderPollAssociation,
+    *,
+    update_id: str | None = None,
+) -> InboundClaim:
+    now = session.scalar(select(func.clock_timestamp()))
+    token = uuid4()
+    update = MessagingInboundUpdate(
+        provider=association.provider,
+        provider_account_id=association.provider_account_id,
+        provider_update_id=update_id or f"dc80-poll-state-{uuid4()}",
+        event_kind="poll_state",
+        normalized_payload={"poll_id": association.provider_poll_id, "is_closed": True},
+        status="processing",
+        attempt_count=1,
+        claimed_at=now,
+        lease_expires_at=now + timedelta(minutes=1),
+        claim_token=token,
+    )
+    session.add(update)
+    session.flush()
+    return InboundClaim(update.id, token)
+
+
+def _add_all_unanswered_finalizations(session: Session, challenge: Challenge) -> None:
+    participants = session.scalars(
+        select(ChallengeParticipant).where(
+            ChallengeParticipant.challenge_id == challenge.id
+        )
+    ).all()
+    for participant in participants:
+        session.add(
+            ChallengeResponseFinalization(
+                challenge_id=challenge.id,
+                student_id=participant.student_id,
+                outcome="unanswered",
+                lifecycle_policy_version="participation-v1",
+            )
+        )
+    session.flush()
+
+
+def _final_group_explanation_count(session: Session, challenge_id: UUID) -> int:
+    return session.scalar(
+        select(func.count())
+        .select_from(MessageOutbox)
+        .where(
+            MessageOutbox.challenge_id == challenge_id,
+            MessageOutbox.event_type == "final_group_explanation",
+        )
+    )
+
+
+@pytest.mark.parametrize("encouragement_status", ("pending", "sent"))
+def test_database_closure_arrives_last_and_explanation_ignores_other_outcomes(
+    integration_session: Session,
+    profile_identity: UUID,
+    encouragement_status: str,
+) -> None:
+    from app.modules.challenges.lifecycle_service import (
+        close_published_challenge_in_session,
+    )
+
+    challenge, _, _, _, _ = _make_scenario(
+        integration_session,
+        profile_identity,
+        lifecycle_policy_version="participation-v1",
+        explanation="Published explanation.",
+        participation_threshold_percent=100,
+        extra_participants=1,
+        poll_duration_minutes=30,
+        publication_at=datetime.now().astimezone() - timedelta(hours=2),
+    )
+    association = integration_session.scalar(
+        select(ProviderPollAssociation).where(
+            ProviderPollAssociation.challenge_id == challenge.id
+        )
+    )
+    assert association is not None
+    _add_all_unanswered_finalizations(integration_session, challenge)
+    encouragement_key = f"participation-threshold-reached:{challenge.id}"
+    integration_session.add(
+        MessageOutbox(
+            challenge_id=challenge.id,
+            event_type="participation_threshold_reached",
+            idempotency_key=encouragement_key,
+            payload={
+                "challenge_id": str(challenge.id),
+                "learning_group_id": str(challenge.learning_group_id),
+                "text": "A non-revealing encouragement.",
+                "idempotency_key": encouragement_key,
+            },
+            delivery_status=encouragement_status,
+            sent_at=(
+                datetime.now().astimezone() if encouragement_status == "sent" else None
+            ),
+        )
+    )
+    claim = _insert_poll_state_claim(integration_session, association)
+    integration_session.flush()
+
+    sessions = sessionmaker(
+        bind=integration_session.connection(),
+        expire_on_commit=False,
+        join_transaction_mode="create_savepoint",
+    )
+    assert process_poll_state_claim(
+        sessions, claim, provider_account_id=association.provider_account_id
+    )
+    assert not process_poll_state_claim(
+        sessions, claim, provider_account_id=association.provider_account_id
+    )
+    assert _final_group_explanation_count(integration_session, challenge.id) == 0
+
+    now = integration_session.scalar(select(func.clock_timestamp()))
+    assert close_published_challenge_in_session(
+        integration_session, challenge, closed_at=now
+    )
+    final_event = integration_session.scalar(
+        select(MessageOutbox).where(
+            MessageOutbox.challenge_id == challenge.id,
+            MessageOutbox.event_type == "final_group_explanation",
+        )
+    )
+    assert final_event is not None
+    assert final_event.delivery_status == "pending"
+    assert final_event.provider_poll_association_id == association.id
+    assert not close_published_challenge_in_session(
+        integration_session, challenge, closed_at=now
+    )
+    assert integration_session.scalar(
+        select(MessageOutbox.delivery_status).where(
+            MessageOutbox.challenge_id == challenge.id,
+            MessageOutbox.event_type == "participation_threshold_reached",
+        )
+    ) == ("failed" if encouragement_status == "pending" else "sent")
+    assert (
+        integration_session.scalar(
+            text(
+                "SELECT count(*) FROM challenge_score_settlements "
+                "WHERE challenge_id=:challenge_id"
+            ),
+            {"challenge_id": challenge.id},
+        )
+        == 0
+    )
+    assert _final_group_explanation_count(integration_session, challenge.id) == 1
+
+
+def test_complete_finalization_arrives_last_after_database_and_provider_closure(
+    integration_session: Session,
+    profile_identity: UUID,
+) -> None:
+    from app.modules.messaging.lifecycle_service import (
+        stage_final_group_explanation_if_ready,
+    )
+
+    challenge, _, _, _, _ = _make_scenario(
+        integration_session,
+        profile_identity,
+        lifecycle_policy_version="participation-v1",
+        explanation="Published explanation.",
+        participation_threshold_percent=100,
+        extra_participants=1,
+        poll_duration_minutes=30,
+        publication_at=datetime.now().astimezone() - timedelta(hours=2),
+    )
+    association = integration_session.scalar(
+        select(ProviderPollAssociation).where(
+            ProviderPollAssociation.challenge_id == challenge.id
+        )
+    )
+    assert association is not None
+    now = integration_session.scalar(select(func.clock_timestamp()))
+    assert close_published_challenge_in_session(
+        integration_session, challenge, closed_at=now
+    )
+    claim = _insert_poll_state_claim(integration_session, association)
+    sessions = sessionmaker(
+        bind=integration_session.connection(),
+        expire_on_commit=False,
+        join_transaction_mode="create_savepoint",
+    )
+    assert process_poll_state_claim(
+        sessions, claim, provider_account_id=association.provider_account_id
+    )
+    assert _final_group_explanation_count(integration_session, challenge.id) == 0
+
+    _add_all_unanswered_finalizations(integration_session, challenge)
+    assert stage_final_group_explanation_if_ready(integration_session, challenge)
+    assert not stage_final_group_explanation_if_ready(integration_session, challenge)
+    assert _final_group_explanation_count(integration_session, challenge.id) == 1
+
+
+def test_provider_closure_confirmation_arrives_last_after_database_and_finalization(
+    integration_session: Session,
+    profile_identity: UUID,
+) -> None:
+    from app.modules.challenges.lifecycle_service import (
+        close_published_challenge_in_session,
+    )
+
+    challenge, _, _, _, _ = _make_scenario(
+        integration_session,
+        profile_identity,
+        lifecycle_policy_version="participation-v1",
+        explanation="Published explanation.",
+        participation_threshold_percent=100,
+        extra_participants=1,
+        poll_duration_minutes=30,
+        publication_at=datetime.now().astimezone() - timedelta(hours=2),
+    )
+    association = integration_session.scalar(
+        select(ProviderPollAssociation).where(
+            ProviderPollAssociation.challenge_id == challenge.id
+        )
+    )
+    assert association is not None
+    _add_all_unanswered_finalizations(integration_session, challenge)
+    now = integration_session.scalar(select(func.clock_timestamp()))
+    assert close_published_challenge_in_session(
+        integration_session, challenge, closed_at=now
+    )
+    assert _final_group_explanation_count(integration_session, challenge.id) == 0
+
+    claim = _insert_poll_state_claim(integration_session, association)
+    sessions = sessionmaker(
+        bind=integration_session.connection(),
+        expire_on_commit=False,
+        join_transaction_mode="create_savepoint",
+    )
+    assert process_poll_state_claim(
+        sessions, claim, provider_account_id=association.provider_account_id
+    )
+    assert _final_group_explanation_count(integration_session, challenge.id) == 1
+
+
+def test_concurrent_poll_closure_processing_stages_one_explanation(
+    integration_session: Session,
+    profile_identity: UUID,
+    migrated_integration_engine: Engine,
+) -> None:
+    from app.modules.challenges.lifecycle_service import (
+        close_published_challenge_in_session,
+    )
+
+    bot_id = 8_000_000_000 + uuid4().int % 900_000_000
+    challenge, _, _, _, _ = _make_scenario(
+        integration_session,
+        profile_identity,
+        lifecycle_policy_version="participation-v1",
+        account_id=str(bot_id),
+        bot_id=bot_id,
+        explanation="Published explanation.",
+        extra_participants=1,
+        poll_duration_minutes=30,
+        publication_at=datetime.now().astimezone() - timedelta(hours=2),
+    )
+    association = integration_session.scalar(
+        select(ProviderPollAssociation).where(
+            ProviderPollAssociation.challenge_id == challenge.id
+        )
+    )
+    assert association is not None
+    challenge_id = challenge.id
+    provider_account_id = association.provider_account_id
+    provider_name = association.provider
+    provider_poll_id = association.provider_poll_id
+    _add_all_unanswered_finalizations(integration_session, challenge)
+    now = integration_session.scalar(select(func.clock_timestamp()))
+    assert close_published_challenge_in_session(
+        integration_session, challenge, closed_at=now
+    )
+    for index in range(2):
+        integration_session.add(
+            MessagingInboundUpdate(
+                provider=provider_name,
+                provider_account_id=provider_account_id,
+                provider_update_id=f"dc80-concurrent-poll-state-{uuid4()}-{index}",
+                event_kind="poll_state",
+                normalized_payload={
+                    "poll_id": provider_poll_id,
+                    "is_closed": True,
+                },
+            )
+        )
+    integration_session.commit()
+
+    independent_sessions = sessionmaker(
+        bind=migrated_integration_engine,
+        class_=Session,
+        expire_on_commit=False,
+    )
+    barrier = Barrier(2)
+
+    def reconcile_one_update() -> bool:
+        barrier.wait(timeout=5)
+        claims = claim_due_inbound_updates(
+            independent_sessions,
+            provider_account_id=provider_account_id,
+            limit=1,
+            lease_seconds=60,
+            event_kind="poll_state",
+        )
+        return bool(
+            len(claims) == 1
+            and process_poll_state_claim(
+                independent_sessions,
+                claims[0],
+                provider_account_id=provider_account_id,
+            )
+        )
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        futures = [executor.submit(reconcile_one_update) for _ in range(2)]
+        outcomes = [future.result(timeout=20) for future in futures]
+    assert outcomes == [True, True]
+    with independent_sessions() as session:
+        assert _final_group_explanation_count(session, challenge_id) == 1
+        assert (
+            session.scalar(
+                select(func.count())
+                .select_from(ProviderPollClosureEvidence)
+                .where(ProviderPollClosureEvidence.challenge_id == challenge_id)
+            )
+            == 2
+        )

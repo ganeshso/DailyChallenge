@@ -31,6 +31,8 @@ def _settings(**overrides: object) -> Settings:
         "telegram_webhook_enabled": True,
         "telegram_webhook_bot_id": 987654321,
         "telegram_webhook_secret_current": SecretStr(CURRENT_SECRET),
+        "telegram_webhook_secret_previous": None,
+        "telegram_webhook_secret_previous_expires_at": None,
         "telegram_link_token_pepper": SecretStr(LINK_PEPPER),
     }
     values.update(overrides)
@@ -98,6 +100,46 @@ def test_secret_rotation_accepts_only_current_and_unexpired_previous() -> None:
     )
     assert not authenticate_webhook_secret([CURRENT_SECRET, PREVIOUS_SECRET], settings)
     assert not authenticate_webhook_secret(["wrong"], settings)
+
+
+def test_poll_state_update_retains_only_original_poll_identity_and_closed_flag() -> (
+    None
+):
+    update = {
+        "update_id": 84,
+        "poll": {
+            "id": "original-poll",
+            "is_closed": True,
+            "question": "must not be retained",
+            "options": [{"text": "answer", "voter_count": 9}],
+            "total_voter_count": 9,
+        },
+    }
+
+    normalized = normalize_telegram_update(update, _settings())
+
+    assert normalized is not None
+    assert normalized.event_kind == "poll_state"
+    assert normalized.normalized_payload == {
+        "poll_id": "original-poll",
+        "is_closed": True,
+    }
+
+
+@pytest.mark.parametrize(
+    "poll",
+    (
+        {"id": "", "is_closed": True},
+        {"id": "original-poll", "is_closed": "true"},
+        {"id": "original-poll"},
+    ),
+)
+def test_poll_state_update_rejects_missing_or_invalid_closure_fields(
+    poll: dict,
+) -> None:
+    assert (
+        normalize_telegram_update({"update_id": 85, "poll": poll}, _settings()) is None
+    )
 
 
 def test_settings_reject_malformed_or_overlong_rotation() -> None:

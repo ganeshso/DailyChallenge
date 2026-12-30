@@ -2,7 +2,7 @@
 
 ## DC-77 API impact
 
-DC-83 and DC-79 add no route. The existing one-shot inbound command processes validated receipts, due response finalizations, and eligible once-only encouragement intent staging. Frozen responses and correctness remain private server-side evidence; no student or webhook response reveals them. Provider delivery remains a separate DC-81 operator action, not a public API.
+DC-83, DC-79, and DC-80 add no route. The existing one-shot inbound command processes validated receipts, due response finalizations, expired/early-complete closures, authenticated poll-state reconciliation, and eligible explanation handoff staging. Frozen responses and correctness remain private server-side evidence; no student or webhook response reveals them. Provider delivery remains a separate DC-81 operator action, not a public API.
 
 The existing challenge API paragraph below describes legacy behavior. DC-78 new-policy challenges keep the local publication-date gate but derive their immutable UTC deadline from actual publication time and frozen poll duration, so the poll may close after local midnight.
 

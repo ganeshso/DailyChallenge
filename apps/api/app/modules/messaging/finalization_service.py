@@ -6,6 +6,9 @@ from uuid import UUID
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session, sessionmaker
 
+from app.modules.challenges.lifecycle_service import (
+    close_due_participation_challenges,
+)
 from app.modules.challenges.models import Challenge, ChallengeParticipant
 from app.modules.messaging import repository as outbox_repository
 from app.modules.messaging.identity_models import (
@@ -13,6 +16,9 @@ from app.modules.messaging.identity_models import (
     StudentIdentityLinkRequest,
 )
 from app.modules.messaging.inbound_repository import acquire_provider_sequence_lock
+from app.modules.messaging.lifecycle_service import (
+    stage_final_group_explanation_if_ready,
+)
 from app.modules.messaging.models import (
     ChallengeResponseFinalization,
     ChallengeResponseHistory,
@@ -201,12 +207,14 @@ def finalize_due_response_evidence(
                 outbox_repository.suppress_pending_participation_encouragement(
                     session, challenge.id
                 )
+                stage_final_group_explanation_if_ready(session, challenge)
             else:
                 _stage_due_participation_encouragement(session, challenge)
             if limit_reached:
                 session.commit()
-                return finalized
+                break
         session.commit()
+    close_due_participation_challenges(session_factory)
     return finalized
 
 

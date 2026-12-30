@@ -32,6 +32,7 @@ from app.modules.messaging.telegram_client import (
 from app.modules.telegram_groups import services as telegram_group_services
 from app.modules.users.models import ApplicationRole, UserProfile
 from app.modules.users.services import ActiveUserProfile
+from tests.integration_support.outbox import challenge_scoped_sessionmaker
 
 pytestmark = pytest.mark.integration
 
@@ -140,7 +141,11 @@ def test_dispatch_retries_respect_delay_and_close_uses_stored_reference(
     migrated_integration_engine: Engine,
 ) -> None:
     challenge_id, publication_id = _create_dispatch_rows(migrated_integration_engine)
-    sessions = sessionmaker(migrated_integration_engine, expire_on_commit=False)
+    sessions = challenge_scoped_sessionmaker(
+        migrated_integration_engine,
+        challenge_id,
+        expire_on_commit=False,
+    )
     provider = FakeMessagingProvider()
     try:
         provider.fail_next(
@@ -201,7 +206,11 @@ def test_nonretryable_and_unknown_delivery_failures_are_not_retried(
     migrated_integration_engine: Engine, error_code: MessagingErrorCode
 ) -> None:
     challenge_id, publication_id = _create_dispatch_rows(migrated_integration_engine)
-    sessions = sessionmaker(migrated_integration_engine, expire_on_commit=False)
+    sessions = challenge_scoped_sessionmaker(
+        migrated_integration_engine,
+        challenge_id,
+        expire_on_commit=False,
+    )
     provider = FakeMessagingProvider()
     try:
         provider.fail_next(FakeOperation.PUBLISH_POLL, error_code)
@@ -221,7 +230,11 @@ def test_invalid_payload_is_terminal_without_provider_call(
     migrated_integration_engine: Engine,
 ) -> None:
     challenge_id, publication_id = _create_dispatch_rows(migrated_integration_engine)
-    sessions = sessionmaker(migrated_integration_engine, expire_on_commit=False)
+    sessions = challenge_scoped_sessionmaker(
+        migrated_integration_engine,
+        challenge_id,
+        expire_on_commit=False,
+    )
     provider = FakeMessagingProvider()
     try:
         with Session(migrated_integration_engine) as session:
@@ -331,7 +344,23 @@ def test_telegram_dispatch_persists_reference_and_closes_original_poll(
     provider = _telegram_provider(sessions, transport)
 
     try:
-        assert dispatch_outbox_events(sessions, provider) >= 2
+        processed = dispatch_outbox_events(sessions, provider)
+        assert processed >= 2, (
+            processed,
+            (
+                _read_event(
+                    migrated_integration_engine, publication_id
+                ).delivery_status,
+                _read_event(migrated_integration_engine, publication_id).last_error,
+                _read_event(
+                    migrated_integration_engine, publication_id
+                ).provider_reference,
+            ),
+            _read_event_by_type(
+                migrated_integration_engine, challenge_id, "challenge_closed"
+            ).delivery_status,
+            [method for method, _body in transport.calls],
+        )
 
         publication = _read_event(migrated_integration_engine, publication_id)
         closure = _read_event_by_type(
@@ -844,14 +873,18 @@ def _create_dispatch_rows(
                     "WHERE publication_outbox_id IN ("
                     "SELECT o.id FROM message_outbox o JOIN challenges c "
                     "ON c.id=o.challenge_id JOIN questions q ON q.id=c.question_id "
-                    "WHERE q.question_text LIKE 'DC-62 %')"
+                    "WHERE q.question_text LIKE 'DC-62 %' AND NOT EXISTS ("
+                    "SELECT 1 FROM provider_poll_closure_evidence e "
+                    "WHERE e.challenge_id=c.id))"
                 )
             )
             connection.execute(
                 text(
                     "DELETE FROM message_outbox WHERE challenge_id IN ("
                     "SELECT c.id FROM challenges c JOIN questions q "
-                    "ON q.id=c.question_id WHERE q.question_text LIKE 'DC-62 %')"
+                    "ON q.id=c.question_id WHERE q.question_text LIKE 'DC-62 %' "
+                    "AND NOT EXISTS (SELECT 1 FROM provider_poll_closure_evidence e "
+                    "WHERE e.challenge_id=c.id))"
                 )
             )
     with Session(engine) as session:
@@ -859,7 +892,9 @@ def _create_dispatch_rows(
             text(
                 "SELECT c.id AS challenge_id,c.learning_group_id,q.id AS question_id "
                 "FROM challenges c JOIN questions q ON q.id=c.question_id "
-                "WHERE q.question_text=:fixture LIMIT 1"
+                "WHERE q.question_text=:fixture AND NOT EXISTS ("
+                "SELECT 1 FROM provider_poll_closure_evidence e "
+                "WHERE e.challenge_id=c.id) LIMIT 1"
             ),
             {"fixture": fixture_name},
         ).first()
@@ -1147,7 +1182,7 @@ class _MockTelegramTransport:
         elif method == "sendPoll":
             message_id = self._next_message_id
             self._next_message_id += 1
-            poll_id = f"poll-{message_id}"
+            poll_id = f"poll-{message_id}-{uuid4().hex}"
             chat_id = int(body["chat_id"])
             self._polls[(chat_id, message_id)] = poll_id
             response_body = {
