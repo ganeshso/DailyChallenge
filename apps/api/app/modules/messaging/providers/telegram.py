@@ -16,6 +16,7 @@ from app.modules.messaging.contracts import (
     ClosePollResult,
     GroupMessageRequest,
     MessageResult,
+    PrivateMessageDispatchContext,
     PrivateMessageRequest,
     PublishPollRequest,
     PublishPollResult,
@@ -169,10 +170,43 @@ class TelegramMessagingProvider:
         )
 
     async def send_private_message(
-        self, request: PrivateMessageRequest
+        self,
+        request: PrivateMessageRequest,
+        *,
+        dispatch_context: PrivateMessageDispatchContext | None = None,
     ) -> MessageResult:
-        del request
-        raise MessagingProviderError(MessagingErrorCode.CONFIGURATION_ERROR)
+        await asyncio.to_thread(self._client.ensure_configured)
+        if (
+            dispatch_context is None
+            or dispatch_context.provider != "telegram"
+            or not dispatch_context.provider_account_id.isascii()
+            or not dispatch_context.provider_account_id.isdecimal()
+            or dispatch_context.provider_account_id.startswith("0")
+        ):
+            raise MessagingProviderError(MessagingErrorCode.CONFIGURATION_ERROR)
+        try:
+            recipient_id = int(dispatch_context.recipient_id)
+        except ValueError:
+            raise MessagingProviderError(
+                MessagingErrorCode.CONFIGURATION_ERROR
+            ) from None
+        if (
+            not dispatch_context.recipient_id.isascii()
+            or not dispatch_context.recipient_id.isdecimal()
+            or dispatch_context.recipient_id.startswith("0")
+            or not 0 < recipient_id <= 2**63 - 1
+            or len(request.text) > 4096
+        ):
+            raise MessagingProviderError(MessagingErrorCode.PERMANENT_FAILURE)
+        bot = await asyncio.to_thread(self._client.verify_connectivity)
+        if str(bot.bot_id) != dispatch_context.provider_account_id:
+            raise MessagingProviderError(MessagingErrorCode.CONFIGURATION_ERROR)
+        sent = await asyncio.to_thread(
+            self._client.send_message, recipient_id, request.text
+        )
+        return MessageResult(
+            message_reference=f"telegram-message:v1:{sent.chat_id}:{sent.message_id}"
+        )
 
     def _destination(
         self,

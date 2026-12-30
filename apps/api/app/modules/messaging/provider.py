@@ -7,6 +7,7 @@ from app.modules.messaging.contracts import (
     ClosePollResult,
     GroupMessageRequest,
     MessageResult,
+    PrivateMessageDispatchContext,
     PrivateMessageRequest,
     PublishPollRequest,
     PublishPollResult,
@@ -24,5 +25,8 @@ class MessagingProvider(Protocol):
     ) -> MessageResult: ...
 
     async def send_private_message(
-        self, request: PrivateMessageRequest
+        self,
+        request: PrivateMessageRequest,
+        *,
+        dispatch_context: PrivateMessageDispatchContext | None = None,
     ) -> MessageResult: ...

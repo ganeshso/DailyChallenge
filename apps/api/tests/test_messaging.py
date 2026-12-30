@@ -2,6 +2,7 @@
 
 import asyncio
 import math
+from datetime import UTC, datetime, timedelta
 from uuid import UUID
 
 import pytest
@@ -15,6 +16,9 @@ from app.modules.messaging.contracts import (
     PublishPollRequest,
 )
 from app.modules.messaging.errors import MessagingErrorCode, MessagingProviderError
+from app.modules.messaging.finalization_service import (
+    _private_incorrect_explanation_is_due,
+)
 from app.modules.messaging.lifecycle_service import _normalize_published_explanation
 from app.modules.messaging.provider import MessagingProvider
 from app.modules.messaging.providers.fake import (
@@ -29,6 +33,47 @@ QUESTION_ID = UUID("33333333-3333-4333-8333-333333333333")
 OPTION_A = UUID("44444444-4444-4444-8444-444444444444")
 OPTION_B = UUID("55555555-5555-4555-8555-555555555555")
 STUDENT_ID = UUID("66666666-6666-4666-8666-666666666666")
+
+
+@pytest.mark.parametrize(
+    ("elapsed", "expected"),
+    (
+        (timedelta(minutes=59, seconds=59), False),
+        (timedelta(minutes=60), True),
+        (timedelta(minutes=60, seconds=1), True),
+    ),
+)
+def test_private_explanation_delay_boundary(elapsed: timedelta, expected: bool) -> None:
+    first_receipt = datetime(2026, 12, 30, tzinfo=UTC)
+    assert (
+        _private_incorrect_explanation_is_due(
+            first_valid_received_at=first_receipt,
+            delay_minutes=60,
+            finalized_answered_count=1,
+            eligible_participant_count=2,
+            now=first_receipt + elapsed,
+        )
+        is expected
+    )
+
+
+def test_private_explanation_accelerates_only_at_actual_full_participation() -> None:
+    now = datetime(2026, 12, 30, tzinfo=UTC)
+    first_receipt = now - timedelta(minutes=10)
+    assert not _private_incorrect_explanation_is_due(
+        first_valid_received_at=first_receipt,
+        delay_minutes=60,
+        finalized_answered_count=1,
+        eligible_participant_count=2,
+        now=now,
+    )
+    assert _private_incorrect_explanation_is_due(
+        first_valid_received_at=first_receipt,
+        delay_minutes=60,
+        finalized_answered_count=2,
+        eligible_participant_count=2,
+        now=now,
+    )
 
 
 @pytest.mark.parametrize(

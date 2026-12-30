@@ -112,6 +112,14 @@ class PrivateMessageRequest(_Contract):
     idempotency_key: NonBlank
 
 
+class PrivateMessageDispatchContext(_Contract):
+    """Captured verified recipient route; never stored in an outbox payload."""
+
+    provider: NonBlank
+    provider_account_id: NonBlank
+    recipient_id: NonBlank
+
+
 class MessageResult(_Contract):
     message_reference: NonBlank
     deduplicated: bool = False

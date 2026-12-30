@@ -128,4 +128,8 @@ Keep the approved bounds above, no legacy backfill or retroactive messages, publ
 
 ## Consequences and limits
 
+### DC-84 implementation note
+
+DC-84 implements the accepted per-student events with Alembic revision `0025_private_message_outbox`. Incorrect explanation staging uses immutable finalization/history and the frozen delay-or-actual-full-participation gate; correct congratulations follow settled ledger and badge evidence. The private dispatcher rechecks the pinned active identity and exact original bot account before claim, captures the numeric Telegram recipient, commits, and only then calls the provider. Confirmed retryable failures use the existing bounded five-attempt policy; ambiguous results remain held for reconciliation.
+
 The design makes final responses and participation durable and explainable while preserving append-only receipt evidence, current provider boundaries, and `scoring-v1`. It adds no worker, scheduler, dependency, live interaction, or migration in DC-77. Manual processing cannot promise exact five-minute notification timing. Provider delivery is at-least-once only where retry is known safe; ambiguous outcomes need reconciliation. ADR-013 is accepted for the POC baseline; the planned stories still require their normal implementation reviews and DC-70 live gate.

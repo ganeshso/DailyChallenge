@@ -17,6 +17,8 @@ from app.modules.messaging.contracts import (
     ClosePollResult,
     GroupMessageRequest,
     MessageResult,
+    PrivateMessageDispatchContext,
+    PrivateMessageRequest,
     PublishPollRequest,
     PublishPollResult,
 )
@@ -25,6 +27,7 @@ from app.modules.messaging.finalization_service import (
     PARTICIPATION_ENCOURAGEMENT_TEXT,
     _participation_encouragement_is_due,
 )
+from app.modules.messaging.identity_models import StudentExternalIdentity
 from app.modules.messaging.inbound_repository import acquire_provider_sequence_lock
 from app.modules.messaging.lifecycle_service import (
     _normalize_published_explanation,
@@ -32,7 +35,9 @@ from app.modules.messaging.lifecycle_service import (
 )
 from app.modules.messaging.models import (
     ChallengeResponseFinalization,
+    ChallengeResponseHistory,
     MessageOutbox,
+    MessagingInboundUpdate,
     ProviderPollAssociation,
     ProviderPollClosureEvidence,
 )
@@ -45,7 +50,13 @@ from app.modules.messaging.repository import (
     claim_due_events,
     poll_reference_for_closure,
 )
-from app.modules.questions.models import Question
+from app.modules.questions.models import Question, QuestionOption
+from app.modules.scoring.models import (
+    ChallengeScoreSettlement,
+    PointTransaction,
+    StudentBadge,
+)
+from app.modules.students.models import Student
 from app.modules.telegram_groups import repository as telegram_group_repository
 
 DEFAULT_RETRY_DELAY_SECONDS = 30
@@ -54,6 +65,10 @@ GROUP_MESSAGE_MAX_ATTEMPTS = 5
 GROUP_MESSAGE_EVENT_TYPES = (
     "participation_threshold_reached",
     "final_group_explanation",
+)
+PRIVATE_MESSAGE_EVENT_TYPES = (
+    "private_incorrect_explanation",
+    "private_correct_congratulations",
 )
 
 
@@ -93,6 +108,20 @@ class _GroupMessageCandidate:
     event_id: UUID
     challenge_id: UUID
     learning_group_id: UUID
+
+
+@dataclass(frozen=True, slots=True)
+class _PrivateMessageCandidate:
+    event_id: UUID
+    challenge_id: UUID
+    student_id: UUID
+
+
+@dataclass(frozen=True, slots=True)
+class _ClaimedTelegramPrivateMessage:
+    event: _ClaimedEvent
+    request: PrivateMessageRequest
+    dispatch_context: PrivateMessageDispatchContext
 
 
 def dispatch_outbox_events(
@@ -220,6 +249,27 @@ def dispatch_telegram_outbox_events(
 
     remaining = limit - processed
     if remaining > 0:
+        for candidate in _private_message_candidates(session_factory):
+            if processed >= limit:
+                break
+            claimed = _claim_telegram_private_message(session_factory, candidate)
+            if claimed is None:
+                continue
+            processed += 1
+            try:
+                result = _run_provider(
+                    provider.send_private_message(  # type: ignore[attr-defined]
+                        claimed.request,
+                        dispatch_context=claimed.dispatch_context,
+                    )
+                )
+            except MessagingProviderError as error:
+                _record_failure(session_factory, claimed.event.id, error)
+            else:
+                _record_success(session_factory, claimed.event.id, result)
+
+    remaining = limit - processed
+    if remaining > 0:
         for event_id, challenge_id in _closure_candidates(
             session_factory, limit=remaining
         ):
@@ -301,6 +351,368 @@ def _group_message_candidates(
             if len(rows) < page_size:
                 break
     return candidates
+
+
+def _private_message_candidates(
+    session_factory: sessionmaker[Session],
+) -> list[_PrivateMessageCandidate]:
+    """Scan all due private events so blocked recipients cannot starve others."""
+    with session_factory() as session:
+        rows = session.execute(
+            select(
+                MessageOutbox.id, MessageOutbox.challenge_id, MessageOutbox.student_id
+            )
+            .where(
+                MessageOutbox.event_type.in_(PRIVATE_MESSAGE_EVENT_TYPES),
+                MessageOutbox.delivery_status == "pending",
+                MessageOutbox.available_at <= func.clock_timestamp(),
+                MessageOutbox.student_id.is_not(None),
+            )
+            .order_by(MessageOutbox.created_at, MessageOutbox.id)
+        ).all()
+    return [
+        _PrivateMessageCandidate(event_id, challenge_id, student_id)
+        for event_id, challenge_id, student_id in rows
+        if student_id is not None
+    ]
+
+
+def _claim_telegram_private_message(
+    session_factory: sessionmaker[Session], candidate: _PrivateMessageCandidate
+) -> _ClaimedTelegramPrivateMessage | None:
+    """Pin a currently active original identity and commit claim before provider I/O."""
+    with session_factory() as session:
+        student = session.scalar(
+            select(Student)
+            .where(Student.id == candidate.student_id)
+            .with_for_update(skip_locked=True)
+        )
+        event_hint = session.execute(
+            select(
+                MessageOutbox.payload, MessageOutbox.provider_poll_association_id
+            ).where(
+                MessageOutbox.id == candidate.event_id,
+                MessageOutbox.challenge_id == candidate.challenge_id,
+                MessageOutbox.student_id == candidate.student_id,
+                MessageOutbox.event_type.in_(PRIVATE_MESSAGE_EVENT_TYPES),
+                MessageOutbox.delivery_status == "pending",
+                MessageOutbox.available_at <= func.clock_timestamp(),
+            )
+        ).one_or_none()
+        if student is None or event_hint is None:
+            session.rollback()
+            return None
+        payload_hint = event_hint.payload
+        identity_id = (
+            payload_hint.get("identity_id") if isinstance(payload_hint, dict) else None
+        )
+        if not isinstance(identity_id, str):
+            _fail_private_payload(session, candidate.event_id)
+            return None
+        try:
+            identity_uuid = UUID(identity_id)
+        except ValueError:
+            _fail_private_payload(session, candidate.event_id)
+            return None
+        identity = session.scalar(
+            select(StudentExternalIdentity)
+            .where(
+                StudentExternalIdentity.id == identity_uuid,
+                StudentExternalIdentity.student_id == student.id,
+            )
+            .with_for_update(skip_locked=True)
+        )
+        if identity is None:
+            session.rollback()
+            return None
+        if identity.status != "active" or identity.revoked_at is not None:
+            session.rollback()
+            return None
+        association = session.scalar(
+            select(ProviderPollAssociation).where(
+                ProviderPollAssociation.id == event_hint.provider_poll_association_id,
+                ProviderPollAssociation.challenge_id == candidate.challenge_id,
+            )
+        )
+        challenge = session.scalar(
+            select(Challenge).where(Challenge.id == candidate.challenge_id)
+        )
+        event = session.scalar(
+            select(MessageOutbox)
+            .where(
+                MessageOutbox.id == candidate.event_id,
+                MessageOutbox.challenge_id == candidate.challenge_id,
+                MessageOutbox.student_id == candidate.student_id,
+                MessageOutbox.event_type.in_(PRIVATE_MESSAGE_EVENT_TYPES),
+                MessageOutbox.delivery_status == "pending",
+                MessageOutbox.available_at <= func.clock_timestamp(),
+            )
+            .with_for_update(skip_locked=True)
+        )
+        if event is None or challenge is None or association is None:
+            session.rollback()
+            return None
+        claim_now = session.scalar(select(func.clock_timestamp()))
+        try:
+            payload = event.payload
+            expected_keys = {
+                "challenge_id",
+                "student_id",
+                "history_id",
+                "identity_id",
+                "provider_poll_association_id",
+                "text",
+                "idempotency_key",
+            }
+            if set(payload) != expected_keys:
+                raise ValueError
+            if (
+                payload["challenge_id"] != str(challenge.id)
+                or payload["student_id"] != str(student.id)
+                or payload["identity_id"] != str(identity.id)
+                or payload["provider_poll_association_id"] != str(association.id)
+                or event.provider_poll_association_id != association.id
+                or event.idempotency_key != payload["idempotency_key"]
+                or event.idempotency_key
+                != f"{event.event_type.replace('_', '-')}:{challenge.id}:{student.id}"
+                or association.provider != "telegram"
+                or identity.provider != association.provider
+                or identity.provider_account_id != association.provider_account_id
+            ):
+                raise ValueError
+            if not challenge.published_at or not challenge.eligible_participant_count:
+                raise ValueError
+            publication = session.get(MessageOutbox, association.publication_outbox_id)
+            if (
+                publication is None
+                or publication.challenge_id != challenge.id
+                or publication.event_type != "challenge_published"
+                or publication.delivery_status != "sent"
+                or not publication.provider_reference
+            ):
+                raise ValueError
+            published_request = PublishPollRequest.model_validate(publication.payload)
+            reference = validate_poll_reference(
+                publication.provider_reference, challenge.id
+            )
+            if (
+                published_request.challenge_id != challenge.id
+                or published_request.learning_group_id != challenge.learning_group_id
+                or published_request.question_id != challenge.question_id
+                or reference.bot_id != int(association.provider_account_id)
+                or reference.poll_id != association.provider_poll_id
+                or str(reference.chat_id) != association.provider_chat_id
+                or str(reference.message_id) != association.provider_message_id
+            ):
+                raise ValueError
+            history_id = UUID(payload["history_id"])
+            history = session.scalar(
+                select(ChallengeResponseHistory).where(
+                    ChallengeResponseHistory.id == history_id,
+                    ChallengeResponseHistory.challenge_id == challenge.id,
+                    ChallengeResponseHistory.student_id == student.id,
+                    ChallengeResponseHistory.external_identity_id == identity.id,
+                    ChallengeResponseHistory.provider_poll_association_id
+                    == association.id,
+                    ChallengeResponseHistory.action == "answered",
+                )
+            )
+            if history is None:
+                raise ValueError
+            inbound = session.get(MessagingInboundUpdate, history.inbound_update_id)
+            if (
+                identity.verified_at >= history.received_at
+                or inbound is None
+                or inbound.provider != identity.provider
+                or inbound.provider_account_id != identity.provider_account_id
+                or inbound.provider_poll_association_id != association.id
+                or inbound.event_kind != "poll_answer"
+                or inbound.status != "processed"
+                or inbound.last_error_code
+                not in {"poll_response_accepted", "poll_response_stale"}
+                or inbound.received_at != history.received_at
+                or inbound.sequence_epoch != history.sequence_epoch
+                or inbound.provider_sequence != history.provider_sequence
+            ):
+                raise ValueError
+            if event.event_type == "private_incorrect_explanation":
+                finalization = session.scalar(
+                    select(ChallengeResponseFinalization).where(
+                        ChallengeResponseFinalization.id == event.finalization_id,
+                        ChallengeResponseFinalization.challenge_id == challenge.id,
+                        ChallengeResponseFinalization.student_id == student.id,
+                        ChallengeResponseFinalization.lifecycle_policy_version
+                        == "participation-v1",
+                        ChallengeResponseFinalization.outcome == "answered",
+                        ChallengeResponseFinalization.final_response_history_id
+                        == history.id,
+                    )
+                )
+                question = session.scalar(
+                    select(Question).where(
+                        Question.id == challenge.question_id,
+                        Question.status.in_(("published", "archived")),
+                    )
+                )
+                explanation = (
+                    _normalize_published_explanation(question.explanation)
+                    if question is not None
+                    else None
+                )
+                incorrect = (
+                    session.scalar(
+                        select(QuestionOption.is_correct).where(
+                            QuestionOption.id == history.selected_question_option_id,
+                            QuestionOption.question_id == challenge.question_id,
+                        )
+                    )
+                    is False
+                )
+                answered = session.scalar(
+                    select(
+                        func.count(
+                            func.distinct(ChallengeResponseFinalization.student_id)
+                        )
+                    )
+                    .join(
+                        ChallengeParticipant,
+                        and_(
+                            ChallengeParticipant.challenge_id
+                            == ChallengeResponseFinalization.challenge_id,
+                            ChallengeParticipant.student_id
+                            == ChallengeResponseFinalization.student_id,
+                        ),
+                    )
+                    .where(
+                        ChallengeResponseFinalization.challenge_id == challenge.id,
+                        ChallengeResponseFinalization.lifecycle_policy_version
+                        == "participation-v1",
+                        ChallengeResponseFinalization.outcome == "answered",
+                    )
+                )
+                delay_elapsed = (
+                    finalization is not None
+                    and finalization.first_valid_received_at is not None
+                    and challenge.private_explanation_delay_minutes is not None
+                    and claim_now
+                    >= finalization.first_valid_received_at
+                    + timedelta(
+                        minutes=challenge.private_explanation_delay_minutes or 0
+                    )
+                )
+                if (
+                    challenge.lifecycle_policy_version != "participation-v1"
+                    or finalization is None
+                    or not incorrect
+                    or explanation is None
+                    or payload["text"] != explanation
+                    or not (
+                        delay_elapsed
+                        or answered == challenge.eligible_participant_count
+                    )
+                ):
+                    raise ValueError
+            else:
+                finalization = session.get(
+                    ChallengeResponseFinalization, event.finalization_id
+                )
+                if (
+                    challenge.lifecycle_policy_version != "participation-v1"
+                    or finalization is None
+                    or finalization.challenge_id != challenge.id
+                    or finalization.student_id != student.id
+                    or finalization.lifecycle_policy_version != "participation-v1"
+                    or finalization.outcome != "answered"
+                    or finalization.final_response_history_id != history.id
+                ):
+                    raise ValueError
+                ledger = session.scalar(
+                    select(PointTransaction)
+                    .join(
+                        ChallengeScoreSettlement,
+                        ChallengeScoreSettlement.id == PointTransaction.settlement_id,
+                    )
+                    .where(
+                        PointTransaction.challenge_id == challenge.id,
+                        PointTransaction.student_id == student.id,
+                        PointTransaction.final_response_history_id == history.id,
+                        PointTransaction.outcome == "correct",
+                        PointTransaction.points > 0,
+                        ChallengeScoreSettlement.challenge_id == challenge.id,
+                    )
+                )
+                if ledger is None:
+                    raise ValueError
+                badge_names = session.scalars(
+                    select(StudentBadge.badge_code)
+                    .where(
+                        StudentBadge.triggering_settlement_id == ledger.settlement_id,
+                        StudentBadge.student_id == student.id,
+                    )
+                    .order_by(StudentBadge.badge_code.asc())
+                ).all()
+                readable = {
+                    "daily_star": "Daily Star",
+                    "maths_explorer": "Maths Explorer",
+                }
+                expected_text = f"Congratulations! You earned {ledger.points} points."
+                earned = [readable[name] for name in badge_names if name in readable]
+                if earned:
+                    expected_text += " You also earned: " + ", ".join(earned) + "."
+                if payload["text"] != expected_text:
+                    raise ValueError
+            request = PrivateMessageRequest(
+                challenge_id=challenge.id,
+                student_id=student.id,
+                text=payload["text"],
+                idempotency_key=event.idempotency_key,
+            )
+        except (
+            MessagingProviderError,
+            ValidationError,
+            TypeError,
+            ValueError,
+            KeyError,
+        ):
+            _fail_claim(event, MessagingErrorCode.INVALID_OUTBOX_PAYLOAD)
+            session.commit()
+            return None
+        dispatch_context = PrivateMessageDispatchContext(
+            provider=identity.provider,
+            provider_account_id=identity.provider_account_id,
+            recipient_id=identity.provider_user_id,
+        )
+        event.delivery_status = "processing"
+        event.attempt_count += 1
+        event.claimed_at = claim_now
+        event.sent_at = None
+        session.commit()
+        return _ClaimedTelegramPrivateMessage(
+            _ClaimedEvent(
+                id=event.id,
+                challenge_id=event.challenge_id,
+                event_type=event.event_type,
+                idempotency_key=event.idempotency_key,
+                payload=dict(event.payload),
+                poll_reference=None,
+            ),
+            request,
+            dispatch_context,
+        )
+
+
+def _fail_private_payload(session: Session, event_id: UUID) -> None:
+    event = session.scalar(
+        select(MessageOutbox)
+        .where(
+            MessageOutbox.id == event_id,
+            MessageOutbox.delivery_status == "pending",
+        )
+        .with_for_update(skip_locked=True)
+    )
+    if event is not None:
+        _fail_claim(event, MessagingErrorCode.INVALID_OUTBOX_PAYLOAD)
+        session.commit()
 
 
 def _claim_telegram_group_message(
@@ -1142,6 +1554,22 @@ def _record_failure(
                 MessageOutbox.id == event_id
             )
         ).one_or_none()
+        if identity is not None and identity.event_type in PRIVATE_MESSAGE_EVENT_TYPES:
+            session.rollback()
+            with session_factory.begin() as private_session:
+                event = private_session.scalar(
+                    select(MessageOutbox)
+                    .where(
+                        MessageOutbox.id == event_id,
+                        MessageOutbox.event_type.in_(PRIVATE_MESSAGE_EVENT_TYPES),
+                        MessageOutbox.delivery_status == "processing",
+                    )
+                    .with_for_update()
+                )
+                if event is None:
+                    return
+                _record_private_message_failure(event, error)
+            return
         if identity is not None and identity.event_type in GROUP_MESSAGE_EVENT_TYPES:
             challenge_id = identity.challenge_id
             learning_group_id = session.scalar(
@@ -1268,3 +1696,22 @@ def _record_group_message_failure_in_session(
         event.delivery_status = "failed"
     event.claimed_at = None
     event.sent_at = None
+
+
+def _record_private_message_failure(
+    event: MessageOutbox, error: MessagingProviderError
+) -> None:
+    """Apply bounded retry only to provider-confirmed retryable private failures."""
+    event.last_error = error.code.value
+    event.claimed_at = None
+    event.sent_at = None
+    if not error.retryable or event.attempt_count >= GROUP_MESSAGE_MAX_ATTEMPTS:
+        event.delivery_status = "failed"
+        return
+    delay = GROUP_MESSAGE_RETRY_DELAYS_SECONDS[
+        min(event.attempt_count - 1, len(GROUP_MESSAGE_RETRY_DELAYS_SECONDS) - 1)
+    ]
+    if error.retry_after_seconds is not None:
+        delay = max(delay, error.retry_after_seconds)
+    event.delivery_status = "pending"
+    event.available_at = datetime.now(UTC) + timedelta(seconds=delay)

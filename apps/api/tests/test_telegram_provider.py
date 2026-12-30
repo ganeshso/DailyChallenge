@@ -14,6 +14,7 @@ from app.modules.messaging.contracts import (
     ClosePollRequest,
     GroupMessageRequest,
     PollOption,
+    PrivateMessageDispatchContext,
     PrivateMessageRequest,
     PublishPollRequest,
 )
@@ -321,9 +322,7 @@ def test_unrepresentable_telegram_poll_identifiers_are_ambiguous(
     assert any(call[0] == "sendPoll" for call in client.calls)
 
 
-def test_group_message_uses_approved_mapping_and_private_message_is_unavailable() -> (
-    None
-):
+def test_private_message_requires_captured_context() -> None:
     client = _Client()
     provider = _provider(
         client, SimpleNamespace(registration_status="active", telegram_chat_id=-10055)
@@ -353,7 +352,47 @@ def test_group_message_uses_approved_mapping_and_private_message_is_unavailable(
             )
         )
     assert caught.value.code is MessagingErrorCode.CONFIGURATION_ERROR
-    assert len(client.calls) == call_count
+    assert len(client.calls) == call_count + 1
+    result = asyncio.run(
+        provider.send_private_message(
+            PrivateMessageRequest(
+                challenge_id=challenge_id,
+                student_id=uuid4(),
+                text="Your explanation is ready.",
+                idempotency_key="private-2",
+            ),
+            dispatch_context=PrivateMessageDispatchContext(
+                provider="telegram",
+                provider_account_id=str(client.bot_id),
+                recipient_id="7000000001",
+            ),
+        )
+    )
+    assert result.message_reference == "telegram-message:v1:7000000001:72"
+    assert client.calls[-3:] == [
+        ("configured",),
+        ("getMe",),
+        ("sendMessage", 7_000_000_001, "Your explanation is ready."),
+    ]
+    client.bot_id += 1
+    with pytest.raises(MessagingProviderError) as wrong_bot:
+        asyncio.run(
+            provider.send_private_message(
+                PrivateMessageRequest(
+                    challenge_id=challenge_id,
+                    student_id=uuid4(),
+                    text="Do not reroute.",
+                    idempotency_key="private-3",
+                ),
+                dispatch_context=PrivateMessageDispatchContext(
+                    provider="telegram",
+                    provider_account_id=str(client.bot_id - 1),
+                    recipient_id="7000000001",
+                ),
+            )
+        )
+    assert wrong_bot.value.code is MessagingErrorCode.CONFIGURATION_ERROR
+    assert client.calls[-1] == ("getMe",)
 
 
 def test_group_message_context_verifies_captured_bot_before_sending() -> None:
