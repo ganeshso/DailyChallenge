@@ -1,8 +1,8 @@
 # Database Design
 
-## Proposed scheduling data model (DC-85; not implemented)
+## Accepted scheduling data model (DC-85; not implemented)
 
-[Proposed ADR-014](decisions/ADR-014-scheduling-and-automation.md) recommends one API-owned schedule row per existing draft challenge, separate from `challenges.status`. Candidate fields are challenge FK/unique key, UTC `scheduled_for`, local time, IANA timezone, schedule status, initiating staff profile FK, audit timestamps, and automation-run provenance. The existing `uq_challenges_group_date` remains the authoritative one-challenge-per-group/local-date constraint. Publication must continue to atomically validate the question and roster, freeze lifecycle settings and participants, transition the challenge, and stage the publication outbox event. Exact table, checks, RLS/grants, audit history and migration are intentionally undecided until ADR approval; no schema or migration is added here.
+[Accepted ADR-014](decisions/ADR-014-scheduling-and-automation.md) defines an unimplemented API-owned schedule record per existing draft challenge, separate from `challenges.status`. The accepted design includes schedule version/approval snapshot, due instant, configurable local time and IANA timezone, 15-minute grace, human initiator, automation authorization, status, durable audit evidence, and rotating stage cursors. `uq_challenges_group_date` remains authoritative. Publication must atomically revalidate and commit challenge state, complete participant snapshot, publication outbox event and schedule consumption. Physical schema and migration are implementation work; none is added by DC-85.
 
 ## DC-84 implemented private-message intents
 

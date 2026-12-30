@@ -1,8 +1,10 @@
 # API Documentation
 
-## Proposed schedule API (DC-85; not implemented)
+## Accepted schedule API design (DC-85; not implemented)
 
-[Proposed ADR-014](decisions/ADR-014-scheduling-and-automation.md) recommends an explicitly authorized operation to create/update a publication schedule for an existing teacher-approved draft, plus pause, resume and cancel operations. These are design candidates, not registered routes or OpenAPI contracts. They must require the current verified staff identity and resource authorization, preserve manual publication, and reuse the existing publication transaction and snapshot. Scheduling cannot generate or approve questions. Exact route names, request/response schemas, pause semantics and audit representation require product-owner approval; no API behavior changes in DC-85.
+[Accepted ADR-014](decisions/ADR-014-scheduling-and-automation.md) defines explicit schedule, pause, resume and cancel operations for existing teacher-approved drafts. These routes are not implemented or registered in OpenAPI. They require current verified staff identity and resource authorization, preserve manual publication, and reuse the existing publication transaction and participant snapshot. Scheduling cannot generate or approve questions. Exact route names and schemas remain implementation work; no API behavior changes in DC-85.
+
+The accepted design distinguishes manual-only challenges from challenges carrying an explicit, version-bound human grant for automation. Existing manual settlement remains available for both. Automatic settlement must revalidate the grant, initiator/ownership and complete eligible response evidence through a trusted internal authorization path; no route, JWT impersonation or automated settlement implementation is added here.
 
 ## DC-77 API impact
 

@@ -91,7 +91,7 @@ Concurrent updates for one student are serialized by student and current-respons
 4. The response transaction writes history, upserts current response/retraction, and marks the inbound row processed/rejected atomically. A rollback changes none of them. Use uniqueness constraints and sequence comparison to protect against duplicate or stale writes even if a row is replayed.
 5. Publication delivery persists `provider_reference`, `provider_poll_associations`, and sent outbox state in one result transaction. If this transaction fails after Telegram sent the poll, the outbox remains ambiguous per ADR-009; inbound votes stay durable but unresolved until reconciliation. Do not infer an association from the current group mapping.
 
-No database or Telegram work is performed from a background scheduler. Do not allow concurrent independent dispatch processors to bypass row locks; transaction locks and uniqueness remain authoritative.
+For the DC-65–69 implementation, no database or Telegram work is performed from a background scheduler. Accepted ADR-014 supersedes this manual-only operating mode for future implementation; concurrency must continue to use the same row locks and uniqueness constraints.
 
 ## Privacy, retention, and participation
 
@@ -116,7 +116,7 @@ The following policy defaults are approved for the POC design. Approval records 
 | Retention | Keep unreferenced terminal inbox records 90 days. Keep identity audit records one year, subject to historical FK restrictions. |
 | Poll and validation policy | Use Regular non-anonymous polls; live or local validation uses synthetic student records and consenting adults only. |
 | Participation and explanation policy | Use a configurable 60% default threshold and require final group explanation at closure, regardless of threshold. |
-| Processing mode | Use manual one-shot processing; do not add a worker or scheduler. |
+| Initial processing mode | DC-65–69 use manual one-shot processing. Accepted ADR-014 supersedes the manual-only restriction for future work; its automation is not implemented here. |
 
 Production requirements remain separate: a shared ingress/IP limit for multi-process deployments, a project-wide educational-record retention/deletion policy, and operational secret-management procedures must be defined before production operation. The exact evidence/reconciliation runbook, response-detail visibility, and ambiguous publication recovery also need production operational specifications.
 

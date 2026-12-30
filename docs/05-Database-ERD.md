@@ -1,6 +1,6 @@
 # Core Domain Database ERD
 
-DC-85's proposed schedule persistence is described in [ADR-014](decisions/ADR-014-scheduling-and-automation.md) and [Database Design](04-Database-Design.md#proposed-scheduling-data-model-dc-85-not-implemented). The ERD below continues to show implemented/previously accepted entities only; no schedule table has been created or added to this diagram.
+DC-85's accepted but unimplemented schedule persistence is described in [ADR-014](decisions/ADR-014-scheduling-and-automation.md) and [Database Design](04-Database-Design.md#accepted-scheduling-data-model-dc-85-not-implemented). The ERD below continues to show implemented/previously accepted entities only; no schedule or cursor table has been created or added to this diagram.
 
 DC-78 implements lifecycle settings and frozen participant/required-count columns on `challenges`. DC-83 implements `challenge_response_finalizations` and the history acceptance disposition. DC-80 implements original-poll closure evidence and the final group explanation outbox handoff; DC-84 implements per-student private explanation and congratulations intents with partial uniqueness and participant/finalization references.
 

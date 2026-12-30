@@ -1,8 +1,8 @@
 # Backend Setup
 
-## Proposed lifecycle automation (DC-85; not implemented)
+## Accepted lifecycle automation design (DC-85; not implemented)
 
-[Proposed ADR-014](decisions/ADR-014-scheduling-and-automation.md) recommends a separate one-shot automation command invoked by an external scheduler. No automation command, setting, schedule table, or worker exists today. Existing manual commands remain the only supported processing entry points. Any future runner must be explicitly enabled, use bounded passes and the existing PostgreSQL/services, and stay separate from FastAPI startup. DC-85 adds no setup steps or secrets.
+[Accepted ADR-014](decisions/ADR-014-scheduling-and-automation.md) defines a 60-second external invocation cadence for a disabled-by-default one-shot command. No automation command, setting, schedule table, cursor or worker exists today; the existing manual commands remain the implemented entry points. The accepted design uses bounded passes and existing PostgreSQL/services, separate from FastAPI startup. Scheduler selection and secret setup await implementation work; DC-85 adds no setup steps or credentials.
 
 ## DC-83 manual finalization processing
 
