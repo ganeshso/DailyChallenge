@@ -62,7 +62,7 @@ def test_inbox_security_and_transactional_deduplication(
     revision = integration_session.scalar(
         text("SELECT version_num FROM alembic_version")
     )
-    assert revision == "0025_private_message_outbox"
+    assert revision == "0029_grant_version_bound"
     assert (
         integration_session.scalar(
             text(

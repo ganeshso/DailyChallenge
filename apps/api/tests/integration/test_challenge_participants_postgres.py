@@ -34,6 +34,10 @@ def test_participant_snapshot_is_complete_atomic_and_immutable(
         text("INSERT INTO user_profiles(id,display_name) VALUES (:id,'DC-55 teacher')"),
         {"id": identity},
     )
+    integration_session.execute(
+        text("INSERT INTO user_profile_roles(profile_id,role) VALUES (:id,'teacher')"),
+        {"id": identity},
+    )
     class_id = integration_session.execute(
         text("SELECT id FROM academic_classes WHERE grade_level=3 AND status='active'")
     ).scalar_one()

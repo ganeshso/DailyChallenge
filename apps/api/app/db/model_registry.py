@@ -7,6 +7,7 @@ registry, keeping registration one-way and avoiding circular imports.
 
 from app.db.base import Base
 from app.modules.challenges import models as challenges_models  # noqa: F401
+from app.modules.challenges import schedule_models as schedule_models  # noqa: F401
 from app.modules.classes import models as classes_models  # noqa: F401
 from app.modules.groups import models as groups_models  # noqa: F401
 from app.modules.messaging import identity_models as identity_models  # noqa: F401

@@ -6,6 +6,7 @@ from uuid import UUID
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from fastapi import HTTPException, status
+from sqlalchemy import select
 from sqlalchemy.exc import DBAPIError, IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import Session
 
@@ -14,6 +15,10 @@ from app.modules.challenges.lifecycle_service import (
     close_published_challenge_in_session,
 )
 from app.modules.challenges.models import Challenge, ChallengeParticipant
+from app.modules.challenges.schedule_models import (
+    ChallengePublicationSchedule,
+    ChallengeScheduleAuthorizationEvent,
+)
 from app.modules.challenges.schemas import (
     DEFAULT_LIFECYCLE_SETTINGS,
     ChallengeCreate,
@@ -28,7 +33,9 @@ from app.modules.messaging.contracts import PollOption, PublishPollRequest
 from app.modules.questions import repository as question_repository
 from app.modules.questions.models import Question
 from app.modules.students.models import Student
-from app.modules.users.models import ApplicationRole
+from app.modules.telegram_groups import repository as mapping_repository
+from app.modules.telegram_groups.models import TelegramGroupMapping
+from app.modules.users.models import ApplicationRole, UserProfile, UserProfileRole
 from app.modules.users.services import ActiveUserProfile
 
 
@@ -44,6 +51,7 @@ class _LockedPublicationContext:
     question: Question
     eligible_students: tuple[Student, ...]
     academic_class: AcademicClass
+    telegram_mapping: TelegramGroupMapping | None = None
 
 
 def list_challenges(
@@ -227,6 +235,25 @@ def update_challenge(
             changes["closes_at"] = closes_at
         for field_name, value in changes.items():
             setattr(challenge, field_name, value)
+        changed_approved_resource = (
+            challenge.learning_group_id,
+            challenge.question_id,
+            challenge.challenge_date,
+            challenge.time_zone,
+            challenge.closes_at,
+            challenge.lifecycle_policy_version,
+            *_configuration_values(
+                {name: getattr(challenge, name) for name in DEFAULT_LIFECYCLE_SETTINGS}
+            ).values(),
+        ) != (*source_fields,)
+        if changed_approved_resource:
+            from app.modules.challenges.scheduling import (
+                invalidate_schedule_for_challenge_change,
+            )
+
+            invalidate_schedule_for_challenge_change(
+                session, challenge.id, current.profile.id
+            )
         session.commit()
         session.refresh(challenge)
         return _response(challenge)
@@ -251,6 +278,39 @@ def publish_challenge(
     session: Session, current: ActiveUserProfile, challenge_id: UUID
 ) -> ChallengeResponse:
     """Atomically snapshot eligible students, publish, and enqueue poll work."""
+    return _publish_challenge(session, challenge_id, current=current)
+
+
+def publish_scheduled_challenge(
+    session: Session,
+    *,
+    challenge_id: UUID,
+    expected_schedule_version: int,
+    automation_profile_id: UUID,
+    mapping_id: UUID,
+    telegram_chat_id: int,
+    mapping_updated_at: datetime,
+) -> ChallengeResponse:
+    """Trusted internal publication entry; never constructs a user/JWT identity."""
+    return _publish_challenge(
+        session,
+        challenge_id,
+        current=None,
+        expected_schedule_version=expected_schedule_version,
+        automation_profile_id=automation_profile_id,
+        expected_mapping=(mapping_id, telegram_chat_id, mapping_updated_at),
+    )
+
+
+def _publish_challenge(
+    session: Session,
+    challenge_id: UUID,
+    *,
+    current: ActiveUserProfile | None,
+    expected_schedule_version: int | None = None,
+    automation_profile_id: UUID | None = None,
+    expected_mapping: tuple[UUID, int, datetime] | None = None,
+) -> ChallengeResponse:
     try:
         snapshot = repository.get_challenge(session, challenge_id)
         if snapshot is None:
@@ -258,9 +318,34 @@ def publish_challenge(
         source_group_id = snapshot.learning_group_id
         source_question_id = snapshot.question_id
         source_status = snapshot.status
+        schedule_hint = session.scalar(
+            select(ChallengePublicationSchedule)
+            .where(ChallengePublicationSchedule.challenge_id == challenge_id)
+            .execution_options(populate_existing=True)
+        )
+        authorization_ids = []
+        if current is not None:
+            authorization_ids.append(current.profile.id)
+        elif automation_profile_id is not None:
+            authorization_ids.append(automation_profile_id)
+        if schedule_hint is not None:
+            authorization_ids.extend(
+                profile_id
+                for profile_id in (
+                    schedule_hint.approved_by_user_profile_id,
+                    schedule_hint.automation_authorized_by_user_profile_id,
+                )
+                if profile_id is not None
+            )
+        authorizations = _lock_publication_authorizations(session, authorization_ids)
         if source_status == "published":
             group = repository.get_group(session, source_group_id, for_update=True)
-            _require_group_access(current, group)
+            if current is not None:
+                _require_fresh_group_access(current.profile.id, authorizations, group)
+            elif automation_profile_id is not None:
+                _require_automation_group_access(
+                    automation_profile_id, authorizations, group
+                )
             challenge = repository.get_challenge(session, challenge_id, for_update=True)
             if challenge is None:
                 raise _not_found()
@@ -280,6 +365,9 @@ def publish_challenge(
             current,
             group_id=source_group_id,
             question_id=source_question_id,
+            automation_profile_id=automation_profile_id,
+            expected_mapping=expected_mapping,
+            authorizations=authorizations,
         )
         if (
             context.challenge_group_id != source_group_id
@@ -304,6 +392,107 @@ def publish_challenge(
             return result
         if challenge.status != "draft":
             raise HTTPException(409, "Only draft challenges can be published.")
+        schedule = session.scalar(
+            select(ChallengePublicationSchedule)
+            .where(ChallengePublicationSchedule.challenge_id == challenge.id)
+            .execution_options(populate_existing=True)
+            .with_for_update()
+        )
+        publication_now = datetime.now(UTC)
+        if expected_schedule_version is not None:
+            if schedule is None or automation_profile_id is None:
+                raise HTTPException(409, "Publication schedule is unavailable.")
+            if (
+                schedule.status != "scheduled"
+                or schedule.version != expected_schedule_version
+                or schedule.approved_version != expected_schedule_version
+                or schedule.automation_authorized_by_user_profile_id
+                != automation_profile_id
+                or schedule.automation_authorized_at is None
+                or schedule.automation_authorized_version != expected_schedule_version
+                or schedule.automation_revoked_at is not None
+                or _publication_resource_snapshot(challenge)
+                != schedule.approved_resource_snapshot
+            ):
+                raise HTTPException(409, "Schedule approval is stale or inactive.")
+            if schedule.scheduled_for > publication_now:
+                raise HTTPException(409, "Publication schedule is not due.")
+            if publication_now > schedule.scheduled_for + timedelta(
+                minutes=schedule.missed_publication_grace_minutes
+            ):
+                raise HTTPException(
+                    409, "Publication schedule missed its grace period."
+                )
+            try:
+                schedule_zone = ZoneInfo(schedule.time_zone)
+            except (ValueError, ZoneInfoNotFoundError):
+                raise HTTPException(
+                    409, "Publication schedule timezone is invalid."
+                ) from None
+            if (
+                publication_now.astimezone(schedule_zone).date()
+                != challenge.challenge_date
+            ):
+                raise HTTPException(
+                    409, "Publication schedule crossed its local-date boundary."
+                )
+            if schedule_hint is None or (
+                schedule.approved_by_user_profile_id
+                != schedule_hint.approved_by_user_profile_id
+                or schedule.automation_authorized_by_user_profile_id
+                != schedule_hint.automation_authorized_by_user_profile_id
+            ):
+                raise HTTPException(409, "Schedule authorization changed.")
+            _require_automation_group_access(
+                schedule.approved_by_user_profile_id, authorizations, context.group
+            )
+            _require_automation_group_access(
+                automation_profile_id, authorizations, context.group
+            )
+            if context.telegram_mapping is None:
+                raise HTTPException(
+                    409, "An active approved Telegram mapping is required."
+                )
+        elif schedule is not None:
+            approval_current = (
+                schedule.status in {"scheduled", "paused"}
+                and schedule.approved_version == schedule.version
+                and _publication_resource_snapshot(challenge)
+                == schedule.approved_resource_snapshot
+            )
+            if approval_current:
+                # Explicit manual publication consumes a current approval and keeps
+                # its separately recorded, still-active settlement authorization.
+                schedule.status = "published"
+                grant_active = (
+                    schedule.automation_authorized_by_user_profile_id is not None
+                    and schedule.automation_authorized_version == schedule.version
+                    and schedule.automation_revoked_at is None
+                )
+                if grant_active:
+                    try:
+                        if schedule_hint is None or (
+                            schedule.approved_by_user_profile_id
+                            != schedule_hint.approved_by_user_profile_id
+                            or schedule.automation_authorized_by_user_profile_id
+                            != schedule_hint.automation_authorized_by_user_profile_id
+                        ):
+                            raise HTTPException(409, "Schedule authorization changed.")
+                        _require_automation_group_access(
+                            schedule.approved_by_user_profile_id,
+                            authorizations,
+                            context.group,
+                        )
+                        _require_automation_group_access(
+                            schedule.automation_authorized_by_user_profile_id,
+                            authorizations,
+                            context.group,
+                        )
+                    except HTTPException:
+                        _revoke_schedule_grant(session, schedule, current.profile.id)
+            elif schedule.status != "cancelled":
+                schedule.status = "published"
+                _revoke_schedule_grant(session, schedule, current.profile.id)
         _require_compatible_class(context.group, context.question)
         if challenge.lifecycle_policy_version == "legacy-current-v1":
             _require_future(challenge.closes_at)
@@ -390,6 +579,8 @@ def publish_challenge(
             idempotency_key=poll_request.idempotency_key,
             payload=poll_request.model_dump(mode="json"),
         )
+        if expected_schedule_version is not None:
+            schedule.status = "published"
         session.commit()
         session.refresh(challenge)
         return _response(challenge)
@@ -465,14 +656,30 @@ def _require_active_group(
 
 def _lock_publication_context(
     session: Session,
-    current: ActiveUserProfile,
+    current: ActiveUserProfile | None,
     *,
     group_id: UUID,
     question_id: UUID,
+    automation_profile_id: UUID | None = None,
+    expected_mapping: tuple[UUID, int, datetime] | None = None,
+    authorizations: dict[UUID, tuple[str | None, frozenset[ApplicationRole]]]
+    | None = None,
 ) -> _LockedPublicationContext:
     """Lock roster, group, catalog, and question in the shared global order."""
+    if authorizations is None:
+        profile_ids = [current.profile.id] if current is not None else []
+        if automation_profile_id is not None:
+            profile_ids.append(automation_profile_id)
+        authorizations = _lock_publication_authorizations(session, profile_ids)
     group_snapshot = repository.get_group(session, group_id)
-    _require_group_access(current, group_snapshot)
+    if current is not None:
+        _require_fresh_group_access(current.profile.id, authorizations, group_snapshot)
+    elif automation_profile_id is not None:
+        _require_automation_group_access(
+            automation_profile_id, authorizations, group_snapshot
+        )
+    else:
+        raise HTTPException(403, "A trusted publication authorization is required.")
     question_snapshot = question_repository.get_question(session, question_id)
     if question_snapshot is None:
         raise HTTPException(422, "The selected question does not exist.")
@@ -486,7 +693,28 @@ def _lock_publication_context(
         raise HTTPException(
             409, "Eligible roster changed during publication. Please retry."
         )
-    group = _require_active_group(session, current, group_id, for_update=True)
+    group = repository.get_group(session, group_id, for_update=True)
+    if current is not None:
+        _require_fresh_group_access(current.profile.id, authorizations, group)
+    elif automation_profile_id is not None:
+        _require_automation_group_access(automation_profile_id, authorizations, group)
+    if group is None or group.status != "active":
+        raise HTTPException(422, "An active learning group is required.")
+    telegram_mapping = None
+    if expected_mapping is not None:
+        telegram_mapping = mapping_repository.get_mapping(
+            session, group_id, for_update=True
+        )
+        if telegram_mapping is None or telegram_mapping.registration_status != "active":
+            raise HTTPException(409, "An active approved Telegram mapping is required.")
+        expected_id, expected_chat_id, expected_updated_at = expected_mapping
+        if (
+            telegram_mapping.id != expected_id
+            or telegram_mapping.telegram_chat_id != expected_chat_id
+            or telegram_mapping.updated_at != expected_updated_at
+        ):
+            raise HTTPException(409, "Telegram mapping changed during preflight.")
+        _require_admin_confirmed_mapping(session, telegram_mapping)
     question = _require_published_question(session, question_id)
     if question.academic_class_id != question_snapshot.academic_class_id:
         raise HTTPException(409, "Question classification changed. Please retry.")
@@ -512,6 +740,7 @@ def _lock_publication_context(
         question=question,
         eligible_students=tuple(locked_students),
         academic_class=academic_class,
+        telegram_mapping=telegram_mapping,
     )
 
 
@@ -604,6 +833,138 @@ def _require_group_access(
         and group.owner_user_profile_id != current.profile.id
     ):
         raise _not_found()
+
+
+def _lock_publication_authorizations(
+    session: Session, profile_ids: list[UUID]
+) -> dict[UUID, tuple[str | None, frozenset[ApplicationRole]]]:
+    """Lock fresh profiles then roles in UUID order before domain publication locks."""
+    ordered_ids = sorted(set(profile_ids), key=str)
+    if not ordered_ids:
+        return {}
+    profiles = session.scalars(
+        select(UserProfile)
+        .where(UserProfile.id.in_(ordered_ids))
+        .order_by(UserProfile.id)
+        .execution_options(populate_existing=True)
+        .with_for_update()
+    ).all()
+    roles = session.execute(
+        select(UserProfileRole.profile_id, UserProfileRole.role)
+        .where(UserProfileRole.profile_id.in_(ordered_ids))
+        .order_by(UserProfileRole.profile_id, UserProfileRole.role)
+        .with_for_update()
+    ).all()
+    role_map: dict[UUID, set[ApplicationRole]] = {
+        profile_id: set() for profile_id in ordered_ids
+    }
+    for profile_id, role in roles:
+        role_map[profile_id].add(role)
+    status_map = {profile.id: profile.account_status for profile in profiles}
+    return {
+        profile_id: (status_map.get(profile_id), frozenset(role_map[profile_id]))
+        for profile_id in ordered_ids
+    }
+
+
+def _require_fresh_group_access(
+    profile_id: UUID,
+    authorizations: dict[UUID, tuple[str | None, frozenset[ApplicationRole]]],
+    group: LearningGroup | None,
+) -> None:
+    account_status, roles = authorizations.get(profile_id, (None, frozenset()))
+    if account_status != "active":
+        raise HTTPException(403, "An active staff profile is required.")
+    if group is None or (
+        ApplicationRole.ADMIN not in roles
+        and not (
+            ApplicationRole.TEACHER in roles
+            and group.owner_user_profile_id == profile_id
+        )
+    ):
+        raise _not_found()
+
+
+def _require_automation_group_access(
+    profile_id: UUID,
+    authorizations: dict[UUID, tuple[str | None, frozenset[ApplicationRole]]],
+    group: LearningGroup | None,
+) -> None:
+    """Validate fresh, already-locked human authorization against the group."""
+    if group is None:
+        raise _not_found()
+    account_status, roles = authorizations.get(profile_id, (None, frozenset()))
+    if account_status != "active":
+        raise HTTPException(403, "Schedule approver is not an active profile.")
+    if ApplicationRole.ADMIN in roles:
+        return
+    if ApplicationRole.TEACHER in roles and group.owner_user_profile_id == profile_id:
+        return
+    raise HTTPException(403, "Schedule approver no longer has group authorization.")
+
+
+def _require_admin_confirmed_mapping(
+    session: Session, mapping: TelegramGroupMapping
+) -> None:
+    admin = session.get(UserProfile, mapping.registered_by_user_profile_id)
+    roles = set(
+        session.scalars(
+            select(UserProfileRole.role).where(
+                UserProfileRole.profile_id == mapping.registered_by_user_profile_id
+            )
+        ).all()
+    )
+    if (
+        admin is None
+        or admin.account_status != "active"
+        or ApplicationRole.ADMIN not in roles
+    ):
+        raise HTTPException(
+            409, "Telegram mapping is not confirmed by an active Admin."
+        )
+
+
+def _publication_resource_snapshot(challenge: Challenge) -> dict[str, object]:
+    return {
+        "learning_group_id": str(challenge.learning_group_id),
+        "question_id": str(challenge.question_id),
+        "challenge_date": challenge.challenge_date.isoformat(),
+        "challenge_time_zone": challenge.time_zone,
+        "closes_at": challenge.closes_at.isoformat(),
+        "lifecycle_policy_version": challenge.lifecycle_policy_version,
+        "poll_duration_minutes": challenge.poll_duration_minutes,
+        "answer_revision_minutes": challenge.answer_revision_minutes,
+        "participation_threshold_percent": challenge.participation_threshold_percent,
+        "participation_evaluation_delay_minutes": (
+            challenge.participation_evaluation_delay_minutes
+        ),
+        "private_explanation_delay_minutes": (
+            challenge.private_explanation_delay_minutes
+        ),
+        "early_completion_threshold_percent": (
+            challenge.early_completion_threshold_percent
+        ),
+    }
+
+
+def _revoke_schedule_grant(
+    session: Session,
+    schedule: ChallengePublicationSchedule,
+    actor_id: UUID,
+) -> None:
+    if (
+        schedule.automation_authorized_by_user_profile_id is not None
+        and schedule.automation_revoked_at is None
+    ):
+        schedule.automation_revoked_at = datetime.now(UTC)
+        session.add(
+            ChallengeScheduleAuthorizationEvent(
+                challenge_id=schedule.challenge_id,
+                schedule_version=schedule.version,
+                action="automation_revoked",
+                actor_user_profile_id=actor_id,
+            )
+        )
 
 
 def _require_published_question(session: Session, question_id: UUID) -> Question:

@@ -1,6 +1,6 @@
 # Core Domain Database ERD
 
-DC-85's accepted but unimplemented schedule persistence is described in [ADR-014](decisions/ADR-014-scheduling-and-automation.md) and [Database Design](04-Database-Design.md#accepted-scheduling-data-model-dc-85-not-implemented). The ERD below continues to show implemented/previously accepted entities only; no schedule or cursor table has been created or added to this diagram.
+DC-86 implements `challenge_publication_schedules` as described in [ADR-014](decisions/ADR-014-scheduling-and-automation.md) and [Database Design](04-Database-Design.md#dc-86-implemented-challenge-publication-schedules). The schedule is separate from challenge lifecycle and delivery state. A separate automation runner/cursor orchestration remains unimplemented.
 
 DC-78 implements lifecycle settings and frozen participant/required-count columns on `challenges`. DC-83 implements `challenge_response_finalizations` and the history acceptance disposition. DC-80 implements original-poll closure evidence and the final group explanation outbox handoff; DC-84 implements per-student private explanation and congratulations intents with partial uniqueness and participant/finalization references.
 
@@ -13,6 +13,11 @@ This overlay combines implemented DC-78–84 data and lifecycle behavior. Revisi
 ```mermaid
 erDiagram
     CHALLENGES ||--o{ CHALLENGE_PARTICIPANTS : snapshots
+    CHALLENGES ||--o| CHALLENGE_PUBLICATION_SCHEDULES : schedule
+    CHALLENGE_PUBLICATION_SCHEDULES ||--o{ CHALLENGE_SCHEDULE_AUTHORIZATION_EVENTS : records
+    USER_PROFILES ||--o{ CHALLENGE_PUBLICATION_SCHEDULES : approves
+    USER_PROFILES o|--o{ CHALLENGE_PUBLICATION_SCHEDULES : authorizes_automation
+    USER_PROFILES ||--o{ CHALLENGE_SCHEDULE_AUTHORIZATION_EVENTS : records_actor
     CHALLENGE_PARTICIPANTS ||--o| CHALLENGE_RESPONSE_FINALIZATIONS : finalizes
     CHALLENGE_RESPONSE_HISTORY o|--o| CHALLENGE_RESPONSE_FINALIZATIONS : evidence_for
     CHALLENGES ||--o{ MESSAGE_OUTBOX : creates_intents
@@ -31,6 +36,33 @@ erDiagram
         smallint private_explanation_delay_minutes
         smallint early_completion_threshold_percent
         text lifecycle_policy_version
+    }
+    CHALLENGE_PUBLICATION_SCHEDULES {
+        uuid challenge_id PK,FK
+        timestamptz scheduled_for
+        time local_publication_time
+        text time_zone
+        smallint missed_publication_grace_minutes
+        text status
+        integer version
+        integer approved_version
+        jsonb approved_resource_snapshot
+        uuid approved_by_user_profile_id FK
+        timestamptz approved_at
+        uuid automation_authorized_by_user_profile_id FK
+        timestamptz automation_authorized_at
+        integer automation_authorized_version
+        timestamptz automation_revoked_at
+        timestamptz last_checked_at
+    }
+    CHALLENGE_SCHEDULE_AUTHORIZATION_EVENTS {
+        uuid id PK
+        uuid challenge_id FK
+        integer schedule_version
+        text action
+        uuid actor_user_profile_id FK
+        jsonb approved_resource_snapshot
+        timestamptz occurred_at
     }
     CHALLENGE_PARTICIPANTS {
         uuid challenge_id PK,FK
@@ -95,7 +127,7 @@ erDiagram
     }
 ```
 
-This diagram shows implemented application tables, including DC-53 challenges, DC-55 participant snapshots, the DC-57 outbox, the DC-60 Telegram group mapping, the DC-65 inbound inbox, DC-66 identities, the DC-67 original poll association, DC-68 response history, DC-83 finalizations, DC-80 closure evidence and explanation handoff, and DC-84 private message intents. Other migration references are detailed in [Database Design](04-Database-Design.md).
+This diagram shows implemented application tables, including DC-53 challenges, DC-55 participant snapshots, the DC-57 outbox, the DC-60 Telegram group mapping, the DC-65 inbound inbox, DC-66 identities, DC-67 original poll association, DC-68 response history, DC-83 finalizations, DC-80 closure evidence and explanation handoff, DC-84 private message intents and DC-86 publication schedules. Other migration references are detailed in [Database Design](04-Database-Design.md).
 
 ```mermaid
 erDiagram

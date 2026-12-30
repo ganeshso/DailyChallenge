@@ -7,7 +7,13 @@ from uuid import UUID
 from fastapi import APIRouter, Depends, Query, status
 from sqlalchemy.orm import Session
 
-from app.modules.challenges import services
+from app.modules.challenges import scheduling, services
+from app.modules.challenges.schedule_schemas import (
+    PublicationScheduleCreate,
+    PublicationScheduleReapproval,
+    PublicationScheduleResponse,
+    PublicationScheduleUpdate,
+)
 from app.modules.challenges.schemas import (
     ChallengeCreate,
     ChallengeResponse,
@@ -92,3 +98,101 @@ def close_challenge(
     session: Session = Depends(get_user_session),
 ) -> ChallengeResponse:
     return services.close_challenge(session, current, challenge_id)
+
+
+@router.post(
+    "/{challenge_id}/publication-schedule",
+    response_model=PublicationScheduleResponse,
+    status_code=status.HTTP_201_CREATED,
+)
+def create_publication_schedule(
+    challenge_id: UUID,
+    data: PublicationScheduleCreate,
+    current: ActiveUserProfile = Depends(_staff),
+    session: Session = Depends(get_user_session),
+) -> PublicationScheduleResponse:
+    return scheduling.create_schedule(session, current, challenge_id, data)
+
+
+@router.get(
+    "/{challenge_id}/publication-schedule", response_model=PublicationScheduleResponse
+)
+def get_publication_schedule(
+    challenge_id: UUID,
+    current: ActiveUserProfile = Depends(_staff),
+    session: Session = Depends(get_user_session),
+) -> PublicationScheduleResponse:
+    return scheduling.get_schedule(session, current, challenge_id)
+
+
+@router.patch(
+    "/{challenge_id}/publication-schedule", response_model=PublicationScheduleResponse
+)
+def update_publication_schedule(
+    challenge_id: UUID,
+    data: PublicationScheduleUpdate,
+    current: ActiveUserProfile = Depends(_staff),
+    session: Session = Depends(get_user_session),
+) -> PublicationScheduleResponse:
+    return scheduling.update_schedule(session, current, challenge_id, data)
+
+
+@router.post(
+    "/{challenge_id}/publication-schedule/reapprove",
+    response_model=PublicationScheduleResponse,
+)
+def reapprove_publication_schedule(
+    challenge_id: UUID,
+    data: PublicationScheduleReapproval,
+    current: ActiveUserProfile = Depends(_staff),
+    session: Session = Depends(get_user_session),
+) -> PublicationScheduleResponse:
+    return scheduling.reapprove_schedule(session, current, challenge_id, data)
+
+
+@router.post(
+    "/{challenge_id}/publication-schedule/pause",
+    response_model=PublicationScheduleResponse,
+)
+def pause_publication_schedule(
+    challenge_id: UUID,
+    current: ActiveUserProfile = Depends(_staff),
+    session: Session = Depends(get_user_session),
+) -> PublicationScheduleResponse:
+    return scheduling.pause_schedule(session, current, challenge_id)
+
+
+@router.post(
+    "/{challenge_id}/publication-schedule/resume",
+    response_model=PublicationScheduleResponse,
+)
+def resume_publication_schedule(
+    challenge_id: UUID,
+    current: ActiveUserProfile = Depends(_staff),
+    session: Session = Depends(get_user_session),
+) -> PublicationScheduleResponse:
+    return scheduling.resume_schedule(session, current, challenge_id)
+
+
+@router.post(
+    "/{challenge_id}/publication-schedule/cancel",
+    response_model=PublicationScheduleResponse,
+)
+def cancel_publication_schedule(
+    challenge_id: UUID,
+    current: ActiveUserProfile = Depends(_staff),
+    session: Session = Depends(get_user_session),
+) -> PublicationScheduleResponse:
+    return scheduling.cancel_schedule(session, current, challenge_id)
+
+
+@router.post(
+    "/{challenge_id}/publication-schedule/revoke-automation",
+    response_model=PublicationScheduleResponse,
+)
+def revoke_schedule_automation_authorization(
+    challenge_id: UUID,
+    current: ActiveUserProfile = Depends(_staff),
+    session: Session = Depends(get_user_session),
+) -> PublicationScheduleResponse:
+    return scheduling.revoke_automation_authorization(session, current, challenge_id)
