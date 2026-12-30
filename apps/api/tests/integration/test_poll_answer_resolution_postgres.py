@@ -424,6 +424,41 @@ def _process(session: Session, inbox: MessagingInboundUpdate):
     )
 
 
+def _assert_no_private_outbox_events(
+    session: Session, challenge_id: UUID, student_ids: tuple[UUID, ...]
+) -> None:
+    event_id = session.scalar(
+        select(MessageOutbox.id).where(
+            MessageOutbox.challenge_id == challenge_id,
+            MessageOutbox.student_id.in_(student_ids),
+            MessageOutbox.event_type.in_(
+                (
+                    "private_incorrect_explanation",
+                    "private_correct_congratulations",
+                )
+            ),
+        )
+    )
+    assert event_id is None
+
+
+def _scoring_evidence_snapshot(session: Session, challenge_id: UUID) -> tuple:
+    from app.modules.scoring.models import ChallengeScoreSettlement, PointTransaction
+
+    return (
+        session.scalar(
+            select(ChallengeScoreSettlement.id).where(
+                ChallengeScoreSettlement.challenge_id == challenge_id
+            )
+        ),
+        session.scalar(
+            select(func.count())
+            .select_from(PointTransaction)
+            .where(PointTransaction.challenge_id == challenge_id)
+        ),
+    )
+
+
 class _InboundFlowTelegramTransport:
     """Synthetic Bot API responses for the DC-69 composite database flow."""
 
@@ -1437,6 +1472,10 @@ def test_finalization_uses_earliest_receipt_and_frozen_sequence_for_settlement(
 def test_finalization_caps_revision_at_challenge_cutoff_and_records_unanswered(
     integration_session: Session, profile_identity: UUID
 ) -> None:
+    from app.modules.scoring.models import PointTransaction
+    from app.modules.scoring.services import settle_challenge
+    from tests.integration.test_challenge_scoring_service_postgres import _teacher
+
     now = integration_session.scalar(select(func.clock_timestamp()))
     publication_at = now - timedelta(minutes=15)
     bot_id = 8_000_000_000 + uuid4().int % 900_000_000
@@ -1492,6 +1531,29 @@ def test_finalization_caps_revision_at_challenge_cutoff_and_records_unanswered(
     assert unanswered.first_valid_received_at is None
     assert unanswered.revision_deadline_at is None
     assert unanswered.final_response_history_id is None
+
+    integration_session.expire(challenge)
+    if challenge.status == "published":
+        close_published_challenge_in_session(
+            integration_session,
+            challenge,
+            closed_at=integration_session.scalar(select(func.clock_timestamp())),
+        )
+        integration_session.flush()
+    settled = settle_challenge(
+        integration_session, _teacher(profile_identity), challenge.id
+    ).settlement
+    unanswered_ledger = integration_session.scalar(
+        select(PointTransaction).where(
+            PointTransaction.settlement_id == settled.id,
+            PointTransaction.student_id == unanswered.student_id,
+        )
+    )
+    assert unanswered_ledger is not None
+    assert (unanswered_ledger.outcome, unanswered_ledger.points) == ("unanswered", 0)
+    _assert_no_private_outbox_events(
+        integration_session, challenge.id, (unanswered.student_id,)
+    )
 
 
 @pytest.mark.parametrize(
@@ -1913,6 +1975,8 @@ def test_dc79_limit_reached_stages_threshold_with_finalization_atomically(
 def test_dc79_withdrawn_finalization_is_not_participation(
     integration_session: Session, profile_identity: UUID
 ) -> None:
+    from app.modules.scoring.models import PointTransaction
+
     now = integration_session.scalar(select(func.clock_timestamp()))
     publication_at = now - timedelta(minutes=10)
     bot_id = 8_000_000_000 + uuid4().int % 900_000_000
@@ -1978,6 +2042,46 @@ def test_dc79_withdrawn_finalization_is_not_participation(
             )
         )
         is None
+    )
+    close_published_challenge_in_session(
+        integration_session,
+        challenge,
+        closed_at=integration_session.scalar(select(func.clock_timestamp())),
+    )
+    integration_session.flush()
+    assert (
+        finalize_due_response_evidence(
+            sessions, provider_account_id=inbox.provider_account_id
+        )
+        == 1
+    )
+    withdrawn_and_absent = integration_session.scalars(
+        select(ChallengeResponseFinalization).where(
+            ChallengeResponseFinalization.challenge_id == challenge.id
+        )
+    ).all()
+    assert {item.outcome for item in withdrawn_and_absent} == {
+        "withdrawn",
+        "unanswered",
+    }
+    from app.modules.scoring.services import settle_challenge
+    from tests.integration.test_challenge_scoring_service_postgres import _teacher
+
+    settled = settle_challenge(
+        integration_session, _teacher(profile_identity), challenge.id
+    ).settlement
+    withdrawn_ledger = integration_session.scalar(
+        select(PointTransaction).where(
+            PointTransaction.settlement_id == settled.id,
+            PointTransaction.student_id == identity.student_id,
+        )
+    )
+    assert withdrawn_ledger is not None
+    assert (withdrawn_ledger.outcome, withdrawn_ledger.points) == ("retracted", 0)
+    _assert_no_private_outbox_events(
+        integration_session,
+        challenge.id,
+        tuple(item.student_id for item in withdrawn_and_absent),
     )
 
 
@@ -4589,6 +4693,115 @@ def test_private_incorrect_explanation_uses_full_participation_and_original_iden
     integration_session.expire_all()
     sent = integration_session.get(MessageOutbox, event.id)
     assert sent is not None and sent.delivery_status == "sent"
+
+    # A second challenge proves the configured personal delay independently of
+    # full participation and exercises the manual dispatcher end to end.
+    delay_now = integration_session.scalar(select(func.clock_timestamp()))
+    delay_bot_id = 8_000_000_000 + uuid4().int % 900_000_000
+    delay_challenge, delay_identity, delay_inbox, _, _ = _make_scenario(
+        integration_session,
+        profile_identity,
+        lifecycle_policy_version="participation-v1",
+        bot_id=delay_bot_id,
+        account_id=str(delay_bot_id),
+        extra_participants=1,
+        option_ids=[1],
+        persistent_ids=["stable-second"],
+        publication_at=delay_now - timedelta(hours=2),
+        receipt_at=delay_now - timedelta(minutes=61),
+        identity_verified_at=delay_now - timedelta(hours=3),
+        answer_revision_minutes=1,
+        explanation="Approved delayed private explanation.",
+    )
+    assert delay_identity is not None
+    delay_result = _process(integration_session, delay_inbox)
+    assert delay_result.disposition == "accepted"
+    assert delay_result.is_correct is False
+    delay_history = integration_session.scalar(
+        select(ChallengeResponseHistory).where(
+            ChallengeResponseHistory.challenge_id == delay_challenge.id,
+            ChallengeResponseHistory.student_id == delay_identity.student_id,
+        )
+    )
+    assert delay_history is not None
+    assert delay_history.received_at >= delay_challenge.published_at
+    assert delay_history.received_at + timedelta(minutes=1) <= (
+        integration_session.scalar(select(func.clock_timestamp()))
+    )
+    assert delay_challenge.private_explanation_delay_minutes == 60
+    delay_sessions = sessionmaker(
+        bind=integration_session.connection(),
+        class_=Session,
+        expire_on_commit=False,
+        join_transaction_mode="create_savepoint",
+    )
+    assert (
+        finalize_due_response_evidence(
+            delay_sessions, provider_account_id=delay_identity.provider_account_id
+        )
+        == 1
+    )
+    delay_event = integration_session.scalar(
+        select(MessageOutbox).where(
+            MessageOutbox.challenge_id == delay_challenge.id,
+            MessageOutbox.student_id == delay_identity.student_id,
+            MessageOutbox.event_type == "private_incorrect_explanation",
+        )
+    )
+    assert delay_event is not None
+    assert delay_event.finalization_id is not None
+    assert delay_event.payload["text"] == "Approved delayed private explanation."
+    finalizations = integration_session.scalars(
+        select(ChallengeResponseFinalization).where(
+            ChallengeResponseFinalization.challenge_id == delay_challenge.id
+        )
+    ).all()
+    assert [item.outcome for item in finalizations] == ["answered"]
+    assert finalizations[0].first_valid_received_at + timedelta(
+        minutes=60
+    ) <= integration_session.scalar(select(func.clock_timestamp()))
+    assert delay_challenge.eligible_participant_count == 2
+    scoring_before_dispatch = _scoring_evidence_snapshot(
+        integration_session, delay_challenge.id
+    )
+    delay_transport = _InboundFlowTelegramTransport(bot_id=delay_bot_id)
+    delay_settings = Settings(
+        _env_file=None,
+        telegram_enabled=True,
+        telegram_bot_token="123456789:abcdefghijklmnopqrstuvwxyzABCDEFGH",
+        telegram_webhook_bot_id=delay_bot_id,
+    )
+    delay_dispatch_sessions = challenge_scoped_sessionmaker(
+        bind=integration_session.connection(),
+        challenge_id=delay_challenge.id,
+        expire_on_commit=False,
+        join_transaction_mode="create_savepoint",
+    )
+    delay_provider = TelegramMessagingProvider(
+        delay_settings,
+        delay_dispatch_sessions,
+        TelegramBotClient(delay_settings, delay_transport),
+    )
+    assert dispatch_telegram_outbox_events(delay_dispatch_sessions, delay_provider) == 1
+    assert delay_transport.methods == ["getMe", "sendMessage"]
+    assert delay_transport.bodies[-1] == {
+        "chat_id": int(delay_identity.provider_user_id),
+        "text": "Approved delayed private explanation.",
+    }
+    integration_session.expire(delay_event)
+    assert delay_event.delivery_status == "sent"
+    assert (
+        finalize_due_response_evidence(
+            delay_sessions, provider_account_id=delay_identity.provider_account_id
+        )
+        == 0
+    )
+    assert dispatch_telegram_outbox_events(delay_dispatch_sessions, delay_provider) == 0
+    assert delay_transport.methods == ["getMe", "sendMessage"]
+    scoring_after_dispatch = _scoring_evidence_snapshot(
+        integration_session, delay_challenge.id
+    )
+    assert scoring_after_dispatch == scoring_before_dispatch
 
 
 def test_private_explanation_does_not_accelerate_at_closure_and_holds_revoked_identity(
