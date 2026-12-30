@@ -35,9 +35,6 @@ class MessageOutbox(Base):
     __table_args__ = (
         PrimaryKeyConstraint("id", name="pk_message_outbox"),
         UniqueConstraint("idempotency_key", name="uq_message_outbox_idempotency_key"),
-        UniqueConstraint(
-            "challenge_id", "event_type", name="uq_message_outbox_challenge_event"
-        ),
         ForeignKeyConstraint(
             ["challenge_id", "provider_poll_association_id"],
             [
@@ -51,13 +48,18 @@ class MessageOutbox(Base):
         CheckConstraint(
             "event_type IN ('challenge_published', 'threshold_reached', "
             "'challenge_closed', 'participation_threshold_reached', "
-            "'final_group_explanation')",
+            "'final_group_explanation', 'private_incorrect_explanation', "
+            "'private_correct_congratulations')",
             name="ck_message_outbox_event_type",
         ),
         CheckConstraint(
-            "(event_type = 'final_group_explanation' AND "
+            "(event_type IN ('final_group_explanation', "
+            "'private_incorrect_explanation', "
+            "'private_correct_congratulations') AND "
             "provider_poll_association_id IS NOT NULL) OR "
-            "(event_type <> 'final_group_explanation' AND "
+            "(event_type NOT IN ('final_group_explanation', "
+            "'private_incorrect_explanation', "
+            "'private_correct_congratulations') AND "
             "provider_poll_association_id IS NULL)",
             name="ck_message_outbox_final_group_association",
         ),
@@ -72,6 +74,33 @@ class MessageOutbox(Base):
             "length(btrim(payload->>'text', ' ' || chr(9) || chr(10) || chr(11) "
             "|| chr(12) || chr(13))) BETWEEN 1 AND 4096)",
             name="ck_message_outbox_final_group_payload",
+        ),
+        CheckConstraint(
+            "event_type <> 'final_group_explanation' OR "
+            "(student_id IS NULL AND finalization_id IS NULL)",
+            name="ck_message_outbox_group_recipient_shape",
+        ),
+        CheckConstraint(
+            "(event_type = 'private_incorrect_explanation' AND student_id IS NOT NULL "
+            "AND finalization_id IS NOT NULL) OR "
+            "(event_type = 'private_correct_congratulations' "
+            "AND student_id IS NOT NULL) OR "
+            "(event_type NOT IN ('private_incorrect_explanation', "
+            "'private_correct_congratulations') AND student_id IS NULL AND "
+            "finalization_id IS NULL)",
+            name="ck_message_outbox_recipient_shape",
+        ),
+        CheckConstraint(
+            "event_type NOT IN ('private_incorrect_explanation', "
+            "'private_correct_congratulations') OR ("
+            "payload - ARRAY['challenge_id', 'student_id', 'history_id', "
+            "'identity_id', 'provider_poll_association_id', 'text', 'idempotency_key'] "
+            "= '{}'::jsonb AND payload ?& ARRAY['challenge_id', 'student_id', "
+            "'history_id', 'identity_id', 'provider_poll_association_id', "
+            "'text', 'idempotency_key'] AND "
+            "length(btrim(payload->>'text', ' ' || chr(9) || chr(10) || chr(11) "
+            "|| chr(12) || chr(13))) BETWEEN 1 AND 4096)",
+            name="ck_message_outbox_private_payload",
         ),
         CheckConstraint(
             "delivery_status IN ('pending', 'processing', 'sent', 'failed')",
@@ -104,6 +133,42 @@ class MessageOutbox(Base):
             postgresql_where=text("delivery_status = 'pending'"),
         ),
         Index("ix_message_outbox_challenge_created", "challenge_id", "created_at"),
+        Index(
+            "uq_message_outbox_group_challenge_event",
+            "challenge_id",
+            "event_type",
+            unique=True,
+            postgresql_where=text("student_id IS NULL"),
+        ),
+        Index(
+            "uq_message_outbox_private_challenge_student_event",
+            "challenge_id",
+            "student_id",
+            "event_type",
+            unique=True,
+            postgresql_where=text("student_id IS NOT NULL"),
+        ),
+        ForeignKeyConstraint(
+            ["finalization_id", "challenge_id", "student_id"],
+            [
+                "challenge_response_finalizations.id",
+                "challenge_response_finalizations.challenge_id",
+                "challenge_response_finalizations.student_id",
+            ],
+            name="fk_message_outbox_finalization_participant",
+            ondelete="RESTRICT",
+            onupdate="RESTRICT",
+        ),
+        ForeignKeyConstraint(
+            ["challenge_id", "student_id"],
+            [
+                "challenge_participants.challenge_id",
+                "challenge_participants.student_id",
+            ],
+            name="fk_message_outbox_private_participant",
+            ondelete="RESTRICT",
+            onupdate="RESTRICT",
+        ),
     )
 
     id: Mapped[UUID] = mapped_column(
@@ -121,6 +186,8 @@ class MessageOutbox(Base):
     provider_poll_association_id: Mapped[UUID | None] = mapped_column(
         Uuid(as_uuid=True)
     )
+    student_id: Mapped[UUID | None] = mapped_column(Uuid(as_uuid=True))
+    finalization_id: Mapped[UUID | None] = mapped_column(Uuid(as_uuid=True))
     event_type: Mapped[str] = mapped_column(Text, nullable=False)
     idempotency_key: Mapped[str] = mapped_column(Text, nullable=False)
     payload: Mapped[dict[str, object]] = mapped_column(

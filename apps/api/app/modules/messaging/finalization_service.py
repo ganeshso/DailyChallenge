@@ -17,6 +17,7 @@ from app.modules.messaging.identity_models import (
 )
 from app.modules.messaging.inbound_repository import acquire_provider_sequence_lock
 from app.modules.messaging.lifecycle_service import (
+    _normalize_published_explanation,
     stage_final_group_explanation_if_ready,
 )
 from app.modules.messaging.models import (
@@ -26,6 +27,7 @@ from app.modules.messaging.models import (
     MessagingInboundUpdate,
     ProviderPollAssociation,
 )
+from app.modules.questions.models import Question, QuestionOption
 
 PARTICIPATION_ENCOURAGEMENT_EVENT = "participation_threshold_reached"
 PARTICIPATION_ENCOURAGEMENT_TEXT = (
@@ -210,6 +212,7 @@ def finalize_due_response_evidence(
                 stage_final_group_explanation_if_ready(session, challenge)
             else:
                 _stage_due_participation_encouragement(session, challenge)
+            _stage_due_incorrect_explanations(session, challenge)
             if limit_reached:
                 session.commit()
                 break
@@ -291,6 +294,168 @@ def _stage_due_participation_encouragement(
             "learning_group_id": str(challenge.learning_group_id),
             "text": PARTICIPATION_ENCOURAGEMENT_TEXT,
             "idempotency_key": idempotency_key,
+        },
+    )
+    return True
+
+
+def _stage_due_incorrect_explanations(session: Session, challenge: Challenge) -> int:
+    """Reevaluate finalized incorrect answers on time and participation progress."""
+    rows = session.scalars(
+        select(ChallengeResponseFinalization)
+        .where(
+            ChallengeResponseFinalization.challenge_id == challenge.id,
+            ChallengeResponseFinalization.lifecycle_policy_version
+            == "participation-v1",
+            ChallengeResponseFinalization.outcome == "answered",
+        )
+        .order_by(ChallengeResponseFinalization.student_id)
+    ).all()
+    return sum(
+        _stage_due_incorrect_explanation(session, challenge, row) for row in rows
+    )
+
+
+def _private_incorrect_explanation_is_due(
+    *,
+    first_valid_received_at: datetime,
+    delay_minutes: int,
+    finalized_answered_count: int,
+    eligible_participant_count: int,
+    now: datetime,
+) -> bool:
+    """Use the frozen per-answer delay or actual complete answered participation."""
+    return now >= first_valid_received_at + timedelta(minutes=delay_minutes) or (
+        finalized_answered_count == eligible_participant_count
+    )
+
+
+def _stage_due_incorrect_explanation(
+    session: Session,
+    challenge: Challenge,
+    finalization: ChallengeResponseFinalization,
+) -> bool:
+    """Stage incorrect explanation after immutable evidence and an approved gate."""
+    if (
+        challenge.lifecycle_policy_version != "participation-v1"
+        or challenge.private_explanation_delay_minutes is None
+        or challenge.eligible_participant_count is None
+        or finalization.outcome != "answered"
+        or finalization.lifecycle_policy_version != "participation-v1"
+        or finalization.first_valid_received_at is None
+        or finalization.final_response_history_id is None
+    ):
+        return False
+    history = session.scalar(
+        select(ChallengeResponseHistory).where(
+            ChallengeResponseHistory.id == finalization.final_response_history_id,
+            ChallengeResponseHistory.challenge_id == challenge.id,
+            ChallengeResponseHistory.student_id == finalization.student_id,
+            ChallengeResponseHistory.action == "answered",
+        )
+    )
+    if history is None or history.selected_question_option_id is None:
+        return False
+    association = session.scalar(
+        select(ProviderPollAssociation)
+        .join(
+            MessageOutbox,
+            MessageOutbox.id == ProviderPollAssociation.publication_outbox_id,
+        )
+        .where(
+            ProviderPollAssociation.id == history.provider_poll_association_id,
+            ProviderPollAssociation.challenge_id == challenge.id,
+            MessageOutbox.event_type == "challenge_published",
+            MessageOutbox.delivery_status == "sent",
+            MessageOutbox.provider_reference.is_not(None),
+        )
+    )
+    if association is None:
+        return False
+    correct = session.scalar(
+        select(QuestionOption.is_correct).where(
+            QuestionOption.id == history.selected_question_option_id,
+            QuestionOption.question_id == challenge.question_id,
+        )
+    )
+    if correct is not False:
+        return False
+    question = session.scalar(
+        select(Question).where(
+            Question.id == challenge.question_id,
+            Question.status.in_(("published", "archived")),
+        )
+    )
+    explanation = _normalize_published_explanation(
+        question.explanation if question is not None else None
+    )
+    if explanation is None:
+        return False
+    now = session.scalar(select(func.clock_timestamp()))
+    answered_count = session.scalar(
+        select(func.count(func.distinct(ChallengeResponseFinalization.student_id)))
+        .join(
+            ChallengeParticipant,
+            (
+                ChallengeParticipant.challenge_id
+                == ChallengeResponseFinalization.challenge_id
+            )
+            & (
+                ChallengeParticipant.student_id
+                == ChallengeResponseFinalization.student_id
+            ),
+        )
+        .where(
+            ChallengeResponseFinalization.challenge_id == challenge.id,
+            ChallengeResponseFinalization.lifecycle_policy_version
+            == "participation-v1",
+            ChallengeResponseFinalization.outcome == "answered",
+        )
+    )
+    if not _private_incorrect_explanation_is_due(
+        first_valid_received_at=finalization.first_valid_received_at,
+        delay_minutes=challenge.private_explanation_delay_minutes,
+        finalized_answered_count=answered_count or 0,
+        eligible_participant_count=challenge.eligible_participant_count,
+        now=now,
+    ):
+        return False
+    if (
+        session.scalar(
+            select(MessageOutbox.id).where(
+                MessageOutbox.challenge_id == challenge.id,
+                MessageOutbox.student_id == finalization.student_id,
+                MessageOutbox.event_type == "private_incorrect_explanation",
+            )
+        )
+        is not None
+    ):
+        return False
+    identity = session.get(StudentExternalIdentity, history.external_identity_id)
+    if (
+        identity is None
+        or identity.student_id != finalization.student_id
+        or identity.provider != association.provider
+        or identity.provider_account_id != association.provider_account_id
+    ):
+        return False
+    key = f"private-incorrect-explanation:{challenge.id}:{finalization.student_id}"
+    outbox_repository.add_event(
+        session,
+        challenge_id=challenge.id,
+        provider_poll_association_id=association.id,
+        student_id=finalization.student_id,
+        finalization_id=finalization.id,
+        event_type="private_incorrect_explanation",
+        idempotency_key=key,
+        payload={
+            "challenge_id": str(challenge.id),
+            "student_id": str(finalization.student_id),
+            "history_id": str(history.id),
+            "identity_id": str(identity.id),
+            "provider_poll_association_id": str(association.id),
+            "text": explanation,
+            "idempotency_key": key,
         },
     )
     return True

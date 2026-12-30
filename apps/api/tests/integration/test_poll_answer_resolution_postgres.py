@@ -12,7 +12,7 @@ from uuid import UUID, uuid4
 import pytest
 from fastapi import HTTPException
 from pydantic import SecretStr
-from sqlalchemy import Engine, event, func, select, text
+from sqlalchemy import Engine, event, func, select, text, update
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.orm import Session, sessionmaker, with_loader_criteria
 
@@ -31,13 +31,15 @@ from app.modules.messaging.contracts import (
 from app.modules.messaging.dispatcher import (
     _apply_success_in_session,
     _claim_telegram_group_message,
+    _claim_telegram_private_message,
     _GroupMessageCandidate,
+    _PrivateMessageCandidate,
     _record_failure,
     _record_success,
     _run_provider,
     dispatch_telegram_outbox_events,
 )
-from app.modules.messaging.errors import MessagingProviderError
+from app.modules.messaging.errors import MessagingErrorCode, MessagingProviderError
 from app.modules.messaging.finalization_service import finalize_due_response_evidence
 from app.modules.messaging.identity_models import (
     StudentExternalIdentity,
@@ -4462,3 +4464,220 @@ def test_concurrent_poll_closure_processing_stages_one_explanation(
             )
             == 2
         )
+
+
+def test_private_incorrect_explanation_uses_full_participation_and_original_identity(
+    integration_session: Session,
+    profile_identity: UUID,
+) -> None:
+    """Full answered participation accelerates only finalized wrong answers."""
+    now = integration_session.scalar(select(func.clock_timestamp()))
+    bot_id = 8_000_000_000 + uuid4().int % 900_000_000
+    challenge, identity, inbox, _, _ = _make_scenario(
+        integration_session,
+        profile_identity,
+        lifecycle_policy_version="participation-v1",
+        bot_id=bot_id,
+        account_id=str(bot_id),
+        extra_participants=0,
+        option_ids=[1],
+        persistent_ids=["stable-second"],
+        publication_at=now - timedelta(minutes=20),
+        receipt_at=now - timedelta(minutes=10),
+        identity_verified_at=now - timedelta(minutes=30),
+        answer_revision_minutes=1,
+        explanation="Approved private explanation.",
+    )
+    assert identity is not None
+    assert _process(integration_session, inbox).is_correct is False
+    integration_session.flush()
+    sessions = sessionmaker(
+        bind=integration_session.connection(),
+        class_=Session,
+        expire_on_commit=False,
+        join_transaction_mode="create_savepoint",
+    )
+
+    assert (
+        finalize_due_response_evidence(
+            sessions, provider_account_id=identity.provider_account_id
+        )
+        == 1
+    )
+    event = integration_session.scalar(
+        select(MessageOutbox).where(
+            MessageOutbox.challenge_id == challenge.id,
+            MessageOutbox.student_id == identity.student_id,
+            MessageOutbox.event_type == "private_incorrect_explanation",
+        )
+    )
+    assert event is not None
+    assert event.finalization_id is not None
+    assert event.payload["text"] == "Approved private explanation."
+    assert (
+        finalize_due_response_evidence(
+            sessions, provider_account_id=identity.provider_account_id
+        )
+        == 0
+    )
+    assert (
+        integration_session.scalar(
+            select(func.count())
+            .select_from(MessageOutbox)
+            .where(
+                MessageOutbox.challenge_id == challenge.id,
+                MessageOutbox.student_id == identity.student_id,
+                MessageOutbox.event_type == "private_incorrect_explanation",
+            )
+        )
+        == 1
+    )
+
+    first_claim = _claim_telegram_private_message(
+        sessions,
+        _PrivateMessageCandidate(event.id, challenge.id, identity.student_id),
+    )
+    assert first_claim is not None
+    _record_failure(
+        sessions,
+        first_claim.event.id,
+        MessagingProviderError(MessagingErrorCode.TEMPORARY_FAILURE),
+    )
+    integration_session.expire(event)
+    assert event.delivery_status == "pending"
+    assert event.attempt_count == 1
+    assert event.last_error == "temporary_failure"
+    integration_session.execute(
+        update(MessageOutbox)
+        .where(MessageOutbox.id == event.id)
+        .values(available_at=func.clock_timestamp())
+    )
+    integration_session.flush()
+    claimed = _claim_telegram_private_message(
+        sessions,
+        _PrivateMessageCandidate(event.id, challenge.id, identity.student_id),
+    )
+    assert claimed is not None
+    integration_session.expire(event)
+    assert event.attempt_count == 2
+    assert claimed.dispatch_context.recipient_id == identity.provider_user_id
+    assert claimed.dispatch_context.provider_account_id == identity.provider_account_id
+    transport = _InboundFlowTelegramTransport(bot_id=bot_id)
+    settings = Settings(
+        _env_file=None,
+        telegram_enabled=True,
+        telegram_bot_token="123456789:abcdefghijklmnopqrstuvwxyzABCDEFGH",
+        telegram_webhook_bot_id=bot_id,
+    )
+    provider = TelegramMessagingProvider(
+        settings,
+        sessions,
+        TelegramBotClient(settings, transport),
+    )
+    result = _run_provider(
+        provider.send_private_message(
+            claimed.request, dispatch_context=claimed.dispatch_context
+        )
+    )
+    _record_success(sessions, claimed.event.id, result)
+    assert transport.methods == ["getMe", "sendMessage"]
+    assert transport.bodies[-1] == {
+        "chat_id": int(identity.provider_user_id),
+        "text": "Approved private explanation.",
+    }
+    integration_session.expire_all()
+    sent = integration_session.get(MessageOutbox, event.id)
+    assert sent is not None and sent.delivery_status == "sent"
+
+
+def test_private_explanation_does_not_accelerate_at_closure_and_holds_revoked_identity(
+    integration_session: Session,
+    profile_identity: UUID,
+) -> None:
+    """Closure with incomplete participation and revoked routes remain held."""
+    now = integration_session.scalar(select(func.clock_timestamp()))
+    first_bot_id = 8_000_000_000 + uuid4().int % 900_000_000
+    challenge, identity, inbox, _, _ = _make_scenario(
+        integration_session,
+        profile_identity,
+        lifecycle_policy_version="participation-v1",
+        bot_id=first_bot_id,
+        account_id=str(first_bot_id),
+        extra_participants=1,
+        option_ids=[1],
+        persistent_ids=["stable-second"],
+        publication_at=now - timedelta(minutes=20),
+        receipt_at=now - timedelta(minutes=10),
+        identity_verified_at=now - timedelta(minutes=30),
+        answer_revision_minutes=1,
+        challenge_status="closed",
+        closed_at=now - timedelta(minutes=1),
+        explanation="Approved private explanation.",
+    )
+    assert identity is not None
+    assert _process(integration_session, inbox).is_correct is False
+    integration_session.flush()
+    sessions = sessionmaker(
+        bind=integration_session.connection(),
+        class_=Session,
+        expire_on_commit=False,
+        join_transaction_mode="create_savepoint",
+    )
+    finalize_due_response_evidence(
+        sessions, provider_account_id=identity.provider_account_id
+    )
+    assert (
+        integration_session.scalar(
+            select(MessageOutbox.id).where(
+                MessageOutbox.challenge_id == challenge.id,
+                MessageOutbox.event_type == "private_incorrect_explanation",
+            )
+        )
+        is None
+    )
+
+    # A separate fully answered challenge stages, then revocation prevents claim.
+    now = integration_session.scalar(select(func.clock_timestamp()))
+    second_bot_id = 8_000_000_000 + uuid4().int % 900_000_000
+    eligible, linked, answer, _, _ = _make_scenario(
+        integration_session,
+        profile_identity,
+        lifecycle_policy_version="participation-v1",
+        bot_id=second_bot_id,
+        account_id=str(second_bot_id),
+        option_ids=[1],
+        persistent_ids=["stable-second"],
+        publication_at=now - timedelta(minutes=20),
+        receipt_at=now - timedelta(minutes=10),
+        identity_verified_at=now - timedelta(minutes=30),
+        answer_revision_minutes=1,
+        explanation="Approved private explanation.",
+    )
+    assert linked is not None
+    assert _process(integration_session, answer).is_correct is False
+    integration_session.flush()
+    finalize_due_response_evidence(
+        sessions, provider_account_id=linked.provider_account_id
+    )
+    private_event = integration_session.scalar(
+        select(MessageOutbox).where(
+            MessageOutbox.challenge_id == eligible.id,
+            MessageOutbox.event_type == "private_incorrect_explanation",
+        )
+    )
+    assert private_event is not None
+    revoked_at = integration_session.scalar(select(func.clock_timestamp()))
+    linked.status = "revoked"
+    linked.revoked_at = revoked_at
+    linked.revoked_by_user_profile_id = profile_identity
+    integration_session.flush()
+    assert (
+        _claim_telegram_private_message(
+            sessions,
+            _PrivateMessageCandidate(private_event.id, eligible.id, linked.student_id),
+        )
+        is None
+    )
+    integration_session.expire(private_event)
+    assert private_event.delivery_status == "pending"
+    assert private_event.attempt_count == 0

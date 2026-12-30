@@ -1,10 +1,10 @@
 # Core Domain Database ERD
 
-DC-78 implements lifecycle settings and frozen participant/required-count columns on `challenges`. DC-83 implements `challenge_response_finalizations` and the history acceptance disposition. DC-80 implements original-poll closure evidence and the final group explanation outbox handoff; provider delivery remains DC-81.
+DC-78 implements lifecycle settings and frozen participant/required-count columns on `challenges`. DC-83 implements `challenge_response_finalizations` and the history acceptance disposition. DC-80 implements original-poll closure evidence and the final group explanation outbox handoff; DC-84 implements per-student private explanation and congratulations intents with partial uniqueness and participant/finalization references.
 
 ## DC-77 proposed participation and finalization design
 
-This overlay combines implemented DC-78/DC-83 data with accepted DC-79/DC-80 behavior and future DC-81/82/84 design. Revision `0021_response_finalization` implements terminal response evidence. Revision `0023_group_explanation_handoff` implements `provider_poll_closure_evidence` and pins a single final explanation outbox row to the original provider poll association. Revision `0024_poll_assoc_guard` permits validated closure updates to bind to that association. See [ADR-013](decisions/ADR-013-participation-answer-finalization-and-explanations.md) for exact checks, cardinality, and lifecycle semantics.
+This overlay combines implemented DC-78–84 data and lifecycle behavior. Revision `0021_response_finalization` implements terminal response evidence. Revision `0023_group_explanation_handoff` implements `provider_poll_closure_evidence` and pins a single final explanation outbox row to the original provider poll association. Revision `0024_poll_assoc_guard` permits validated closure updates to bind to that association. Revision `0025_private_message_outbox` implements per-student private event references and uniqueness. See [ADR-013](decisions/ADR-013-participation-answer-finalization-and-explanations.md) for exact checks, cardinality, and lifecycle semantics.
 
 ![Proposed DC-77 participation and answer finalization ERD](images/dc77-participation-finalization-erd.svg)
 
@@ -93,7 +93,7 @@ erDiagram
     }
 ```
 
-This diagram shows implemented application tables, including DC-53 challenges, DC-55 participant snapshots, the DC-57 outbox, the DC-60 Telegram group mapping, the DC-65 inbound inbox, DC-66 identities, the DC-67 original poll association, DC-68 response history, DC-83 finalizations, and DC-80 closure evidence and explanation handoff. Other migration references are detailed in [Database Design](04-Database-Design.md).
+This diagram shows implemented application tables, including DC-53 challenges, DC-55 participant snapshots, the DC-57 outbox, the DC-60 Telegram group mapping, the DC-65 inbound inbox, DC-66 identities, the DC-67 original poll association, DC-68 response history, DC-83 finalizations, DC-80 closure evidence and explanation handoff, and DC-84 private message intents. Other migration references are detailed in [Database Design](04-Database-Design.md).
 
 ```mermaid
 erDiagram

@@ -21,6 +21,7 @@ from app.modules.messaging.dispatcher import (
     _ClaimedTelegramPublication,
     _GroupMessageCandidate,
     _PublicationCandidate,
+    _record_private_message_failure,
     dispatch_telegram_outbox_events,
 )
 from app.modules.messaging.errors import MessagingErrorCode, MessagingProviderError
@@ -40,6 +41,35 @@ def _request() -> PublishPollRequest:
         ),
         idempotency_key="challenge-published:test",
     )
+
+
+def test_private_retry_is_bounded_and_ambiguous_delivery_is_not_retried() -> None:
+    temporary = MessagingProviderError(MessagingErrorCode.TEMPORARY_FAILURE)
+    event = SimpleNamespace(
+        attempt_count=1,
+        delivery_status="processing",
+        claimed_at=datetime.now(UTC),
+        sent_at=None,
+        last_error=None,
+        available_at=datetime.now(UTC),
+    )
+    _record_private_message_failure(event, temporary)
+    assert event.delivery_status == "pending"
+    assert event.last_error == "temporary_failure"
+    assert event.available_at > datetime.now(UTC)
+
+    event.attempt_count = 5
+    event.delivery_status = "processing"
+    _record_private_message_failure(event, temporary)
+    assert event.delivery_status == "failed"
+    assert event.last_error == "temporary_failure"
+
+    event.attempt_count = 1
+    event.delivery_status = "processing"
+    ambiguous = MessagingProviderError(MessagingErrorCode.UNKNOWN_DELIVERY_OUTCOME)
+    _record_private_message_failure(event, ambiguous)
+    assert event.delivery_status == "failed"
+    assert event.last_error == "unknown_delivery_outcome"
 
 
 def test_publication_claim_locks_group_mapping_then_outbox(monkeypatch) -> None:

@@ -70,7 +70,7 @@ def test_alembic_configuration_has_no_database_url() -> None:
     baseline = script.get_revision("0001_empty_baseline")
     assert baseline is not None
     assert baseline.down_revision is None
-    assert script.get_heads() == ["0024_poll_assoc_guard"]
+    assert script.get_heads() == ["0025_private_message_outbox"]
     assert script.get_revision("0002_user_profiles").down_revision == baseline.revision
     assert (
         script.get_revision("0003_students_and_classes").down_revision
@@ -135,6 +135,8 @@ def test_message_outbox_model_has_approved_identity_and_delivery_fields() -> Non
         "id",
         "challenge_id",
         "provider_poll_association_id",
+        "student_id",
+        "finalization_id",
         "event_type",
         "idempotency_key",
         "payload",
@@ -151,9 +153,12 @@ def test_message_outbox_model_has_approved_identity_and_delivery_fields() -> Non
     assert {constraint.name for constraint in table.constraints} >= {
         "pk_message_outbox",
         "fk_message_outbox_challenge",
+        "fk_message_outbox_private_participant",
+        "fk_message_outbox_finalization_participant",
         "uq_message_outbox_idempotency_key",
-        "uq_message_outbox_challenge_event",
         "ck_message_outbox_event_type",
+        "ck_message_outbox_recipient_shape",
+        "ck_message_outbox_private_payload",
         "ck_message_outbox_delivery_status",
         "ck_message_outbox_attempt_count",
         "ck_message_outbox_payload_object",

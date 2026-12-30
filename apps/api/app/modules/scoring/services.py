@@ -11,6 +11,7 @@ from sqlalchemy.orm import Session
 
 from app.modules.challenges.models import Challenge, ChallengeParticipant
 from app.modules.groups.models import LearningGroup
+from app.modules.messaging import repository as outbox_repository
 from app.modules.messaging.errors import MessagingProviderError
 from app.modules.messaging.identity_models import StudentExternalIdentity
 from app.modules.messaging.inbound_repository import acquire_provider_sequence_lock
@@ -29,7 +30,11 @@ from app.modules.scoring.badges import (
     BadgeEvidenceMismatch,
     evaluate_settlement_badges,
 )
-from app.modules.scoring.models import ChallengeScoreSettlement, PointTransaction
+from app.modules.scoring.models import (
+    ChallengeScoreSettlement,
+    PointTransaction,
+    StudentBadge,
+)
 from app.modules.users.models import ApplicationRole
 from app.modules.users.services import ActiveUserProfile
 
@@ -161,6 +166,7 @@ def settle_challenge(
             ):
                 raise _not_ready()
             evaluate_settlement_badges(session, existing.id, group.id)
+            _stage_correct_congratulations(session, challenge, existing.id)
             session.commit()
             session.refresh(existing)
             return SettlementResult(existing, False)
@@ -252,6 +258,7 @@ def settle_challenge(
         )
         session.flush()
         evaluate_settlement_badges(session, settlement.id, group.id)
+        _stage_correct_congratulations(session, challenge, settlement.id)
         session.commit()
         session.refresh(settlement)
         return SettlementResult(settlement, True)
@@ -745,6 +752,101 @@ def _validate_and_score_finalizations(
             )
         )
     return outcomes
+
+
+def _stage_correct_congratulations(
+    session: Session, challenge: Challenge, settlement_id: UUID
+) -> int:
+    """Stage one provider-neutral intent for each correct settled participant."""
+    ledgers = session.scalars(
+        select(PointTransaction)
+        .where(
+            PointTransaction.settlement_id == settlement_id,
+            PointTransaction.challenge_id == challenge.id,
+            PointTransaction.outcome == "correct",
+            PointTransaction.points > 0,
+        )
+        .order_by(PointTransaction.student_id)
+    ).all()
+    staged = 0
+    for ledger in ledgers:
+        if (
+            session.scalar(
+                select(MessageOutbox.id).where(
+                    MessageOutbox.challenge_id == challenge.id,
+                    MessageOutbox.student_id == ledger.student_id,
+                    MessageOutbox.event_type == "private_correct_congratulations",
+                )
+            )
+            is not None
+            or ledger.final_response_history_id is None
+        ):
+            continue
+        history = session.get(
+            ChallengeResponseHistory, ledger.final_response_history_id
+        )
+        if (
+            history is None
+            or history.challenge_id != challenge.id
+            or history.student_id != ledger.student_id
+            or history.action != "answered"
+        ):
+            continue
+        association = session.get(
+            ProviderPollAssociation, history.provider_poll_association_id
+        )
+        identity = session.get(StudentExternalIdentity, history.external_identity_id)
+        if (
+            association is None
+            or association.challenge_id != challenge.id
+            or identity is None
+            or identity.student_id != ledger.student_id
+            or identity.provider != association.provider
+            or identity.provider_account_id != association.provider_account_id
+        ):
+            continue
+        finalization = session.scalar(
+            select(ChallengeResponseFinalization).where(
+                ChallengeResponseFinalization.challenge_id == challenge.id,
+                ChallengeResponseFinalization.student_id == ledger.student_id,
+                ChallengeResponseFinalization.outcome == "answered",
+                ChallengeResponseFinalization.final_response_history_id == history.id,
+            )
+        )
+        badge_names = session.scalars(
+            select(StudentBadge.badge_code)
+            .where(
+                StudentBadge.triggering_settlement_id == settlement_id,
+                StudentBadge.student_id == ledger.student_id,
+            )
+            .order_by(StudentBadge.badge_code)
+        ).all()
+        text = f"Congratulations! You earned {ledger.points} points."
+        readable = {"daily_star": "Daily Star", "maths_explorer": "Maths Explorer"}
+        earned = [readable[name] for name in badge_names if name in readable]
+        if earned:
+            text += " You also earned: " + ", ".join(earned) + "."
+        key = f"private-correct-congratulations:{challenge.id}:{ledger.student_id}"
+        outbox_repository.add_event(
+            session,
+            challenge_id=challenge.id,
+            provider_poll_association_id=association.id,
+            student_id=ledger.student_id,
+            finalization_id=finalization.id if finalization is not None else None,
+            event_type="private_correct_congratulations",
+            idempotency_key=key,
+            payload={
+                "challenge_id": str(challenge.id),
+                "student_id": str(ledger.student_id),
+                "history_id": str(history.id),
+                "identity_id": str(identity.id),
+                "provider_poll_association_id": str(association.id),
+                "text": text,
+                "idempotency_key": key,
+            },
+        )
+        staged += 1
+    return staged
 
 
 def _authorize_group(current: ActiveUserProfile, group: LearningGroup) -> None:

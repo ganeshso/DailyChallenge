@@ -12,6 +12,7 @@ from app.modules.messaging.inbound_repository import InboundClaim
 from app.modules.messaging.models import (
     ChallengeResponse,
     ChallengeResponseHistory,
+    MessageOutbox,
 )
 from app.modules.messaging.response_service import process_poll_answer_claim
 from app.modules.scoring.models import (
@@ -108,6 +109,15 @@ def test_scoring_rewards_settlement_and_staff_reads_end_to_end(
     assert blocked.status_code == 409
     assert blocked.json() == {"detail": "settlement_not_ready"}
     _assert_challenge_unscored(integration_session, first.id)
+    assert (
+        integration_session.scalar(
+            select(MessageOutbox.id).where(
+                MessageOutbox.challenge_id == first.id,
+                MessageOutbox.event_type == "private_correct_congratulations",
+            )
+        )
+        is None
+    )
     assert first_inbox.claim_token is not None
     processing_sessions = sessionmaker(
         bind=integration_session.connection(),
@@ -128,6 +138,31 @@ def test_scoring_rewards_settlement_and_staff_reads_end_to_end(
     assert first_processing.is_correct is True
     first_settled = client.post(f"/api/v1/challenges/{first.id}/settle")
     assert first_settled.status_code == 201, first_settled.json()
+    congratulations = integration_session.scalar(
+        select(MessageOutbox).where(
+            MessageOutbox.challenge_id == first.id,
+            MessageOutbox.student_id == student_id,
+            MessageOutbox.event_type == "private_correct_congratulations",
+        )
+    )
+    assert congratulations is not None
+    assert congratulations.payload["text"] == (
+        "Congratulations! You earned 10 points. You also earned: Daily Star."
+    )
+    assert "explanation" not in congratulations.payload["text"].lower()
+    assert client.post(f"/api/v1/challenges/{first.id}/settle").status_code == 200
+    assert (
+        integration_session.scalar(
+            select(func.count())
+            .select_from(MessageOutbox)
+            .where(
+                MessageOutbox.challenge_id == first.id,
+                MessageOutbox.student_id == student_id,
+                MessageOutbox.event_type == "private_correct_congratulations",
+            )
+        )
+        == 1
+    )
 
     def create_case(day: int, *, correct: bool = True, **options):
         challenge, identity, inbox, _, _ = _scoring_scenario(

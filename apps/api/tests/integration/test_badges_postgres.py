@@ -442,6 +442,15 @@ def test_badge_failure_rolls_back_new_settlement_and_ledger(
         integration_session.scalar(select(func.count()).select_from(StudentBadge))
         == existing_awards
     )
+    assert (
+        integration_session.scalar(
+            select(MessageOutbox.id).where(
+                MessageOutbox.challenge_id == challenge.id,
+                MessageOutbox.event_type == "private_correct_congratulations",
+            )
+        )
+        is None
+    )
 
 
 def test_inconsistent_triggering_evidence_fails_closed(
