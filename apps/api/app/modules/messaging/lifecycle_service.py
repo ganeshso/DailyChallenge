@@ -1,5 +1,6 @@
 """Authoritative provider closure reconciliation and final group handoff."""
 
+import unicodedata
 from datetime import datetime, timedelta
 
 from sqlalchemy import func, select
@@ -222,15 +223,12 @@ def stage_final_group_explanation_if_ready(
             Question.status.in_(("published", "archived")),
         )
     )
-    explanation = question.explanation.strip() if question is not None else ""
-    if (
-        not explanation
-        or len(explanation) > 4096
-        or any(
-            ord(character) < 32 and character not in "\n\r\t"
-            for character in explanation
-        )
-    ):
+    explanation = (
+        _normalize_published_explanation(question.explanation)
+        if question is not None
+        else None
+    )
+    if explanation is None:
         return False
     existing = session.scalar(
         select(MessageOutbox.id).where(
@@ -257,6 +255,23 @@ def stage_final_group_explanation_if_ready(
         },
     )
     return True
+
+
+def _normalize_published_explanation(value: str | None) -> str | None:
+    """Match the database's trim set and reject blank or unsafe solution text."""
+    if value is None:
+        return None
+    explanation = value.strip(" \t\n\r\v\f")
+    if (
+        not explanation
+        or len(explanation) > 4096
+        or any(
+            unicodedata.category(character) == "Cc" and character not in "\n\r\t"
+            for character in explanation
+        )
+    ):
+        return None
+    return explanation
 
 
 def _finish_poll_state_update(

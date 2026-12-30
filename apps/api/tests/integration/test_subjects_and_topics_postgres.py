@@ -49,7 +49,7 @@ def test_dc48_migration_and_deterministic_catalog_seed(
         MigrationContext.configure(
             integration_session.connection()
         ).get_current_revision()
-        == "0023_final_group_explanation_handoff"
+        == "0024_poll_assoc_guard"
     )
     verify_integration_lock(integration_lock)
     with migrated_integration_engine.connect() as connection:

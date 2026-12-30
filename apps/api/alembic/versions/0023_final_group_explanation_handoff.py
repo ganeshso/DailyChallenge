@@ -4,7 +4,7 @@ import sqlalchemy as sa
 
 from alembic import op
 
-revision = "0023_final_group_explanation_handoff"
+revision = "0023_group_explanation_handoff"
 down_revision = "0022_participation_encouragement"
 branch_labels = None
 depends_on = None
@@ -77,11 +77,14 @@ def upgrade() -> None:
         "ck_message_outbox_final_group_payload",
         "message_outbox",
         "event_type <> 'final_group_explanation' OR ("
-        "jsonb_object_length(payload) = 6 AND "
+        "payload - ARRAY['challenge_id', 'learning_group_id', 'question_id', "
+        "'provider_poll_association_id', 'text', 'idempotency_key'] "
+        "= '{}'::jsonb AND "
         "payload ?& ARRAY['challenge_id', 'learning_group_id', 'question_id', "
         "'text', 'provider_poll_association_id', 'idempotency_key'] AND "
         "payload->>'text' IS NOT NULL AND "
-        "length(btrim(payload->>'text')) BETWEEN 1 AND 4096)",
+        "length(btrim(payload->>'text', ' ' || chr(9) || chr(10) || chr(11) "
+        "|| chr(12) || chr(13))) BETWEEN 1 AND 4096)",
         schema="public",
     )
     op.create_foreign_key(
@@ -108,7 +111,6 @@ def upgrade() -> None:
         "event_kind IN ('poll_answer', 'private_identity_start', 'poll_state')",
         schema="public",
     )
-
     op.create_table(
         "provider_poll_closure_evidence",
         sa.Column(
@@ -274,7 +276,9 @@ def upgrade() -> None:
               AND c.status = 'closed'
               AND c.lifecycle_policy_version = 'participation-v1'
               AND q.status IN ('published', 'archived')
-              AND length(btrim(q.explanation)) BETWEEN 1 AND 4096;
+              AND length(btrim(q.explanation, ' ' || chr(9) || chr(10) || chr(11)
+                    || chr(12) || chr(13))) BETWEEN 1 AND 4096
+              AND translate(q.explanation, E'\n\r\t', '') !~ '[[:cntrl:]]';
             IF publication_id IS NULL THEN
                 RAISE EXCEPTION
                     'Final group explanation lacks closed challenge evidence';
@@ -290,7 +294,10 @@ def upgrade() -> None:
                OR NEW.payload->>'idempotency_key' IS DISTINCT FROM NEW.idempotency_key
                OR NEW.idempotency_key IS DISTINCT FROM
                     ('final-group-explanation:' || NEW.challenge_id::text)
-               OR NEW.payload->>'text' IS DISTINCT FROM btrim(explanation_text) THEN
+               OR NEW.payload->>'text' IS DISTINCT FROM btrim(
+                    explanation_text,
+                    ' ' || chr(9) || chr(10) || chr(11) || chr(12) || chr(13)
+               ) THEN
                 RAISE EXCEPTION
                     'Final group explanation payload is not frozen evidence';
             END IF;

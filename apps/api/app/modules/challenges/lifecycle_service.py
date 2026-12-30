@@ -2,7 +2,7 @@
 
 from datetime import datetime
 
-from sqlalchemy import func, select
+from sqlalchemy import func, or_, select
 from sqlalchemy.orm import Session, sessionmaker
 
 from app.modules.challenges.models import Challenge, ChallengeParticipant
@@ -24,11 +24,38 @@ def close_due_participation_challenges(
         raise ValueError("invalid_lifecycle_close_limit")
     closed_count = 0
     with session_factory() as session:
+        eligible_answered_count = (
+            select(func.count(func.distinct(ChallengeResponseFinalization.student_id)))
+            .join(
+                ChallengeParticipant,
+                (
+                    ChallengeParticipant.challenge_id
+                    == ChallengeResponseFinalization.challenge_id
+                )
+                & (
+                    ChallengeParticipant.student_id
+                    == ChallengeResponseFinalization.student_id
+                ),
+            )
+            .where(
+                ChallengeResponseFinalization.challenge_id == Challenge.id,
+                ChallengeResponseFinalization.lifecycle_policy_version
+                == "participation-v1",
+                ChallengeResponseFinalization.outcome == "answered",
+            )
+            .correlate(Challenge)
+            .scalar_subquery()
+        )
         candidate_rows = session.execute(
             select(Challenge.id, Challenge.learning_group_id)
             .where(
                 Challenge.lifecycle_policy_version == "participation-v1",
                 Challenge.status == "published",
+                or_(
+                    Challenge.closes_at <= func.clock_timestamp(),
+                    eligible_answered_count
+                    >= Challenge.early_completion_required_count,
+                ),
             )
             .order_by(Challenge.learning_group_id, Challenge.id)
             .limit(limit)

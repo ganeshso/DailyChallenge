@@ -63,11 +63,14 @@ class MessageOutbox(Base):
         ),
         CheckConstraint(
             "event_type <> 'final_group_explanation' OR ("
-            "jsonb_object_length(payload) = 6 AND "
+            "payload - ARRAY['challenge_id', 'learning_group_id', 'question_id', "
+            "'provider_poll_association_id', 'text', 'idempotency_key'] "
+            "= '{}'::jsonb AND "
             "payload ?& ARRAY['challenge_id', 'learning_group_id', 'question_id', "
             "'provider_poll_association_id', 'text', 'idempotency_key'] AND "
             "payload->>'text' IS NOT NULL AND "
-            "length(btrim(payload->>'text')) BETWEEN 1 AND 4096)",
+            "length(btrim(payload->>'text', ' ' || chr(9) || chr(10) || chr(11) "
+            "|| chr(12) || chr(13))) BETWEEN 1 AND 4096)",
             name="ck_message_outbox_final_group_payload",
         ),
         CheckConstraint(

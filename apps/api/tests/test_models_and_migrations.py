@@ -70,7 +70,7 @@ def test_alembic_configuration_has_no_database_url() -> None:
     baseline = script.get_revision("0001_empty_baseline")
     assert baseline is not None
     assert baseline.down_revision is None
-    assert script.get_heads() == ["0023_final_group_explanation_handoff"]
+    assert script.get_heads() == ["0024_poll_assoc_guard"]
     assert script.get_revision("0002_user_profiles").down_revision == baseline.revision
     assert (
         script.get_revision("0003_students_and_classes").down_revision
@@ -161,6 +161,13 @@ def test_message_outbox_model_has_approved_identity_and_delivery_fields() -> Non
         "ck_message_outbox_provider_reference_nonblank",
         "ck_message_outbox_published_sent_reference",
     }
+    payload_constraint = next(
+        constraint
+        for constraint in table.constraints
+        if constraint.name == "ck_message_outbox_final_group_payload"
+    )
+    assert "jsonb_object_length" not in str(payload_constraint.sqltext)
+    assert "payload - ARRAY" in str(payload_constraint.sqltext)
 
 
 def test_inbound_update_model_has_durable_receipt_and_claim_fields() -> None:
