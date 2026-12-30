@@ -6,11 +6,11 @@ from typing import Any
 from uuid import UUID
 
 from pydantic import ValidationError
-from sqlalchemy import and_, or_, select
+from sqlalchemy import and_, func, or_, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, sessionmaker
 
-from app.modules.challenges.models import Challenge
+from app.modules.challenges.models import Challenge, ChallengeParticipant
 from app.modules.groups import repository as group_repository
 from app.modules.messaging.contracts import (
     ClosePollRequest,
@@ -21,11 +21,17 @@ from app.modules.messaging.contracts import (
     PublishPollResult,
 )
 from app.modules.messaging.errors import MessagingErrorCode, MessagingProviderError
+from app.modules.messaging.finalization_service import (
+    PARTICIPATION_ENCOURAGEMENT_TEXT,
+    _participation_encouragement_is_due,
+)
 from app.modules.messaging.inbound_repository import acquire_provider_sequence_lock
 from app.modules.messaging.lifecycle_service import (
+    _normalize_published_explanation,
     stage_final_group_explanation_if_ready,
 )
 from app.modules.messaging.models import (
+    ChallengeResponseFinalization,
     MessageOutbox,
     ProviderPollAssociation,
     ProviderPollClosureEvidence,
@@ -39,9 +45,16 @@ from app.modules.messaging.repository import (
     claim_due_events,
     poll_reference_for_closure,
 )
+from app.modules.questions.models import Question
 from app.modules.telegram_groups import repository as telegram_group_repository
 
 DEFAULT_RETRY_DELAY_SECONDS = 30
+GROUP_MESSAGE_RETRY_DELAYS_SECONDS = (60, 300, 900, 3600)
+GROUP_MESSAGE_MAX_ATTEMPTS = 5
+GROUP_MESSAGE_EVENT_TYPES = (
+    "participation_threshold_reached",
+    "final_group_explanation",
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -66,6 +79,20 @@ class _ClaimedTelegramPublication:
     event: _ClaimedEvent
     request: PublishPollRequest
     dispatch_context: TelegramDispatchContext
+
+
+@dataclass(frozen=True, slots=True)
+class _ClaimedTelegramGroupMessage:
+    event: _ClaimedEvent
+    request: GroupMessageRequest
+    dispatch_context: TelegramDispatchContext
+
+
+@dataclass(frozen=True, slots=True)
+class _GroupMessageCandidate:
+    event_id: UUID
+    challenge_id: UUID
+    learning_group_id: UUID
 
 
 def dispatch_outbox_events(
@@ -172,6 +199,27 @@ def dispatch_telegram_outbox_events(
 
     remaining = limit - processed
     if remaining > 0:
+        for candidate in _group_message_candidates(session_factory):
+            if processed >= limit:
+                break
+            claimed = _claim_telegram_group_message(session_factory, candidate)
+            if claimed is None:
+                continue
+            processed += 1
+            try:
+                result = _run_provider(
+                    provider.send_group_message(  # type: ignore[attr-defined]
+                        claimed.request,
+                        dispatch_context=claimed.dispatch_context,
+                    )
+                )
+            except MessagingProviderError as error:
+                _record_failure(session_factory, claimed.event.id, error)
+            else:
+                _record_success(session_factory, claimed.event.id, result)
+
+    remaining = limit - processed
+    if remaining > 0:
         for event_id, challenge_id in _closure_candidates(
             session_factory, limit=remaining
         ):
@@ -204,6 +252,298 @@ def dispatch_telegram_outbox_events(
             _telegram_context_dispatch=True,
         )
     return processed
+
+
+def _group_message_candidates(
+    session_factory: sessionmaker[Session],
+) -> list[_GroupMessageCandidate]:
+    """Read all due group intents in stable order so blocked rows cannot starve."""
+    candidates: list[_GroupMessageCandidate] = []
+    after: tuple[datetime, UUID] | None = None
+    page_size = 128
+    with session_factory() as session:
+        while True:
+            statement = (
+                select(
+                    MessageOutbox.id,
+                    MessageOutbox.challenge_id,
+                    Challenge.learning_group_id,
+                    MessageOutbox.created_at,
+                )
+                .join(Challenge, Challenge.id == MessageOutbox.challenge_id)
+                .where(
+                    MessageOutbox.event_type.in_(GROUP_MESSAGE_EVENT_TYPES),
+                    MessageOutbox.delivery_status == "pending",
+                    MessageOutbox.available_at <= func.clock_timestamp(),
+                )
+                .order_by(MessageOutbox.created_at, MessageOutbox.id)
+                .limit(page_size)
+            )
+            if after is not None:
+                statement = statement.where(
+                    or_(
+                        MessageOutbox.created_at > after[0],
+                        and_(
+                            MessageOutbox.created_at == after[0],
+                            MessageOutbox.id > after[1],
+                        ),
+                    )
+                )
+            rows = session.execute(statement).all()
+            if not rows:
+                break
+            candidates.extend(
+                _GroupMessageCandidate(event_id, challenge_id, group_id)
+                for event_id, challenge_id, group_id, _created_at in rows
+            )
+            last_row = rows[-1]
+            after = (last_row.created_at, last_row.id)
+            if len(rows) < page_size:
+                break
+    return candidates
+
+
+def _claim_telegram_group_message(
+    session_factory: sessionmaker[Session], candidate: _GroupMessageCandidate
+) -> _ClaimedTelegramGroupMessage | None:
+    """Revalidate intent, lifecycle and original destination before claim commit."""
+    with session_factory() as session:
+        group = group_repository.get_group(
+            session, candidate.learning_group_id, for_update=True
+        )
+        mapping = telegram_group_repository.get_mapping(
+            session, candidate.learning_group_id, for_update=True
+        )
+        challenge = session.scalar(
+            select(Challenge)
+            .where(Challenge.id == candidate.challenge_id)
+            .with_for_update(skip_locked=True)
+        )
+        event = session.scalar(
+            select(MessageOutbox)
+            .where(
+                MessageOutbox.id == candidate.event_id,
+                MessageOutbox.challenge_id == candidate.challenge_id,
+                MessageOutbox.event_type.in_(GROUP_MESSAGE_EVENT_TYPES),
+                MessageOutbox.delivery_status == "pending",
+                MessageOutbox.available_at <= func.clock_timestamp(),
+            )
+            .with_for_update(skip_locked=True)
+        )
+        if event is None or challenge is None or group is None:
+            session.rollback()
+            return None
+        # Account for time spent waiting on the group, mapping, challenge, and
+        # outbox locks before evaluating the frozen lifecycle deadline.
+        now = datetime.now(UTC)
+        if (
+            group.status != "active"
+            or mapping is None
+            or mapping.registration_status != "active"
+            or challenge.learning_group_id != group.id
+        ):
+            session.rollback()
+            return None
+
+        # Only an original, successfully delivered poll can authorize a message.
+        association = session.scalar(
+            select(ProviderPollAssociation)
+            .join(
+                MessageOutbox,
+                MessageOutbox.id == ProviderPollAssociation.publication_outbox_id,
+            )
+            .where(
+                ProviderPollAssociation.challenge_id == challenge.id,
+                MessageOutbox.event_type == "challenge_published",
+                MessageOutbox.delivery_status == "sent",
+                MessageOutbox.provider_reference.is_not(None),
+            )
+        )
+        if association is None:
+            session.rollback()
+            return None
+        publication = session.get(MessageOutbox, association.publication_outbox_id)
+        try:
+            if publication is None or publication.event_type != "challenge_published":
+                raise MessagingProviderError(MessagingErrorCode.UNKNOWN_POLL_REFERENCE)
+            published_request = PublishPollRequest.model_validate(publication.payload)
+            if (
+                published_request.challenge_id != challenge.id
+                or published_request.learning_group_id != group.id
+                or published_request.question_id != challenge.question_id
+            ):
+                raise MessagingProviderError(MessagingErrorCode.UNKNOWN_POLL_REFERENCE)
+            reference = validate_poll_reference(
+                publication.provider_reference, challenge.id
+            )
+        except (MessagingProviderError, ValidationError, TypeError, ValueError):
+            session.rollback()
+            return None
+        if (
+            association.provider != "telegram"
+            or str(reference.bot_id) != association.provider_account_id
+            or str(reference.chat_id) != association.provider_chat_id
+            or str(reference.message_id) != association.provider_message_id
+            or reference.poll_id != association.provider_poll_id
+            or mapping.telegram_chat_id != reference.chat_id
+        ):
+            session.rollback()
+            return None
+
+        try:
+            payload = event.payload
+            expected_keys = (
+                {"challenge_id", "learning_group_id", "text", "idempotency_key"}
+                if event.event_type == "participation_threshold_reached"
+                else {
+                    "challenge_id",
+                    "learning_group_id",
+                    "question_id",
+                    "provider_poll_association_id",
+                    "text",
+                    "idempotency_key",
+                }
+            )
+            if set(payload) != expected_keys:
+                raise ValueError
+            request = GroupMessageRequest.model_validate(
+                {
+                    key: payload[key]
+                    for key in (
+                        "challenge_id",
+                        "learning_group_id",
+                        "text",
+                        "idempotency_key",
+                    )
+                }
+            )
+            valid = (
+                request.challenge_id == challenge.id
+                and request.learning_group_id == group.id
+                and request.idempotency_key == event.idempotency_key
+                and event.idempotency_key
+                == f"{event.event_type.replace('_', '-')}:{challenge.id}"
+            )
+            if event.event_type == "participation_threshold_reached":
+                answered = session.scalar(
+                    select(
+                        func.count(
+                            func.distinct(ChallengeResponseFinalization.student_id)
+                        )
+                    )
+                    .join(
+                        ChallengeParticipant,
+                        and_(
+                            ChallengeParticipant.challenge_id
+                            == ChallengeResponseFinalization.challenge_id,
+                            ChallengeParticipant.student_id
+                            == ChallengeResponseFinalization.student_id,
+                        ),
+                    )
+                    .where(
+                        ChallengeResponseFinalization.challenge_id == challenge.id,
+                        ChallengeResponseFinalization.lifecycle_policy_version
+                        == "participation-v1",
+                        ChallengeResponseFinalization.outcome == "answered",
+                    )
+                )
+                valid = (
+                    valid
+                    and event.provider_poll_association_id is None
+                    and request.text == PARTICIPATION_ENCOURAGEMENT_TEXT
+                )
+                valid = valid and _participation_encouragement_is_due(
+                    challenge, finalized_answered_count=answered or 0, now=now
+                )
+            else:
+                evidence_exists = session.scalar(
+                    select(ProviderPollClosureEvidence.id).where(
+                        ProviderPollClosureEvidence.challenge_id == challenge.id,
+                        ProviderPollClosureEvidence.provider_poll_association_id
+                        == association.id,
+                    )
+                )
+                finalized_count = session.scalar(
+                    select(
+                        func.count(
+                            func.distinct(ChallengeResponseFinalization.student_id)
+                        )
+                    )
+                    .join(
+                        ChallengeParticipant,
+                        and_(
+                            ChallengeParticipant.challenge_id
+                            == ChallengeResponseFinalization.challenge_id,
+                            ChallengeParticipant.student_id
+                            == ChallengeResponseFinalization.student_id,
+                        ),
+                    )
+                    .where(
+                        ChallengeResponseFinalization.challenge_id == challenge.id,
+                        ChallengeResponseFinalization.lifecycle_policy_version
+                        == "participation-v1",
+                    )
+                )
+                question = session.scalar(
+                    select(Question).where(
+                        Question.id == challenge.question_id,
+                        Question.status.in_(("published", "archived")),
+                    )
+                )
+                explanation = (
+                    _normalize_published_explanation(question.explanation)
+                    if question is not None
+                    else None
+                )
+                valid = (
+                    valid
+                    and challenge.lifecycle_policy_version == "participation-v1"
+                    and challenge.status == "closed"
+                    and challenge.closed_at is not None
+                    and challenge.eligible_participant_count is not None
+                    and finalized_count == challenge.eligible_participant_count
+                    and evidence_exists is not None
+                    and payload.get("question_id") == str(challenge.question_id)
+                    and payload.get("provider_poll_association_id")
+                    == str(association.id)
+                    and event.provider_poll_association_id == association.id
+                    and explanation is not None
+                    and request.text == explanation
+                )
+        except (ValidationError, TypeError, ValueError):
+            # Malformed immutable intents are terminal and must not be sent.
+            event.delivery_status = "failed"
+            event.attempt_count += 1
+            event.claimed_at = None
+            event.last_error = MessagingErrorCode.INVALID_OUTBOX_PAYLOAD.value
+            session.commit()
+            return None
+        if not valid:
+            session.rollback()
+            return None
+
+        event.delivery_status = "processing"
+        event.attempt_count += 1
+        event.claimed_at = now
+        event.sent_at = None
+        session.commit()
+        return _ClaimedTelegramGroupMessage(
+            _ClaimedEvent(
+                event.id,
+                event.challenge_id,
+                event.event_type,
+                event.idempotency_key,
+                dict(event.payload),
+                publication.provider_reference,
+            ),
+            request,
+            TelegramDispatchContext(
+                challenge_id=challenge.id,
+                learning_group_id=group.id,
+                chat_id=reference.chat_id,
+                bot_id=reference.bot_id,
+            ),
+        )
 
 
 def _publication_candidates(
@@ -776,6 +1116,8 @@ def _apply_success_in_session(
     event.last_error = None
     if isinstance(result, PublishPollResult):
         event.provider_reference = result.poll_reference
+    elif isinstance(result, MessageResult):
+        event.provider_reference = result.message_reference
 
 
 def _record_ambiguous_publication(
@@ -794,6 +1136,50 @@ def _record_failure(
     event_id: UUID,
     error: MessagingProviderError,
 ) -> None:
+    with session_factory() as session:
+        identity = session.execute(
+            select(MessageOutbox.event_type, MessageOutbox.challenge_id).where(
+                MessageOutbox.id == event_id
+            )
+        ).one_or_none()
+        if identity is not None and identity.event_type in GROUP_MESSAGE_EVENT_TYPES:
+            challenge_id = identity.challenge_id
+            learning_group_id = session.scalar(
+                select(Challenge.learning_group_id).where(Challenge.id == challenge_id)
+            )
+            if learning_group_id is None:
+                session.rollback()
+                return
+            # Closure takes group -> challenge -> outbox locks. Retry decisions
+            # use group -> mapping -> challenge -> outbox, so closure cannot
+            # race a pending retry back into the queue.
+            group = group_repository.get_group(
+                session, learning_group_id, for_update=True
+            )
+            if group is None:
+                session.rollback()
+                return
+            telegram_group_repository.get_mapping(
+                session, learning_group_id, for_update=True
+            )
+            challenge = session.scalar(
+                select(Challenge).where(Challenge.id == challenge_id).with_for_update()
+            )
+            event = session.scalar(
+                select(MessageOutbox)
+                .where(
+                    MessageOutbox.id == event_id,
+                    MessageOutbox.delivery_status == "processing",
+                )
+                .with_for_update()
+            )
+            if event is None:
+                session.rollback()
+                return
+            _record_group_message_failure_in_session(session, event, challenge, error)
+            session.commit()
+            return
+
     with session_factory.begin() as session:
         event = session.scalar(
             select(MessageOutbox)
@@ -805,14 +1191,80 @@ def _record_failure(
         )
         if event is None:
             return
-        event.delivery_status = "pending" if error.retryable else "failed"
+        retryable = error.retryable
+        event.last_error = error.code.value
+        event.delivery_status = "pending" if retryable else "failed"
         event.claimed_at = None
         event.sent_at = None
-        event.last_error = error.code.value
-        if error.retryable:
+        if retryable:
             delay = (
                 error.retry_after_seconds
                 if error.retry_after_seconds is not None
                 else DEFAULT_RETRY_DELAY_SECONDS
             )
             event.available_at = datetime.now(UTC) + timedelta(seconds=delay)
+
+
+def _record_group_message_failure_in_session(
+    session: Session,
+    event: MessageOutbox,
+    challenge: Challenge | None,
+    error: MessagingProviderError,
+) -> None:
+    """Record bounded group retry under the lifecycle closure lock order."""
+    retryable = error.retryable
+    event.last_error = error.code.value
+    now = datetime.now(UTC)
+    if retryable and event.event_type == "participation_threshold_reached":
+        answered = session.scalar(
+            select(func.count(func.distinct(ChallengeResponseFinalization.student_id)))
+            .join(
+                ChallengeParticipant,
+                and_(
+                    ChallengeParticipant.challenge_id
+                    == ChallengeResponseFinalization.challenge_id,
+                    ChallengeParticipant.student_id
+                    == ChallengeResponseFinalization.student_id,
+                ),
+            )
+            .where(
+                ChallengeResponseFinalization.challenge_id == event.challenge_id,
+                ChallengeResponseFinalization.lifecycle_policy_version
+                == "participation-v1",
+                ChallengeResponseFinalization.outcome == "answered",
+            )
+        )
+        if challenge is None or challenge.status != "published":
+            retryable = False
+            event.last_error = "suppressed_after_challenge_close"
+        elif (
+            challenge.early_completion_required_count is not None
+            and (answered or 0) >= challenge.early_completion_required_count
+        ):
+            retryable = False
+            event.last_error = "suppressed_after_early_completion"
+        elif not _participation_encouragement_is_due(
+            challenge,
+            finalized_answered_count=answered or 0,
+            now=now,
+        ):
+            retryable = False
+            event.last_error = "suppressed_after_challenge_close"
+
+    if retryable and event.attempt_count >= GROUP_MESSAGE_MAX_ATTEMPTS:
+        retryable = False
+    if retryable:
+        delay = GROUP_MESSAGE_RETRY_DELAYS_SECONDS[
+            min(
+                event.attempt_count - 1,
+                len(GROUP_MESSAGE_RETRY_DELAYS_SECONDS) - 1,
+            )
+        ]
+        if error.retry_after_seconds is not None:
+            delay = max(delay, error.retry_after_seconds)
+        event.delivery_status = "pending"
+        event.available_at = now + timedelta(seconds=delay)
+    else:
+        event.delivery_status = "failed"
+    event.claimed_at = None
+    event.sent_at = None

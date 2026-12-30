@@ -14,7 +14,7 @@ from fastapi import HTTPException
 from pydantic import SecretStr
 from sqlalchemy import Engine, event, func, select, text
 from sqlalchemy.exc import DBAPIError
-from sqlalchemy.orm import Session, sessionmaker
+from sqlalchemy.orm import Session, sessionmaker, with_loader_criteria
 
 from app.core.config import Settings
 from app.modules.challenges.lifecycle_service import (
@@ -30,9 +30,14 @@ from app.modules.messaging.contracts import (
 )
 from app.modules.messaging.dispatcher import (
     _apply_success_in_session,
+    _claim_telegram_group_message,
+    _GroupMessageCandidate,
+    _record_failure,
     _record_success,
+    _run_provider,
     dispatch_telegram_outbox_events,
 )
+from app.modules.messaging.errors import MessagingProviderError
 from app.modules.messaging.finalization_service import finalize_due_response_evidence
 from app.modules.messaging.identity_models import (
     StudentExternalIdentity,
@@ -419,10 +424,19 @@ def _process(session: Session, inbox: MessagingInboundUpdate):
 class _InboundFlowTelegramTransport:
     """Synthetic Bot API responses for the DC-69 composite database flow."""
 
-    def __init__(self, bot_id: int = _BOT_ID) -> None:
+    def __init__(
+        self,
+        bot_id: int = _BOT_ID,
+        *,
+        on_send_message=None,
+        fail_send_message: bool = False,
+    ) -> None:
         self.bot_id = bot_id
         self.methods: list[str] = []
+        self.bodies: list[dict[str, object] | None] = []
         self.poll_id = f"dc69-{uuid4().hex}"
+        self.on_send_message = on_send_message
+        self.fail_send_message = fail_send_message
 
     def post_json(
         self,
@@ -436,6 +450,7 @@ class _InboundFlowTelegramTransport:
         assert follow_redirects is False
         method = url.rsplit("/", 1)[-1]
         self.methods.append(method)
+        self.bodies.append(json_body)
         if method == "getMe":
             result: dict[str, object] = {
                 "id": self.bot_id,
@@ -454,6 +469,21 @@ class _InboundFlowTelegramTransport:
                     ],
                 },
             }
+        elif method == "sendMessage" and json_body is not None:
+            if self.on_send_message is not None:
+                self.on_send_message()
+            if self.fail_send_message:
+                return TelegramHttpResponse(
+                    status_code=429,
+                    headers={"Content-Type": "application/json"},
+                    body=(
+                        b'{"ok":false,"error_code":429,"parameters":{"retry_after":30}}'
+                    ),
+                )
+            result = {
+                "message_id": 72,
+                "chat": {"id": json_body["chat_id"]},
+            }
         else:
             raise AssertionError("unexpected mocked Telegram method")
         return TelegramHttpResponse(
@@ -461,6 +491,34 @@ class _InboundFlowTelegramTransport:
             headers={"Content-Type": "application/json"},
             body=json.dumps({"ok": True, "result": result}).encode(),
         )
+
+
+def _claim_and_deliver_group_message(
+    sessions: sessionmaker[Session],
+    provider: TelegramMessagingProvider,
+    *,
+    event_id: UUID,
+    challenge_id: UUID,
+    learning_group_id: UUID,
+) -> bool:
+    claimed = _claim_telegram_group_message(
+        sessions,
+        _GroupMessageCandidate(event_id, challenge_id, learning_group_id),
+    )
+    if claimed is None:
+        return False
+    try:
+        result = _run_provider(
+            provider.send_group_message(
+                claimed.request,
+                dispatch_context=claimed.dispatch_context,
+            )
+        )
+    except MessagingProviderError as error:
+        _record_failure(sessions, claimed.event.id, error)
+    else:
+        _record_success(sessions, claimed.event.id, result)
+    return True
 
 
 def test_dc69_link_publication_and_response_flow_uses_mocked_transport(
@@ -1434,14 +1492,15 @@ def test_finalization_caps_revision_at_challenge_cutoff_and_records_unanswered(
 
 
 @pytest.mark.parametrize(
-    ("answered_count", "expected_event_count"),
-    ((2, 0), (3, 1), (4, 1)),
+    ("answered_count", "expected_event_count", "failure_mode"),
+    ((2, 0, None), (3, 1, None), (3, 1, "close_during_failure"), (4, 1, None)),
 )
 def test_dc79_encouragement_uses_frozen_threshold_and_only_finalized_answers(
     integration_session: Session,
     profile_identity: UUID,
     answered_count: int,
     expected_event_count: int,
+    failure_mode: str | None,
 ) -> None:
     from app.modules.messaging.finalization_service import (
         PARTICIPATION_ENCOURAGEMENT_EVENT,
@@ -1464,6 +1523,19 @@ def test_dc79_encouragement_uses_frozen_threshold_and_only_finalized_answers(
         participation_evaluation_delay_minutes=60,
     )
     assert identity is not None
+    initial_mapping = integration_session.scalar(
+        select(TelegramGroupMapping).where(
+            TelegramGroupMapping.learning_group_id == challenge.learning_group_id
+        )
+    )
+    initial_association = integration_session.scalar(
+        select(ProviderPollAssociation).where(
+            ProviderPollAssociation.challenge_id == challenge.id
+        )
+    )
+    assert initial_mapping is not None and initial_association is not None
+    initial_mapping.telegram_chat_id = int(initial_association.provider_chat_id)
+    integration_session.flush()
     assert _process(integration_session, inbox).disposition == "accepted"
     participants = integration_session.scalars(
         select(ChallengeParticipant.student_id)
@@ -1506,6 +1578,7 @@ def test_dc79_encouragement_uses_frozen_threshold_and_only_finalized_answers(
         )
     ).all()
     assert len(events) == expected_event_count
+    intent_count = expected_event_count
     if events:
         event_row = events[0]
         assert event_row.delivery_status == "pending"
@@ -1519,12 +1592,116 @@ def test_dc79_encouragement_uses_frozen_threshold_and_only_finalized_answers(
         assert not {"answers", "explanation", "correct", "student_id"}.intersection(
             event_row.payload
         )
-    assert (
+    else:
+        key = f"participation-threshold-reached:{challenge.id}"
+        integration_session.add(
+            MessageOutbox(
+                challenge_id=challenge.id,
+                event_type=PARTICIPATION_ENCOURAGEMENT_EVENT,
+                idempotency_key=key,
+                payload={
+                    "challenge_id": str(challenge.id),
+                    "learning_group_id": str(challenge.learning_group_id),
+                    "text": "Great participation in today's challenge! Keep it up.",
+                    "idempotency_key": key,
+                },
+            )
+        )
+        integration_session.flush()
+        intent_count = 1
+        event_row = integration_session.scalar(
+            select(MessageOutbox).where(
+                MessageOutbox.challenge_id == challenge.id,
+                MessageOutbox.event_type == PARTICIPATION_ENCOURAGEMENT_EVENT,
+            )
+        )
+        assert event_row is not None
+
+    def close_challenge_during_send() -> None:
+        with sessions.begin() as session:
+            locked_challenge = session.scalar(
+                select(Challenge).where(Challenge.id == challenge.id).with_for_update()
+            )
+            assert locked_challenge is not None
+            assert close_published_challenge_in_session(
+                session,
+                locked_challenge,
+                closed_at=session.scalar(select(func.clock_timestamp())),
+            )
+
+    transport = _InboundFlowTelegramTransport(
+        bot_id=bot_id,
+        on_send_message=(
+            close_challenge_during_send
+            if failure_mode == "close_during_failure"
+            else None
+        ),
+        fail_send_message=failure_mode == "close_during_failure",
+    )
+    telegram_settings = Settings(
+        _env_file=None,
+        telegram_enabled=True,
+        telegram_bot_token=f"{bot_id}:abcdefghijklmnopqrstuvwxyzABCDEFGH",
+    )
+    provider = TelegramMessagingProvider(
+        telegram_settings,
+        sessions,
+        TelegramBotClient(telegram_settings, transport),
+    )
+    claimed = _claim_and_deliver_group_message(
+        sessions,
+        provider,
+        event_id=event_row.id,
+        challenge_id=challenge.id,
+        learning_group_id=challenge.learning_group_id,
+    )
+    if failure_mode == "close_during_failure":
+        assert claimed is True
+        integration_session.expire(event_row)
+        assert event_row.delivery_status == "failed"
+        assert event_row.attempt_count == 1
+        assert event_row.last_error == "suppressed_after_challenge_close"
+        assert event_row.claimed_at is None
+        assert transport.methods == ["getMe", "sendMessage"]
+    elif expected_event_count:
+        assert claimed is True
+        integration_session.expire(event_row)
+        assert event_row.delivery_status == "sent", (
+            event_row.delivery_status,
+            event_row.attempt_count,
+            event_row.last_error,
+            transport.methods,
+        )
+        assert event_row.attempt_count == 1
+        assert event_row.provider_reference.startswith("telegram-message:v1:")
+        assert transport.methods == ["getMe", "sendMessage"]
+        assert transport.bodies[-1] == {
+            "chat_id": int(
+                integration_session.scalar(
+                    select(ProviderPollAssociation.provider_chat_id).where(
+                        ProviderPollAssociation.challenge_id == challenge.id
+                    )
+                )
+            ),
+            "text": "Great participation in today's challenge! Keep it up.",
+        }
+    else:
+        assert claimed is False
+        integration_session.expire(event_row)
+        assert event_row.delivery_status == "pending"
+        assert event_row.attempt_count == 0
+        assert transport.methods == []
+    if failure_mode is None:
+        assert (
+            finalize_due_response_evidence(
+                sessions, provider_account_id=inbox.provider_account_id
+            )
+            == 0
+        )
+    else:
         finalize_due_response_evidence(
             sessions, provider_account_id=inbox.provider_account_id
         )
-        == 0
-    )
     assert (
         integration_session.scalar(
             select(func.count())
@@ -1534,7 +1711,7 @@ def test_dc79_encouragement_uses_frozen_threshold_and_only_finalized_answers(
                 MessageOutbox.event_type == PARTICIPATION_ENCOURAGEMENT_EVENT,
             )
         )
-        == expected_event_count
+        == intent_count
     )
 
 
@@ -3704,8 +3881,27 @@ def test_expired_poll_closure_stages_only_original_poll_close_intent(
         poll_duration_minutes=30,
         publication_at=datetime.now().astimezone() - timedelta(hours=2),
     )
+
+    class ChallengeScopedSession(Session):
+        pass
+
+    scoped_challenge_id = challenge.id
+
+    @event.listens_for(ChallengeScopedSession, "do_orm_execute")
+    def scope_due_closure(execute_state) -> None:
+        if execute_state.is_select:
+            execute_state.statement = execute_state.statement.options(
+                with_loader_criteria(
+                    Challenge,
+                    lambda row: row.id == scoped_challenge_id,
+                    include_aliases=True,
+                )
+            )
+
     savepoint_sessions = sessionmaker(
-        bind=integration_session.connection(), join_transaction_mode="create_savepoint"
+        bind=integration_session.connection(),
+        class_=ChallengeScopedSession,
+        join_transaction_mode="create_savepoint",
     )
 
     assert close_due_participation_challenges(savepoint_sessions) == 1
@@ -3839,11 +4035,15 @@ def _final_group_explanation_count(session: Session, challenge_id: UUID) -> int:
     )
 
 
-@pytest.mark.parametrize("encouragement_status", ("pending", "sent"))
+@pytest.mark.parametrize(
+    ("encouragement_status", "fail_delivery"),
+    (("pending", False), ("sent", False), ("sent", True)),
+)
 def test_database_closure_arrives_last_and_explanation_ignores_other_outcomes(
     integration_session: Session,
     profile_identity: UUID,
     encouragement_status: str,
+    fail_delivery: bool,
 ) -> None:
     from app.modules.challenges.lifecycle_service import (
         close_published_challenge_in_session,
@@ -3865,6 +4065,14 @@ def test_database_closure_arrives_last_and_explanation_ignores_other_outcomes(
         )
     )
     assert association is not None
+    mapping = integration_session.scalar(
+        select(TelegramGroupMapping).where(
+            TelegramGroupMapping.learning_group_id == challenge.learning_group_id
+        )
+    )
+    assert mapping is not None
+    mapping.telegram_chat_id = int(association.provider_chat_id)
+    integration_session.flush()
     _add_all_unanswered_finalizations(integration_session, challenge)
     encouragement_key = f"participation-threshold-reached:{challenge.id}"
     integration_session.add(
@@ -3934,6 +4142,54 @@ def test_database_closure_arrives_last_and_explanation_ignores_other_outcomes(
     )
     assert _final_group_explanation_count(integration_session, challenge.id) == 1
 
+    if fail_delivery:
+        final_event.attempt_count = 4
+        integration_session.flush()
+    transport = _InboundFlowTelegramTransport(fail_send_message=fail_delivery)
+    telegram_settings = Settings(
+        _env_file=None,
+        telegram_enabled=True,
+        telegram_bot_token=(
+            f"{association.provider_account_id}:abcdefghijklmnopqrstuvwxyzABCDEFGH"
+        ),
+    )
+    provider = TelegramMessagingProvider(
+        telegram_settings,
+        sessions,
+        TelegramBotClient(telegram_settings, transport),
+    )
+    assert final_event is not None
+    assert _claim_and_deliver_group_message(
+        sessions,
+        provider,
+        event_id=final_event.id,
+        challenge_id=challenge.id,
+        learning_group_id=challenge.learning_group_id,
+    )
+    final_event = integration_session.scalar(
+        select(MessageOutbox).where(
+            MessageOutbox.challenge_id == challenge.id,
+            MessageOutbox.event_type == "final_group_explanation",
+        )
+    )
+    assert final_event is not None
+    integration_session.expire(final_event)
+    assert final_event.delivery_status == ("failed" if fail_delivery else "sent"), (
+        final_event.delivery_status,
+        final_event.attempt_count,
+        final_event.last_error,
+        transport.methods,
+    )
+    assert final_event.attempt_count == (5 if fail_delivery else 1)
+    assert final_event.last_error == ("rate_limited" if fail_delivery else None)
+    if not fail_delivery:
+        assert final_event.provider_reference.startswith("telegram-message:v1:")
+    assert transport.methods == ["getMe", "sendMessage"]
+    assert transport.bodies[-1] == {
+        "chat_id": int(association.provider_chat_id),
+        "text": "Published explanation.",
+    }
+
 
 def test_complete_finalization_arrives_last_after_database_and_provider_closure(
     integration_session: Session,
@@ -3959,6 +4215,14 @@ def test_complete_finalization_arrives_last_after_database_and_provider_closure(
         )
     )
     assert association is not None
+    mapping = integration_session.scalar(
+        select(TelegramGroupMapping).where(
+            TelegramGroupMapping.learning_group_id == challenge.learning_group_id
+        )
+    )
+    assert mapping is not None
+    mapping.telegram_chat_id = int(association.provider_chat_id)
+    integration_session.flush()
     now = integration_session.scalar(select(func.clock_timestamp()))
     assert close_published_challenge_in_session(
         integration_session, challenge, closed_at=now
@@ -3978,6 +4242,48 @@ def test_complete_finalization_arrives_last_after_database_and_provider_closure(
     assert stage_final_group_explanation_if_ready(integration_session, challenge)
     assert not stage_final_group_explanation_if_ready(integration_session, challenge)
     assert _final_group_explanation_count(integration_session, challenge.id) == 1
+
+    transport = _InboundFlowTelegramTransport()
+    telegram_settings = Settings(
+        _env_file=None,
+        telegram_enabled=True,
+        telegram_bot_token=(
+            f"{association.provider_account_id}:abcdefghijklmnopqrstuvwxyzABCDEFGH"
+        ),
+    )
+    provider = TelegramMessagingProvider(
+        telegram_settings,
+        sessions,
+        TelegramBotClient(telegram_settings, transport),
+    )
+    final_event = integration_session.scalar(
+        select(MessageOutbox).where(
+            MessageOutbox.challenge_id == challenge.id,
+            MessageOutbox.event_type == "final_group_explanation",
+        )
+    )
+    assert final_event is not None
+    assert _claim_and_deliver_group_message(
+        sessions,
+        provider,
+        event_id=final_event.id,
+        challenge_id=challenge.id,
+        learning_group_id=challenge.learning_group_id,
+    )
+    final_event = integration_session.scalar(
+        select(MessageOutbox).where(
+            MessageOutbox.challenge_id == challenge.id,
+            MessageOutbox.event_type == "final_group_explanation",
+        )
+    )
+    assert final_event is not None
+    integration_session.expire(final_event)
+    assert final_event.delivery_status == "sent"
+    assert transport.methods == ["getMe", "sendMessage"]
+    assert transport.bodies[-1] == {
+        "chat_id": int(association.provider_chat_id),
+        "text": "Published explanation.",
+    }
 
 
 def test_provider_closure_confirmation_arrives_last_after_database_and_finalization(
@@ -4004,6 +4310,14 @@ def test_provider_closure_confirmation_arrives_last_after_database_and_finalizat
         )
     )
     assert association is not None
+    mapping = integration_session.scalar(
+        select(TelegramGroupMapping).where(
+            TelegramGroupMapping.learning_group_id == challenge.learning_group_id
+        )
+    )
+    assert mapping is not None
+    mapping.telegram_chat_id = int(association.provider_chat_id)
+    integration_session.flush()
     _add_all_unanswered_finalizations(integration_session, challenge)
     now = integration_session.scalar(select(func.clock_timestamp()))
     assert close_published_challenge_in_session(
@@ -4021,6 +4335,41 @@ def test_provider_closure_confirmation_arrives_last_after_database_and_finalizat
         sessions, claim, provider_account_id=association.provider_account_id
     )
     assert _final_group_explanation_count(integration_session, challenge.id) == 1
+
+    final_event = integration_session.scalar(
+        select(MessageOutbox).where(
+            MessageOutbox.challenge_id == challenge.id,
+            MessageOutbox.event_type == "final_group_explanation",
+        )
+    )
+    assert final_event is not None
+    transport = _InboundFlowTelegramTransport()
+    telegram_settings = Settings(
+        _env_file=None,
+        telegram_enabled=True,
+        telegram_bot_token=(
+            f"{association.provider_account_id}:abcdefghijklmnopqrstuvwxyzABCDEFGH"
+        ),
+    )
+    provider = TelegramMessagingProvider(
+        telegram_settings,
+        sessions,
+        TelegramBotClient(telegram_settings, transport),
+    )
+    assert _claim_and_deliver_group_message(
+        sessions,
+        provider,
+        event_id=final_event.id,
+        challenge_id=challenge.id,
+        learning_group_id=challenge.learning_group_id,
+    )
+    integration_session.expire(final_event)
+    assert final_event.delivery_status == "sent"
+    assert transport.methods == ["getMe", "sendMessage"]
+    assert transport.bodies[-1] == {
+        "chat_id": int(association.provider_chat_id),
+        "text": "Published explanation.",
+    }
 
 
 def test_concurrent_poll_closure_processing_stages_one_explanation(

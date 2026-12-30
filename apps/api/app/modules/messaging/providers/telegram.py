@@ -36,6 +36,7 @@ class TelegramDispatchContext:
     challenge_id: UUID
     learning_group_id: UUID
     chat_id: int
+    bot_id: int | None = None
 
 
 @dataclass(frozen=True)
@@ -156,6 +157,10 @@ class TelegramMessagingProvider:
             request.challenge_id,
             dispatch_context,
         )
+        if dispatch_context is not None and dispatch_context.bot_id is not None:
+            bot = await asyncio.to_thread(self._client.verify_connectivity)
+            if bot.bot_id != dispatch_context.bot_id:
+                raise MessagingProviderError(MessagingErrorCode.CONFIGURATION_ERROR)
         if len(request.text) > 4096:
             raise MessagingProviderError(MessagingErrorCode.PERMANENT_FAILURE)
         sent = await asyncio.to_thread(self._client.send_message, chat_id, request.text)

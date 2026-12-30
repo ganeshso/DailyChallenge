@@ -306,7 +306,11 @@ def test_concurrent_dispatchers_cannot_claim_one_event_twice(
     migrated_integration_engine: Engine,
 ) -> None:
     challenge_id, _publication_id = _create_dispatch_rows(migrated_integration_engine)
-    sessions = sessionmaker(migrated_integration_engine, expire_on_commit=False)
+    sessions = challenge_scoped_sessionmaker(
+        migrated_integration_engine,
+        challenge_id,
+        expire_on_commit=False,
+    )
     delegate = FakeMessagingProvider()
     entered_provider = Event()
     release_provider = Event()
@@ -565,7 +569,8 @@ def test_telegram_rate_limit_is_scheduled_and_ambiguous_publication_is_not_retri
         assert limited.attempt_count == 1
         assert limited.delivery_status == "pending"
         assert limited.last_error == "temporary_failure"
-        assert limited.available_at >= datetime.now(UTC) + timedelta(seconds=29)
+        temporary_failure_at = transport.failure_times["getMe"][0]
+        assert limited.available_at >= temporary_failure_at + timedelta(seconds=30)
 
         _make_due(migrated_integration_engine, publication_id)
         assert dispatch_outbox_events(sessions, provider) >= 1
@@ -573,7 +578,8 @@ def test_telegram_rate_limit_is_scheduled_and_ambiguous_publication_is_not_retri
         assert limited.attempt_count == 2
         assert limited.delivery_status == "pending"
         assert limited.last_error == "rate_limited"
-        assert limited.available_at >= datetime.now(UTC) + timedelta(seconds=44)
+        rate_limit_at = transport.failure_times["sendPoll"][0]
+        assert limited.available_at >= rate_limit_at + timedelta(seconds=45)
 
         _make_due(migrated_integration_engine, publication_id)
         transport.failures["sendPoll"] = [OSError("simulated uncertain delivery")]
@@ -1144,6 +1150,7 @@ def _prepare_telegram_fixture(
 class _MockTelegramTransport:
     def __init__(self, *, failures=None, on_send_poll=None) -> None:
         self.failures = failures or {}
+        self.failure_times: dict[str, list[datetime]] = {}
         self.on_send_poll = on_send_poll
         self.calls: list[tuple[str, dict[str, object]]] = []
         self._polls: dict[tuple[int, int], str] = {}
@@ -1169,6 +1176,7 @@ class _MockTelegramTransport:
             failure = pending_failures.pop(0)
             if isinstance(failure, Exception):
                 raise failure
+            self.failure_times.setdefault(method, []).append(datetime.now(UTC))
             return failure
         if method == "getMe":
             response_body = {

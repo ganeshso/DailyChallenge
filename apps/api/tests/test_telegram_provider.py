@@ -354,3 +354,33 @@ def test_group_message_uses_approved_mapping_and_private_message_is_unavailable(
         )
     assert caught.value.code is MessagingErrorCode.CONFIGURATION_ERROR
     assert len(client.calls) == call_count
+
+
+def test_group_message_context_verifies_captured_bot_before_sending() -> None:
+    client = _Client()
+    provider = _provider(client)
+    request = GroupMessageRequest(
+        challenge_id=uuid4(),
+        learning_group_id=uuid4(),
+        text="Approved explanation.",
+        idempotency_key="final-group-explanation:test",
+    )
+    context = TelegramDispatchContext(
+        request.challenge_id, request.learning_group_id, -10055, client.bot_id
+    )
+
+    result = asyncio.run(provider.send_group_message(request, dispatch_context=context))
+
+    assert result.message_reference == "telegram-message:v1:-10055:72"
+    assert client.calls == [
+        ("configured",),
+        ("getMe",),
+        ("sendMessage", -10055, "Approved explanation."),
+    ]
+
+    client.calls.clear()
+    client.bot_id += 1
+    with pytest.raises(MessagingProviderError) as caught:
+        asyncio.run(provider.send_group_message(request, dispatch_context=context))
+    assert caught.value.code is MessagingErrorCode.CONFIGURATION_ERROR
+    assert client.calls == [("configured",), ("getMe",)]
