@@ -307,7 +307,6 @@ def _claim_telegram_group_message(
     session_factory: sessionmaker[Session], candidate: _GroupMessageCandidate
 ) -> _ClaimedTelegramGroupMessage | None:
     """Revalidate intent, lifecycle and original destination before claim commit."""
-    now = datetime.now(UTC)
     with session_factory() as session:
         group = group_repository.get_group(
             session, candidate.learning_group_id, for_update=True
@@ -334,6 +333,9 @@ def _claim_telegram_group_message(
         if event is None or challenge is None or group is None:
             session.rollback()
             return None
+        # Account for time spent waiting on the group, mapping, challenge, and
+        # outbox locks before evaluating the frozen lifecycle deadline.
+        now = datetime.now(UTC)
         if (
             group.status != "active"
             or mapping is None
@@ -374,7 +376,7 @@ def _claim_telegram_group_message(
             reference = validate_poll_reference(
                 publication.provider_reference, challenge.id
             )
-        except MessagingProviderError:
+        except (MessagingProviderError, ValidationError, TypeError, ValueError):
             session.rollback()
             return None
         if (
@@ -1134,6 +1136,50 @@ def _record_failure(
     event_id: UUID,
     error: MessagingProviderError,
 ) -> None:
+    with session_factory() as session:
+        identity = session.execute(
+            select(MessageOutbox.event_type, MessageOutbox.challenge_id).where(
+                MessageOutbox.id == event_id
+            )
+        ).one_or_none()
+        if identity is not None and identity.event_type in GROUP_MESSAGE_EVENT_TYPES:
+            challenge_id = identity.challenge_id
+            learning_group_id = session.scalar(
+                select(Challenge.learning_group_id).where(Challenge.id == challenge_id)
+            )
+            if learning_group_id is None:
+                session.rollback()
+                return
+            # Closure takes group -> challenge -> outbox locks. Retry decisions
+            # use group -> mapping -> challenge -> outbox, so closure cannot
+            # race a pending retry back into the queue.
+            group = group_repository.get_group(
+                session, learning_group_id, for_update=True
+            )
+            if group is None:
+                session.rollback()
+                return
+            telegram_group_repository.get_mapping(
+                session, learning_group_id, for_update=True
+            )
+            challenge = session.scalar(
+                select(Challenge).where(Challenge.id == challenge_id).with_for_update()
+            )
+            event = session.scalar(
+                select(MessageOutbox)
+                .where(
+                    MessageOutbox.id == event_id,
+                    MessageOutbox.delivery_status == "processing",
+                )
+                .with_for_update()
+            )
+            if event is None:
+                session.rollback()
+                return
+            _record_group_message_failure_in_session(session, event, challenge, error)
+            session.commit()
+            return
+
     with session_factory.begin() as session:
         event = session.scalar(
             select(MessageOutbox)
@@ -1145,64 +1191,80 @@ def _record_failure(
         )
         if event is None:
             return
-        is_group_message = event.event_type in GROUP_MESSAGE_EVENT_TYPES
         retryable = error.retryable
-        delay = DEFAULT_RETRY_DELAY_SECONDS
-        if is_group_message and retryable:
-            challenge = session.scalar(
-                select(Challenge).where(Challenge.id == event.challenge_id)
-            )
-            if event.event_type == "participation_threshold_reached":
-                answered = session.scalar(
-                    select(
-                        func.count(
-                            func.distinct(ChallengeResponseFinalization.student_id)
-                        )
-                    ).where(
-                        ChallengeResponseFinalization.challenge_id
-                        == event.challenge_id,
-                        ChallengeResponseFinalization.lifecycle_policy_version
-                        == "participation-v1",
-                        ChallengeResponseFinalization.outcome == "answered",
-                    )
-                )
-                if challenge is None or challenge.status != "published":
-                    retryable = False
-                    event.last_error = "suppressed_after_challenge_close"
-                elif (
-                    challenge.early_completion_required_count is not None
-                    and (answered or 0) >= challenge.early_completion_required_count
-                ):
-                    retryable = False
-                    event.last_error = "suppressed_after_early_completion"
-                elif not _participation_encouragement_is_due(
-                    challenge,
-                    finalized_answered_count=answered or 0,
-                    now=datetime.now(UTC),
-                ):
-                    retryable = False
-                    event.last_error = "suppressed_after_challenge_close"
-            if retryable and event.attempt_count >= GROUP_MESSAGE_MAX_ATTEMPTS:
-                retryable = False
-            if retryable:
-                delay = GROUP_MESSAGE_RETRY_DELAYS_SECONDS[
-                    min(
-                        event.attempt_count - 1,
-                        len(GROUP_MESSAGE_RETRY_DELAYS_SECONDS) - 1,
-                    )
-                ]
-                if error.retry_after_seconds is not None:
-                    delay = max(delay, error.retry_after_seconds)
-        if not (is_group_message and error.retryable and not retryable):
-            event.last_error = error.code.value
+        event.last_error = error.code.value
         event.delivery_status = "pending" if retryable else "failed"
         event.claimed_at = None
         event.sent_at = None
         if retryable:
-            if not is_group_message:
-                delay = (
-                    error.retry_after_seconds
-                    if error.retry_after_seconds is not None
-                    else DEFAULT_RETRY_DELAY_SECONDS
-                )
+            delay = (
+                error.retry_after_seconds
+                if error.retry_after_seconds is not None
+                else DEFAULT_RETRY_DELAY_SECONDS
+            )
             event.available_at = datetime.now(UTC) + timedelta(seconds=delay)
+
+
+def _record_group_message_failure_in_session(
+    session: Session,
+    event: MessageOutbox,
+    challenge: Challenge | None,
+    error: MessagingProviderError,
+) -> None:
+    """Record bounded group retry under the lifecycle closure lock order."""
+    retryable = error.retryable
+    event.last_error = error.code.value
+    now = datetime.now(UTC)
+    if retryable and event.event_type == "participation_threshold_reached":
+        answered = session.scalar(
+            select(func.count(func.distinct(ChallengeResponseFinalization.student_id)))
+            .join(
+                ChallengeParticipant,
+                and_(
+                    ChallengeParticipant.challenge_id
+                    == ChallengeResponseFinalization.challenge_id,
+                    ChallengeParticipant.student_id
+                    == ChallengeResponseFinalization.student_id,
+                ),
+            )
+            .where(
+                ChallengeResponseFinalization.challenge_id == event.challenge_id,
+                ChallengeResponseFinalization.lifecycle_policy_version
+                == "participation-v1",
+                ChallengeResponseFinalization.outcome == "answered",
+            )
+        )
+        if challenge is None or challenge.status != "published":
+            retryable = False
+            event.last_error = "suppressed_after_challenge_close"
+        elif (
+            challenge.early_completion_required_count is not None
+            and (answered or 0) >= challenge.early_completion_required_count
+        ):
+            retryable = False
+            event.last_error = "suppressed_after_early_completion"
+        elif not _participation_encouragement_is_due(
+            challenge,
+            finalized_answered_count=answered or 0,
+            now=now,
+        ):
+            retryable = False
+            event.last_error = "suppressed_after_challenge_close"
+
+    if retryable and event.attempt_count >= GROUP_MESSAGE_MAX_ATTEMPTS:
+        retryable = False
+    if retryable:
+        delay = GROUP_MESSAGE_RETRY_DELAYS_SECONDS[
+            min(
+                event.attempt_count - 1,
+                len(GROUP_MESSAGE_RETRY_DELAYS_SECONDS) - 1,
+            )
+        ]
+        if error.retry_after_seconds is not None:
+            delay = max(delay, error.retry_after_seconds)
+        event.delivery_status = "pending"
+        event.available_at = now + timedelta(seconds=delay)
+    else:
+        event.delivery_status = "failed"
+    event.claimed_at = None
+    event.sent_at = None
