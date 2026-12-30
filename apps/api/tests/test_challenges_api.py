@@ -206,6 +206,14 @@ def test_publication_atomically_stages_snapshot_and_outbox_event(
     )
     database = Mock()
     database.scalar.return_value = None
+    monkeypatch.setattr(
+        services,
+        "_lock_publication_authorizations",
+        lambda _session, profile_ids: {
+            profile_id: ("active", frozenset({ApplicationRole.ADMIN}))
+            for profile_id in profile_ids
+        },
+    )
     monkeypatch.setattr(repository, "get_challenge", lambda *args, **kwargs: challenge)
     monkeypatch.setattr(
         services, "_require_active_group", lambda *args, **kwargs: group
@@ -281,6 +289,14 @@ def test_publication_rejects_empty_eligibility_before_mutating_challenge(
     )
     database = Mock()
     database.scalar.return_value = None
+    monkeypatch.setattr(
+        services,
+        "_lock_publication_authorizations",
+        lambda _session, profile_ids: {
+            profile_id: ("active", frozenset({ApplicationRole.ADMIN}))
+            for profile_id in profile_ids
+        },
+    )
     monkeypatch.setattr(repository, "get_challenge", lambda *args, **kwargs: challenge)
     monkeypatch.setattr(
         services, "_require_active_group", lambda *args, **kwargs: group

@@ -2593,6 +2593,17 @@ def test_publication_finalization_and_mapping_change_resolve_original_poll(
 def test_missing_association_is_quarantined_with_receipt_retained(
     integration_session: Session, profile_identity: UUID
 ) -> None:
+    # Legacy synthetic publication claims can remain committed in the guarded DB.
+    # Hide those fixtures only inside this rollback-only test transaction so this
+    # missing-association case is not mistaken for an in-flight publication.
+    integration_session.execute(
+        text(
+            "UPDATE message_outbox SET delivery_status='pending', claimed_at=NULL "
+            "WHERE event_type='challenge_published' "
+            "AND delivery_status='processing' "
+            "AND idempotency_key LIKE 'challenge-published:%'"
+        )
+    )
     _, _, inbox, _, _ = _make_scenario(
         integration_session, profile_identity, with_association=False
     )

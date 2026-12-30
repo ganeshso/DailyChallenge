@@ -3,7 +3,7 @@
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
 from json import dumps
-from threading import Barrier, Event
+from threading import Barrier, Event, get_ident
 from uuid import UUID, uuid4
 
 import pytest
@@ -89,9 +89,8 @@ def _draft_challenge(session: Session, owner: UUID) -> UUID:
             "INSERT INTO challenges(learning_group_id,question_id,"
             "created_by_user_profile_id,challenge_date,time_zone,closes_at) "
             "SELECT :group,:question,:creator,"
-            "(now() AT TIME ZONE 'Asia/Kolkata')::date,'Asia/Kolkata',"
-            "(((now() AT TIME ZONE 'Asia/Kolkata')::date)::timestamp "
-            "+ time '23:00') AT TIME ZONE 'Asia/Kolkata' "
+            "(now() AT TIME ZONE 'Asia/Kolkata')::date,'UTC',"
+            "((now() AT TIME ZONE 'UTC')::date + time '23:59') AT TIME ZONE 'UTC' "
             "RETURNING id"
         ),
         {"group": group_id, "question": question_id, "creator": owner},
@@ -284,6 +283,76 @@ def test_concurrent_manual_and_scheduled_publication_stage_once(
             )
         assert scheduled_result.published in {0, 1}
     finally:
+        _cleanup_committed_schedule_fixture(
+            migrated_integration_engine, identity, challenge_id
+        )
+
+
+def test_publication_authorization_locks_precede_domain_locks_consistently(
+    migrated_integration_engine: Engine,
+    integration_lock,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    identity, challenge_id = _create_committed_schedule_fixture(
+        migrated_integration_engine
+    )
+    monkeypatch.setattr(scheduling, "_verify_destination", lambda *args: None)
+    current = ActiveUserProfile(
+        profile=UserProfile(
+            id=identity, display_name="DC-86 lock order", account_status="active"
+        ),
+        roles=frozenset({ApplicationRole.ADMIN}),
+    )
+    scheduled_authorization_locked = Event()
+    release_scheduled = Event()
+    manual_authorization_attempted = Event()
+    manual_group_locked = Event()
+    manual_thread_id: int | None = None
+    original_lock_authorizations = services._lock_publication_authorizations
+    original_get_group = services.repository.get_group
+
+    def observe_authorization_lock(session: Session, profile_ids: list[UUID]):
+        nonlocal manual_thread_id
+        if get_ident() == manual_thread_id:
+            manual_authorization_attempted.set()
+        result = original_lock_authorizations(session, profile_ids)
+        if get_ident() != manual_thread_id:
+            scheduled_authorization_locked.set()
+            assert release_scheduled.wait(timeout=10)
+        return result
+
+    def observe_group_lock(session: Session, group_id: UUID, *, for_update=False):
+        if for_update and get_ident() == manual_thread_id:
+            manual_group_locked.set()
+        return original_get_group(session, group_id, for_update=for_update)
+
+    monkeypatch.setattr(
+        services, "_lock_publication_authorizations", observe_authorization_lock
+    )
+    monkeypatch.setattr(services.repository, "get_group", observe_group_lock)
+
+    def scheduled_publish() -> object:
+        with Session(migrated_integration_engine) as session:
+            return scheduling.publish_due_schedules(session)
+
+    def manual_publish() -> object:
+        nonlocal manual_thread_id
+        manual_thread_id = get_ident()
+        with Session(migrated_integration_engine) as session:
+            return services.publish_challenge(session, current, challenge_id)
+
+    try:
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            scheduled = executor.submit(scheduled_publish)
+            assert scheduled_authorization_locked.wait(timeout=10)
+            manual = executor.submit(manual_publish)
+            assert manual_authorization_attempted.wait(timeout=5)
+            assert not manual_group_locked.wait(timeout=0.25)
+            release_scheduled.set()
+            assert scheduled.result(timeout=15).published == 1
+            assert manual.result(timeout=15).status == "published"
+    finally:
+        release_scheduled.set()
         _cleanup_committed_schedule_fixture(
             migrated_integration_engine, identity, challenge_id
         )

@@ -203,6 +203,14 @@ def test_scheduled_publication_consumes_schedule_with_existing_atomic_stages(
     session = Mock()
     session.scalar.return_value = schedule
     monkeypatch.setattr(
+        challenge_services,
+        "_lock_publication_authorizations",
+        lambda _session, profile_ids: {
+            profile_id: ("active", frozenset({ApplicationRole.ADMIN}))
+            for profile_id in profile_ids
+        },
+    )
+    monkeypatch.setattr(
         challenge_services.repository,
         "get_challenge",
         lambda *args, **kwargs: challenge,
@@ -271,6 +279,14 @@ def test_scheduled_publication_rejects_stale_schedule_without_commit(
     session = Mock()
     session.scalar.return_value = schedule
     monkeypatch.setattr(
+        challenge_services,
+        "_lock_publication_authorizations",
+        lambda _session, profile_ids: {
+            profile_id: ("active", frozenset({ApplicationRole.ADMIN}))
+            for profile_id in profile_ids
+        },
+    )
+    monkeypatch.setattr(
         challenge_services.repository,
         "get_challenge",
         lambda *args, **kwargs: challenge,
@@ -328,6 +344,14 @@ def test_scheduled_publication_rejects_missing_revoked_or_stale_grant(
     )
     session = Mock()
     session.scalar.return_value = schedule
+    monkeypatch.setattr(
+        challenge_services,
+        "_lock_publication_authorizations",
+        lambda _session, profile_ids: {
+            profile_id: ("active", frozenset({ApplicationRole.ADMIN}))
+            for profile_id in profile_ids
+        },
+    )
     monkeypatch.setattr(
         challenge_services.repository,
         "get_challenge",

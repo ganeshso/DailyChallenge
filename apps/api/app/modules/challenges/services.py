@@ -318,12 +318,34 @@ def _publish_challenge(
         source_group_id = snapshot.learning_group_id
         source_question_id = snapshot.question_id
         source_status = snapshot.status
+        schedule_hint = session.scalar(
+            select(ChallengePublicationSchedule)
+            .where(ChallengePublicationSchedule.challenge_id == challenge_id)
+            .execution_options(populate_existing=True)
+        )
+        authorization_ids = []
+        if current is not None:
+            authorization_ids.append(current.profile.id)
+        elif automation_profile_id is not None:
+            authorization_ids.append(automation_profile_id)
+        if schedule_hint is not None:
+            authorization_ids.extend(
+                profile_id
+                for profile_id in (
+                    schedule_hint.approved_by_user_profile_id,
+                    schedule_hint.automation_authorized_by_user_profile_id,
+                )
+                if profile_id is not None
+            )
+        authorizations = _lock_publication_authorizations(session, authorization_ids)
         if source_status == "published":
             group = repository.get_group(session, source_group_id, for_update=True)
             if current is not None:
-                _require_group_access(current, group)
+                _require_fresh_group_access(current.profile.id, authorizations, group)
             elif automation_profile_id is not None:
-                _require_automation_group_access(session, automation_profile_id, group)
+                _require_automation_group_access(
+                    automation_profile_id, authorizations, group
+                )
             challenge = repository.get_challenge(session, challenge_id, for_update=True)
             if challenge is None:
                 raise _not_found()
@@ -345,6 +367,7 @@ def _publish_challenge(
             question_id=source_question_id,
             automation_profile_id=automation_profile_id,
             expected_mapping=expected_mapping,
+            authorizations=authorizations,
         )
         if (
             context.challenge_group_id != source_group_id
@@ -413,11 +436,18 @@ def _publish_challenge(
                 raise HTTPException(
                     409, "Publication schedule crossed its local-date boundary."
                 )
+            if schedule_hint is None or (
+                schedule.approved_by_user_profile_id
+                != schedule_hint.approved_by_user_profile_id
+                or schedule.automation_authorized_by_user_profile_id
+                != schedule_hint.automation_authorized_by_user_profile_id
+            ):
+                raise HTTPException(409, "Schedule authorization changed.")
             _require_automation_group_access(
-                session, schedule.approved_by_user_profile_id, context.group
+                schedule.approved_by_user_profile_id, authorizations, context.group
             )
             _require_automation_group_access(
-                session, automation_profile_id, context.group
+                automation_profile_id, authorizations, context.group
             )
             if context.telegram_mapping is None:
                 raise HTTPException(
@@ -441,14 +471,21 @@ def _publish_challenge(
                 )
                 if grant_active:
                     try:
+                        if schedule_hint is None or (
+                            schedule.approved_by_user_profile_id
+                            != schedule_hint.approved_by_user_profile_id
+                            or schedule.automation_authorized_by_user_profile_id
+                            != schedule_hint.automation_authorized_by_user_profile_id
+                        ):
+                            raise HTTPException(409, "Schedule authorization changed.")
                         _require_automation_group_access(
-                            session,
                             schedule.approved_by_user_profile_id,
+                            authorizations,
                             context.group,
                         )
                         _require_automation_group_access(
-                            session,
                             schedule.automation_authorized_by_user_profile_id,
+                            authorizations,
                             context.group,
                         )
                     except HTTPException:
@@ -625,13 +662,22 @@ def _lock_publication_context(
     question_id: UUID,
     automation_profile_id: UUID | None = None,
     expected_mapping: tuple[UUID, int, datetime] | None = None,
+    authorizations: dict[UUID, tuple[str | None, frozenset[ApplicationRole]]]
+    | None = None,
 ) -> _LockedPublicationContext:
     """Lock roster, group, catalog, and question in the shared global order."""
+    if authorizations is None:
+        profile_ids = [current.profile.id] if current is not None else []
+        if automation_profile_id is not None:
+            profile_ids.append(automation_profile_id)
+        authorizations = _lock_publication_authorizations(session, profile_ids)
     group_snapshot = repository.get_group(session, group_id)
     if current is not None:
-        _require_group_access(current, group_snapshot)
+        _require_fresh_group_access(current.profile.id, authorizations, group_snapshot)
     elif automation_profile_id is not None:
-        _require_automation_group_access(session, automation_profile_id, group_snapshot)
+        _require_automation_group_access(
+            automation_profile_id, authorizations, group_snapshot
+        )
     else:
         raise HTTPException(403, "A trusted publication authorization is required.")
     question_snapshot = question_repository.get_question(session, question_id)
@@ -649,9 +695,9 @@ def _lock_publication_context(
         )
     group = repository.get_group(session, group_id, for_update=True)
     if current is not None:
-        _require_group_access(current, group)
+        _require_fresh_group_access(current.profile.id, authorizations, group)
     elif automation_profile_id is not None:
-        _require_automation_group_access(session, automation_profile_id, group)
+        _require_automation_group_access(automation_profile_id, authorizations, group)
     if group is None or group.status != "active":
         raise HTTPException(422, "An active learning group is required.")
     telegram_mapping = None
@@ -789,26 +835,66 @@ def _require_group_access(
         raise _not_found()
 
 
-def _require_automation_group_access(
-    session: Session, profile_id: UUID, group: LearningGroup | None
-) -> None:
-    """Revalidate the recorded human approver's active profile and stored role."""
-    if group is None:
-        raise _not_found()
-    profile = session.scalar(
+def _lock_publication_authorizations(
+    session: Session, profile_ids: list[UUID]
+) -> dict[UUID, tuple[str | None, frozenset[ApplicationRole]]]:
+    """Lock fresh profiles then roles in UUID order before domain publication locks."""
+    ordered_ids = sorted(set(profile_ids), key=str)
+    if not ordered_ids:
+        return {}
+    profiles = session.scalars(
         select(UserProfile)
-        .where(UserProfile.id == profile_id)
+        .where(UserProfile.id.in_(ordered_ids))
+        .order_by(UserProfile.id)
         .execution_options(populate_existing=True)
         .with_for_update()
-    )
-    roles = set(
-        session.scalars(
-            select(UserProfileRole.role)
-            .where(UserProfileRole.profile_id == profile_id)
-            .with_for_update()
-        ).all()
-    )
-    if profile is None or profile.account_status != "active":
+    ).all()
+    roles = session.execute(
+        select(UserProfileRole.profile_id, UserProfileRole.role)
+        .where(UserProfileRole.profile_id.in_(ordered_ids))
+        .order_by(UserProfileRole.profile_id, UserProfileRole.role)
+        .with_for_update()
+    ).all()
+    role_map: dict[UUID, set[ApplicationRole]] = {
+        profile_id: set() for profile_id in ordered_ids
+    }
+    for profile_id, role in roles:
+        role_map[profile_id].add(role)
+    status_map = {profile.id: profile.account_status for profile in profiles}
+    return {
+        profile_id: (status_map.get(profile_id), frozenset(role_map[profile_id]))
+        for profile_id in ordered_ids
+    }
+
+
+def _require_fresh_group_access(
+    profile_id: UUID,
+    authorizations: dict[UUID, tuple[str | None, frozenset[ApplicationRole]]],
+    group: LearningGroup | None,
+) -> None:
+    account_status, roles = authorizations.get(profile_id, (None, frozenset()))
+    if account_status != "active":
+        raise HTTPException(403, "An active staff profile is required.")
+    if group is None or (
+        ApplicationRole.ADMIN not in roles
+        and not (
+            ApplicationRole.TEACHER in roles
+            and group.owner_user_profile_id == profile_id
+        )
+    ):
+        raise _not_found()
+
+
+def _require_automation_group_access(
+    profile_id: UUID,
+    authorizations: dict[UUID, tuple[str | None, frozenset[ApplicationRole]]],
+    group: LearningGroup | None,
+) -> None:
+    """Validate fresh, already-locked human authorization against the group."""
+    if group is None:
+        raise _not_found()
+    account_status, roles = authorizations.get(profile_id, (None, frozenset()))
+    if account_status != "active":
         raise HTTPException(403, "Schedule approver is not an active profile.")
     if ApplicationRole.ADMIN in roles:
         return

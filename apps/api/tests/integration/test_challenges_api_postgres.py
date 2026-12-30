@@ -45,6 +45,10 @@ def test_challenge_create_persists_draft_and_maps_duplicate_conflict(
         text("INSERT INTO user_profiles(id,display_name) VALUES (:id,'DC-54 test')"),
         {"id": identity},
     )
+    integration_session.execute(
+        text("INSERT INTO user_profile_roles(profile_id,role) VALUES (:id,'teacher')"),
+        {"id": identity},
+    )
     current = ActiveUserProfile(
         profile=UserProfile(
             id=identity, display_name="DC-54 test", account_status="active"
@@ -583,6 +587,12 @@ def _committed_roster_context(engine):
         connection.execute(
             text(
                 "INSERT INTO user_profiles(id,display_name) VALUES (:id,'DC-54 lock')"
+            ),
+            {"id": identity},
+        )
+        connection.execute(
+            text(
+                "INSERT INTO user_profile_roles(profile_id,role) VALUES (:id,'teacher')"
             ),
             {"id": identity},
         )
