@@ -601,7 +601,8 @@ def _claim_telegram_private_message(
                     )
                 )
                 if (
-                    finalization is None
+                    challenge.lifecycle_policy_version != "participation-v1"
+                    or finalization is None
                     or not incorrect
                     or explanation is None
                     or payload["text"] != explanation
@@ -612,18 +613,19 @@ def _claim_telegram_private_message(
                 ):
                     raise ValueError
             else:
-                if event.finalization_id is not None:
-                    finalization = session.get(
-                        ChallengeResponseFinalization, event.finalization_id
-                    )
-                    if (
-                        finalization is None
-                        or finalization.challenge_id != challenge.id
-                        or finalization.student_id != student.id
-                        or finalization.outcome != "answered"
-                        or finalization.final_response_history_id != history.id
-                    ):
-                        raise ValueError
+                finalization = session.get(
+                    ChallengeResponseFinalization, event.finalization_id
+                )
+                if (
+                    challenge.lifecycle_policy_version != "participation-v1"
+                    or finalization is None
+                    or finalization.challenge_id != challenge.id
+                    or finalization.student_id != student.id
+                    or finalization.lifecycle_policy_version != "participation-v1"
+                    or finalization.outcome != "answered"
+                    or finalization.final_response_history_id != history.id
+                ):
+                    raise ValueError
                 ledger = session.scalar(
                     select(PointTransaction)
                     .join(
@@ -642,10 +644,12 @@ def _claim_telegram_private_message(
                 if ledger is None:
                     raise ValueError
                 badge_names = session.scalars(
-                    select(StudentBadge.badge_code).where(
+                    select(StudentBadge.badge_code)
+                    .where(
                         StudentBadge.triggering_settlement_id == ledger.settlement_id,
                         StudentBadge.student_id == student.id,
                     )
+                    .order_by(StudentBadge.badge_code.asc())
                 ).all()
                 readable = {
                     "daily_star": "Daily Star",
@@ -673,6 +677,11 @@ def _claim_telegram_private_message(
             _fail_claim(event, MessagingErrorCode.INVALID_OUTBOX_PAYLOAD)
             session.commit()
             return None
+        dispatch_context = PrivateMessageDispatchContext(
+            provider=identity.provider,
+            provider_account_id=identity.provider_account_id,
+            recipient_id=identity.provider_user_id,
+        )
         event.delivery_status = "processing"
         event.attempt_count += 1
         event.claimed_at = claim_now
@@ -688,11 +697,7 @@ def _claim_telegram_private_message(
                 poll_reference=None,
             ),
             request,
-            PrivateMessageDispatchContext(
-                provider=identity.provider,
-                provider_account_id=identity.provider_account_id,
-                recipient_id=identity.provider_user_id,
-            ),
+            dispatch_context,
         )
 
 

@@ -84,7 +84,7 @@ class MessageOutbox(Base):
             "(event_type = 'private_incorrect_explanation' AND student_id IS NOT NULL "
             "AND finalization_id IS NOT NULL) OR "
             "(event_type = 'private_correct_congratulations' "
-            "AND student_id IS NOT NULL) OR "
+            "AND student_id IS NOT NULL AND finalization_id IS NOT NULL) OR "
             "(event_type NOT IN ('private_incorrect_explanation', "
             "'private_correct_congratulations') AND student_id IS NULL AND "
             "finalization_id IS NULL)",
@@ -98,6 +98,7 @@ class MessageOutbox(Base):
             "= '{}'::jsonb AND payload ?& ARRAY['challenge_id', 'student_id', "
             "'history_id', 'identity_id', 'provider_poll_association_id', "
             "'text', 'idempotency_key'] AND "
+            "payload->>'text' IS NOT NULL AND "
             "length(btrim(payload->>'text', ' ' || chr(9) || chr(10) || chr(11) "
             "|| chr(12) || chr(13))) BETWEEN 1 AND 4096)",
             name="ck_message_outbox_private_payload",

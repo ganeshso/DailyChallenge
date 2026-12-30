@@ -8,18 +8,28 @@ from sqlalchemy import func, select, text
 from sqlalchemy.orm import Session, sessionmaker
 
 from app.core.config import Settings
+from app.modules.messaging.dispatcher import (
+    _claim_telegram_private_message,
+    _PrivateMessageCandidate,
+    _record_success,
+    _run_provider,
+)
 from app.modules.messaging.inbound_repository import InboundClaim
 from app.modules.messaging.models import (
     ChallengeResponse,
+    ChallengeResponseFinalization,
     ChallengeResponseHistory,
     MessageOutbox,
 )
+from app.modules.messaging.providers.telegram import TelegramMessagingProvider
 from app.modules.messaging.response_service import process_poll_answer_claim
+from app.modules.messaging.telegram_client import TelegramBotClient
 from app.modules.scoring.models import (
     ChallengeScoreSettlement,
     PointTransaction,
     StudentBadge,
 )
+from app.modules.scoring.services import settle_challenge
 from app.modules.users.models import ApplicationRole, UserProfile
 from app.modules.users.services import ActiveUserProfile
 from tests.integration.test_challenge_scoring_service_postgres import (
@@ -28,7 +38,10 @@ from tests.integration.test_challenge_scoring_service_postgres import (
     _scoring_scenario,
     _teacher,
 )
-from tests.integration.test_poll_answer_resolution_postgres import _add_poll_answer
+from tests.integration.test_poll_answer_resolution_postgres import (
+    _add_poll_answer,
+    _InboundFlowTelegramTransport,
+)
 
 pytestmark = pytest.mark.integration
 
@@ -138,18 +151,15 @@ def test_scoring_rewards_settlement_and_staff_reads_end_to_end(
     assert first_processing.is_correct is True
     first_settled = client.post(f"/api/v1/challenges/{first.id}/settle")
     assert first_settled.status_code == 201, first_settled.json()
-    congratulations = integration_session.scalar(
-        select(MessageOutbox).where(
-            MessageOutbox.challenge_id == first.id,
-            MessageOutbox.student_id == student_id,
-            MessageOutbox.event_type == "private_correct_congratulations",
+    assert (
+        integration_session.scalar(
+            select(MessageOutbox.id).where(
+                MessageOutbox.challenge_id == first.id,
+                MessageOutbox.event_type == "private_correct_congratulations",
+            )
         )
+        is None
     )
-    assert congratulations is not None
-    assert congratulations.payload["text"] == (
-        "Congratulations! You earned 10 points. You also earned: Daily Star."
-    )
-    assert "explanation" not in congratulations.payload["text"].lower()
     assert client.post(f"/api/v1/challenges/{first.id}/settle").status_code == 200
     assert (
         integration_session.scalar(
@@ -161,7 +171,7 @@ def test_scoring_rewards_settlement_and_staff_reads_end_to_end(
                 MessageOutbox.event_type == "private_correct_congratulations",
             )
         )
-        == 1
+        == 0
     )
 
     def create_case(day: int, *, correct: bool = True, **options):
@@ -507,3 +517,129 @@ def test_scoring_rewards_settlement_and_staff_reads_end_to_end(
         "maths_explorer": 0,
     }
     assert progress.json()["total_points"] == 50
+
+
+def test_participation_settlement_delivers_both_badges_in_deterministic_order(
+    integration_session: Session,
+    profile_identity: UUID,
+) -> None:
+    now = integration_session.scalar(select(func.clock_timestamp()))
+    publication_time = now - timedelta(minutes=30)
+    receipt_time = now - timedelta(minutes=20)
+    first_challenge = None
+    student_id = None
+    group_id = None
+    last_identity = None
+    last_event = None
+
+    for index in range(5):
+        challenge, identity, inbox, _, _ = _scoring_scenario(
+            integration_session,
+            profile_identity,
+            lifecycle_policy_version="participation-v1",
+            publication_at=publication_time,
+            receipt_at=receipt_time,
+            identity_verified_at=publication_time - timedelta(minutes=1),
+            answer_revision_minutes=1,
+            learning_group_id=group_id,
+            eligible_student_id=student_id,
+            challenge_date=(
+                first_challenge.challenge_date + timedelta(days=index)
+                if first_challenge is not None
+                else None
+            ),
+        )
+        assert identity is not None
+        if first_challenge is None:
+            first_challenge = challenge
+            student_id = identity.student_id
+            group_id = challenge.learning_group_id
+        assert identity.student_id == student_id
+        assert _process_scoring(integration_session, inbox).is_correct is True
+        response_history = integration_session.scalar(
+            select(ChallengeResponseHistory).where(
+                ChallengeResponseHistory.challenge_id == challenge.id
+            )
+        )
+        assert response_history is not None
+        integration_session.add(
+            ChallengeResponseFinalization(
+                challenge_id=challenge.id,
+                student_id=student_id,
+                first_valid_received_at=response_history.received_at,
+                revision_deadline_at=(
+                    response_history.received_at + timedelta(minutes=1)
+                ),
+                outcome="answered",
+                final_response_history_id=response_history.id,
+                lifecycle_policy_version="participation-v1",
+            )
+        )
+        integration_session.flush()
+        _close_challenge(integration_session, challenge)
+        settlement_sessions = sessionmaker(
+            bind=integration_session.connection(),
+            class_=Session,
+            expire_on_commit=False,
+            join_transaction_mode="create_savepoint",
+        )
+        with settlement_sessions() as settlement_session:
+            settled = settle_challenge(
+                settlement_session, _teacher(profile_identity), challenge.id
+            )
+        assert settled.created is True
+        if index == 4:
+            last_identity = identity
+            last_event = integration_session.scalar(
+                select(MessageOutbox).where(
+                    MessageOutbox.challenge_id == challenge.id,
+                    MessageOutbox.student_id == student_id,
+                    MessageOutbox.event_type == "private_correct_congratulations",
+                )
+            )
+
+    assert last_identity is not None and last_event is not None
+    assert last_event.finalization_id is not None
+    expected_text = (
+        "Congratulations! You earned 10 points. You also earned: "
+        "Daily Star, Maths Explorer."
+    )
+    assert last_event.payload["text"] == expected_text
+
+    sessions = sessionmaker(
+        bind=integration_session.connection(),
+        class_=Session,
+        expire_on_commit=False,
+        join_transaction_mode="create_savepoint",
+    )
+    claimed = _claim_telegram_private_message(
+        sessions,
+        _PrivateMessageCandidate(last_event.id, last_event.challenge_id, student_id),
+    )
+    assert claimed is not None
+    assert claimed.request.text == expected_text
+    transport = _InboundFlowTelegramTransport(
+        bot_id=int(last_identity.provider_account_id)
+    )
+    settings = Settings(
+        _env_file=None,
+        telegram_enabled=True,
+        telegram_bot_token="123456789:abcdefghijklmnopqrstuvwxyzABCDEFGH",
+        telegram_webhook_bot_id=int(last_identity.provider_account_id),
+    )
+    provider = TelegramMessagingProvider(
+        settings, sessions, TelegramBotClient(settings, transport)
+    )
+    result = _run_provider(
+        provider.send_private_message(
+            claimed.request, dispatch_context=claimed.dispatch_context
+        )
+    )
+    _record_success(sessions, claimed.event.id, result)
+    integration_session.expire(last_event)
+    assert last_event.delivery_status == "sent"
+    assert transport.methods == ["getMe", "sendMessage"]
+    assert transport.bodies[-1] == {
+        "chat_id": int(last_identity.provider_user_id),
+        "text": expected_text,
+    }

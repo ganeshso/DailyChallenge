@@ -83,6 +83,7 @@ from app.modules.messaging.telegram_client import (
 from app.modules.messaging.telegram_webhook import normalize_telegram_update
 from app.modules.questions.models import QuestionOption
 from app.modules.telegram_groups.models import TelegramGroupMapping
+from tests.integration_support.outbox import challenge_scoped_sessionmaker
 
 pytestmark = pytest.mark.integration
 
@@ -544,9 +545,9 @@ def test_dc69_link_publication_and_response_flow_uses_mocked_transport(
     # All service sessions join the rollback-only integration transaction through
     # savepoints. Commits inside the services therefore remain isolated to this test.
     connection = integration_session.connection()
-    sessions = sessionmaker(
+    sessions = challenge_scoped_sessionmaker(
         bind=connection,
-        class_=Session,
+        challenge_id=challenge.id,
         expire_on_commit=False,
         join_transaction_mode="create_savepoint",
     )
@@ -798,9 +799,9 @@ def test_dc69_link_publication_and_response_flow_uses_mocked_transport(
     )
 
     fresh_transport = _InboundFlowTelegramTransport()
-    fresh_sessions = sessionmaker(
+    fresh_sessions = challenge_scoped_sessionmaker(
         bind=connection,
-        class_=Session,
+        challenge_id=challenge.id,
         expire_on_commit=False,
         join_transaction_mode="create_savepoint",
     )

@@ -173,6 +173,31 @@ def test_message_outbox_model_has_approved_identity_and_delivery_fields() -> Non
     )
     assert "jsonb_object_length" not in str(payload_constraint.sqltext)
     assert "payload - ARRAY" in str(payload_constraint.sqltext)
+    recipient_constraint = next(
+        constraint
+        for constraint in table.constraints
+        if constraint.name == "ck_message_outbox_recipient_shape"
+    )
+    assert str(recipient_constraint.sqltext).count("finalization_id IS NOT NULL") == 2
+    assert "private_correct_congratulations" in str(recipient_constraint.sqltext)
+    private_payload_constraint = next(
+        constraint
+        for constraint in table.constraints
+        if constraint.name == "ck_message_outbox_private_payload"
+    )
+    assert "payload->>'text' IS NOT NULL" in str(private_payload_constraint.sqltext)
+
+
+def test_private_outbox_migration_downgrade_restores_pre_0025_checks() -> None:
+    migration = (
+        API_ROOT / "alembic/versions/0025_private_message_outbox.py"
+    ).read_text()
+    downgrade = migration.split("def downgrade() -> None:", maxsplit=1)[1]
+    assert "'final_group_explanation')" in downgrade
+    assert "event_type = 'final_group_explanation' AND " in downgrade
+    assert "provider_poll_association_id IS NOT NULL" in downgrade
+    assert "event_type <> 'final_group_explanation' AND " in downgrade
+    assert "provider_poll_association_id IS NULL" in downgrade
 
 
 def test_inbound_update_model_has_durable_receipt_and_claim_fields() -> None:

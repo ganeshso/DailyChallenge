@@ -60,7 +60,7 @@ def upgrade() -> None:
         "(event_type = 'private_incorrect_explanation' AND student_id IS NOT NULL "
         "AND finalization_id IS NOT NULL) OR "
         "(event_type = 'private_correct_congratulations' "
-        "AND student_id IS NOT NULL) OR "
+        "AND student_id IS NOT NULL AND finalization_id IS NOT NULL) OR "
         "(event_type NOT IN ('private_incorrect_explanation', "
         "'private_correct_congratulations') "
         "AND student_id IS NULL AND finalization_id IS NULL)",
@@ -75,6 +75,7 @@ def upgrade() -> None:
         "'provider_poll_association_id', 'text', 'idempotency_key'] = '{}'::jsonb AND "
         "payload ?& ARRAY['challenge_id', 'student_id', 'history_id', 'identity_id', "
         "'provider_poll_association_id', 'text', 'idempotency_key'] AND "
+        "payload->>'text' IS NOT NULL AND "
         "length(btrim(payload->>'text', ' ' || chr(9) || chr(10) || chr(11) || chr(12) "
         "|| chr(13))) BETWEEN 1 AND 4096)",
         schema="public",
@@ -156,6 +157,23 @@ def downgrade() -> None:
     )
     op.drop_constraint(
         "ck_message_outbox_event_type", "message_outbox", schema="public", type_="check"
+    )
+    op.create_check_constraint(
+        "ck_message_outbox_event_type",
+        "message_outbox",
+        "event_type IN ('challenge_published', 'threshold_reached', "
+        "'challenge_closed', 'participation_threshold_reached', "
+        "'final_group_explanation')",
+        schema="public",
+    )
+    op.create_check_constraint(
+        "ck_message_outbox_final_group_association",
+        "message_outbox",
+        "(event_type = 'final_group_explanation' AND "
+        "provider_poll_association_id IS NOT NULL) OR "
+        "(event_type <> 'final_group_explanation' AND "
+        "provider_poll_association_id IS NULL)",
+        schema="public",
     )
     op.create_unique_constraint(
         "uq_message_outbox_challenge_event",

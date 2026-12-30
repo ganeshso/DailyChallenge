@@ -346,7 +346,9 @@ def test_telegram_dispatch_persists_reference_and_closes_original_poll(
         fixture_name=f"DC-62 Telegram success fixture {uuid4()}",
     )
     chat_id = _prepare_telegram_fixture(migrated_integration_engine, challenge_id)
-    sessions = sessionmaker(migrated_integration_engine, expire_on_commit=False)
+    sessions = challenge_scoped_sessionmaker(
+        migrated_integration_engine, challenge_id, expire_on_commit=False
+    )
     transport = _MockTelegramTransport()
     provider = _telegram_provider(sessions, transport)
 
@@ -427,7 +429,9 @@ def test_telegram_publication_fails_closed_without_active_mapping(
     _prepare_telegram_fixture(
         migrated_integration_engine, challenge_id, mapping_status=mapping_status
     )
-    sessions = sessionmaker(migrated_integration_engine, expire_on_commit=False)
+    sessions = challenge_scoped_sessionmaker(
+        migrated_integration_engine, challenge_id, expire_on_commit=False
+    )
     transport = _MockTelegramTransport()
 
     try:
@@ -459,7 +463,9 @@ def test_closed_or_expired_publication_is_terminal_without_telegram_call(
         closed=terminal == "closed",
         expired=terminal == "expired",
     )
-    sessions = sessionmaker(migrated_integration_engine, expire_on_commit=False)
+    sessions = challenge_scoped_sessionmaker(
+        migrated_integration_engine, challenge_id, expire_on_commit=False
+    )
     transport = _MockTelegramTransport()
 
     assert (
@@ -484,7 +490,9 @@ def test_telegram_dispatch_commits_before_delivery_and_guards_mapping_race(
         fixture_name=f"DC-62 concurrent fixture {uuid4()}",
     )
     chat_id = _prepare_telegram_fixture(migrated_integration_engine, challenge_id)
-    sessions = sessionmaker(migrated_integration_engine, expire_on_commit=False)
+    sessions = challenge_scoped_sessionmaker(
+        migrated_integration_engine, challenge_id, expire_on_commit=False
+    )
     entered = Event()
     release = Event()
 
@@ -551,7 +559,9 @@ def test_telegram_rate_limit_is_scheduled_and_ambiguous_publication_is_not_retri
         fixture_name=f"DC-62 retry fixture {uuid4()}",
     )
     _prepare_telegram_fixture(migrated_integration_engine, challenge_id)
-    sessions = sessionmaker(migrated_integration_engine, expire_on_commit=False)
+    sessions = challenge_scoped_sessionmaker(
+        migrated_integration_engine, challenge_id, expire_on_commit=False
+    )
     transport = _MockTelegramTransport(
         failures={
             "getMe": [TelegramHttpResponse(500, {}, b'{"ok":false}')],
@@ -609,7 +619,9 @@ def test_telegram_finalization_failure_leaves_publication_processing(
         fixture_name=f"DC-62 finalization fixture {uuid4()}",
     )
     _prepare_telegram_fixture(migrated_integration_engine, challenge_id)
-    sessions = sessionmaker(migrated_integration_engine, expire_on_commit=False)
+    sessions = challenge_scoped_sessionmaker(
+        migrated_integration_engine, challenge_id, expire_on_commit=False
+    )
     transport = _MockTelegramTransport()
     provider = _telegram_provider(sessions, transport)
 
@@ -683,7 +695,9 @@ def test_telegram_closure_reference_is_validated_before_claim(
             )
             session.commit()
 
-    sessions = sessionmaker(migrated_integration_engine, expire_on_commit=False)
+    sessions = challenge_scoped_sessionmaker(
+        migrated_integration_engine, challenge_id, expire_on_commit=False
+    )
     transport = _MockTelegramTransport()
     provider = _telegram_provider(sessions, transport)
     try:
@@ -795,7 +809,11 @@ def test_blocked_telegram_closures_do_not_starve_later_eligible_event(
                 )
                 session.commit()
 
-        sessions = sessionmaker(migrated_integration_engine, expire_on_commit=False)
+        sessions = challenge_scoped_sessionmaker(
+            migrated_integration_engine,
+            tuple(challenge_id for _kind, challenge_id, *_rest in fixtures),
+            expire_on_commit=False,
+        )
         transport = _MockTelegramTransport()
         eligible_chat_id = fixtures[-1][4]
         assert eligible_chat_id is not None
@@ -840,7 +858,9 @@ def test_invalid_telegram_configuration_leaves_outbox_untouched(
         fixture_name=f"DC-62 invalid config {uuid4()}",
     )
     _prepare_telegram_fixture(migrated_integration_engine, challenge_id)
-    sessions = sessionmaker(migrated_integration_engine, expire_on_commit=False)
+    sessions = challenge_scoped_sessionmaker(
+        migrated_integration_engine, challenge_id, expire_on_commit=False
+    )
     transport = _MockTelegramTransport()
     settings = Settings(
         _env_file=None,

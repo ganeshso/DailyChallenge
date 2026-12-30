@@ -758,6 +758,8 @@ def _stage_correct_congratulations(
     session: Session, challenge: Challenge, settlement_id: UUID
 ) -> int:
     """Stage one provider-neutral intent for each correct settled participant."""
+    if challenge.lifecycle_policy_version != "participation-v1":
+        return 0
     ledgers = session.scalars(
         select(PointTransaction)
         .where(
@@ -809,17 +811,21 @@ def _stage_correct_congratulations(
             select(ChallengeResponseFinalization).where(
                 ChallengeResponseFinalization.challenge_id == challenge.id,
                 ChallengeResponseFinalization.student_id == ledger.student_id,
+                ChallengeResponseFinalization.lifecycle_policy_version
+                == "participation-v1",
                 ChallengeResponseFinalization.outcome == "answered",
                 ChallengeResponseFinalization.final_response_history_id == history.id,
             )
         )
+        if finalization is None:
+            continue
         badge_names = session.scalars(
             select(StudentBadge.badge_code)
             .where(
                 StudentBadge.triggering_settlement_id == settlement_id,
                 StudentBadge.student_id == ledger.student_id,
             )
-            .order_by(StudentBadge.badge_code)
+            .order_by(StudentBadge.badge_code.asc())
         ).all()
         text = f"Congratulations! You earned {ledger.points} points."
         readable = {"daily_star": "Daily Star", "maths_explorer": "Maths Explorer"}
@@ -832,7 +838,7 @@ def _stage_correct_congratulations(
             challenge_id=challenge.id,
             provider_poll_association_id=association.id,
             student_id=ledger.student_id,
-            finalization_id=finalization.id if finalization is not None else None,
+            finalization_id=finalization.id,
             event_type="private_correct_congratulations",
             idempotency_key=key,
             payload={
