@@ -304,6 +304,27 @@ def test_scoring_rewards_settlement_and_staff_reads_end_to_end(
             assert history[-1].action == response.status
             assert history[-1].inbound_update_id == response.last_inbound_update_id
 
+        if expected_outcome in {"retracted", "unanswered"}:
+            # Private intents are outcome-specific: a withdrawn or absent final
+            # answer must not produce either a solution or reward notification.
+            assert (
+                integration_session.scalar(
+                    select(func.count())
+                    .select_from(MessageOutbox)
+                    .where(
+                        MessageOutbox.challenge_id == challenge.id,
+                        MessageOutbox.student_id == student_id,
+                        MessageOutbox.event_type.in_(
+                            (
+                                "private_incorrect_explanation",
+                                "private_correct_congratulations",
+                            )
+                        ),
+                    )
+                )
+                == 0
+            )
+
     # The fifth distinct correct settlement awards the group milestone; only correct
     # outcomes award Daily Star, with no badge bonus points.
     group_badges = integration_session.scalars(
