@@ -4,7 +4,7 @@ import logging
 from collections.abc import Generator
 from functools import lru_cache
 
-from sqlalchemy import Engine, create_engine, text
+from sqlalchemy import Engine, create_engine, event, text
 from sqlalchemy.engine import URL, make_url
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session, sessionmaker
@@ -19,16 +19,29 @@ class DatabaseConfigurationError(ValueError):
     """Raised when the database URL is missing or is not a PostgreSQL URL."""
 
 
-@lru_cache(maxsize=4)
-def _create_engine(database_url: str) -> Engine:
+@lru_cache(maxsize=8)
+def _create_engine(database_url: str, *, automation: bool = False) -> Engine:
     """Create and cache an engine without opening a database connection."""
     sqlalchemy_url = _make_postgresql_url(database_url)
-    return create_engine(
+    connect_args = {"connect_timeout": DATABASE_CONNECT_TIMEOUT_SECONDS}
+    if automation:
+        connect_args["options"] = "-c statement_timeout=5000 -c lock_timeout=5000"
+    engine = create_engine(
         sqlalchemy_url,
         pool_pre_ping=True,
         hide_parameters=True,
-        connect_args={"connect_timeout": DATABASE_CONNECT_TIMEOUT_SECONDS},
+        connect_args=connect_args,
     )
+    if automation:
+        from app.modules.automation.runtime import check_statement_window
+
+        @event.listens_for(engine, "before_cursor_execute")
+        def _bound_automation_statement(
+            _connection, _cursor, _statement, _parameters, _context, _executemany
+        ) -> None:
+            check_statement_window()
+
+    return engine
 
 
 def _make_postgresql_url(database_url: str) -> URL:
@@ -70,6 +83,20 @@ def get_database_engine(settings: Settings | None = None) -> Engine:
 def get_session_factory(settings: Settings | None = None) -> sessionmaker[Session]:
     """Build the reusable SQLAlchemy session factory for the configured engine."""
     return _get_session_factory(get_database_engine(settings))
+
+
+def get_automation_session_factory(
+    settings: Settings | None = None,
+) -> sessionmaker[Session]:
+    """Build a bounded session factory for the separately scoped runner role."""
+    configured_settings = settings or get_settings()
+    database_url = configured_settings.automation_database_url
+    if database_url is None:
+        raise DatabaseConfigurationError(
+            "Set DAILY_CHALLENGE_AUTOMATION_DATABASE_URL for the automation runner."
+        )
+    engine = _create_engine(database_url.get_secret_value(), automation=True)
+    return _get_session_factory(engine)
 
 
 @lru_cache(maxsize=4)

@@ -1,0 +1,232 @@
+from types import SimpleNamespace
+
+import pytest
+
+from app.core.config import Settings
+from app.modules.automation import run_once, runtime
+
+
+class _Session:
+    def __init__(self, *, locked: bool = True) -> None:
+        self.locked = locked
+
+    def scalar(self, *_args, **_kwargs):
+        return self.locked
+
+    def execute(self, *_args, **_kwargs):
+        return None
+
+    def commit(self):
+        return None
+
+    def rollback(self):
+        return None
+
+    def close(self):
+        return None
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_args):
+        return None
+
+
+class _LockConnection:
+    def execute(self, *_args, **_kwargs):
+        return None
+
+    def commit(self):
+        return None
+
+    def rollback(self):
+        return None
+
+    def close(self):
+        return None
+
+
+def test_run_pass_is_disabled_by_default():
+    result = run_once.run_pass(Settings(_env_file=None), lambda: None)
+
+    assert result.status == "disabled"
+    assert result.stages == ()
+
+
+def test_run_pass_uses_fixed_stage_order(monkeypatch):
+    calls = []
+    claims_by_kind = {
+        "private_identity_start": ["proof"],
+        "poll_answer": ["answer"],
+        "poll_state": ["state"],
+    }
+
+    monkeypatch.setattr(
+        run_once,
+        "publish_due_schedules",
+        lambda *_args, **_kwargs: (
+            calls.append("publication") or SimpleNamespace(published=1, failed=0)
+        ),
+    )
+    monkeypatch.setattr(
+        run_once, "_acquire_run_lock", lambda _sessions: _LockConnection()
+    )
+    monkeypatch.setattr(
+        run_once,
+        "claim_due_inbound_updates",
+        lambda _sessions, **kwargs: (
+            calls.append(f"claim:{kwargs['event_kind']}")
+            or claims_by_kind[kwargs["event_kind"]]
+        ),
+    )
+    monkeypatch.setattr(
+        run_once, "_inbound_candidate_page", lambda *_args, **_kwargs: [1]
+    )
+    monkeypatch.setattr(
+        run_once,
+        "process_private_start_claim",
+        lambda *_args: calls.append("proof") or True,
+    )
+    monkeypatch.setattr(
+        run_once,
+        "process_poll_answer_claim",
+        lambda *_args: calls.append("answer") or SimpleNamespace(claim_owned=True),
+    )
+    monkeypatch.setattr(
+        run_once,
+        "process_poll_state_claim",
+        lambda *_args, **_kwargs: calls.append("state") or True,
+    )
+    monkeypatch.setattr(
+        run_once,
+        "finalize_due_response_evidence",
+        lambda *_args, **_kwargs: calls.append("finalization") or 2,
+    )
+
+    result = run_once.run_pass(
+        Settings(_env_file=None, automation_enabled=True, telegram_webhook_bot_id=123),
+        lambda: _Session(),
+        monotonic=lambda: 1.0,
+    )
+
+    assert result.status == "completed"
+    assert calls == [
+        "publication",
+        "claim:private_identity_start",
+        "proof",
+        "claim:poll_answer",
+        "answer",
+        "claim:poll_state",
+        "state",
+        "finalization",
+    ]
+
+
+def test_duplicate_run_exits_without_starting_stages(monkeypatch):
+    monkeypatch.setattr(run_once, "_acquire_run_lock", lambda _sessions: None)
+
+    result = run_once.run_pass(
+        Settings(_env_file=None, automation_enabled=True, telegram_webhook_bot_id=123),
+        lambda: None,
+    )
+
+    assert result.status == "already_running"
+    assert result.stages == ()
+
+
+def test_inbound_candidate_claim_is_capped_per_kind(monkeypatch):
+    observed_limits = []
+    monkeypatch.setattr(
+        run_once,
+        "publish_due_schedules",
+        lambda *_args, **_kwargs: SimpleNamespace(published=0, failed=0),
+    )
+    monkeypatch.setattr(
+        run_once, "_acquire_run_lock", lambda _sessions: _LockConnection()
+    )
+
+    def claim(_sessions, **kwargs):
+        observed_limits.append(kwargs["limit"])
+        return []
+
+    monkeypatch.setattr(run_once, "claim_due_inbound_updates", claim)
+    monkeypatch.setattr(
+        run_once, "_inbound_candidate_page", lambda *_args, **_kwargs: [1]
+    )
+    monkeypatch.setattr(
+        run_once, "finalize_due_response_evidence", lambda *_args, **_kwargs: 0
+    )
+
+    result = run_once.run_pass(
+        Settings(_env_file=None, automation_enabled=True, telegram_webhook_bot_id=123),
+        lambda: _Session(),
+        monotonic=lambda: 1.0,
+    )
+
+    assert result.status == "completed"
+    assert observed_limits == [25, 25, 25]
+
+
+def test_run_pass_stops_after_stage_failure(monkeypatch):
+    calls = []
+
+    def fail_publication(*_args, **_kwargs):
+        calls.append("publication")
+        raise RuntimeError("safe failure")
+
+    monkeypatch.setattr(run_once, "publish_due_schedules", fail_publication)
+    monkeypatch.setattr(
+        run_once, "_acquire_run_lock", lambda _sessions: _LockConnection()
+    )
+
+    result = run_once.run_pass(
+        Settings(_env_file=None, automation_enabled=True, telegram_webhook_bot_id=123),
+        lambda: _Session(),
+        monotonic=lambda: 1.0,
+    )
+
+    assert result.status == "failed"
+    assert calls == ["publication"]
+    assert result.stages == ()
+
+
+def test_run_pass_starts_no_stage_after_its_start_deadline(monkeypatch):
+    calls = []
+    readings = 0
+
+    def monotonic():
+        nonlocal readings
+        readings += 1
+        return 0.0 if readings == 1 else 45.0
+
+    monkeypatch.setattr(
+        run_once,
+        "publish_due_schedules",
+        lambda *_args, **_kwargs: calls.append("publication"),
+    )
+    monkeypatch.setattr(
+        run_once, "_acquire_run_lock", lambda _sessions: _LockConnection()
+    )
+
+    result = run_once.run_pass(
+        Settings(_env_file=None, automation_enabled=True, telegram_webhook_bot_id=123),
+        lambda: _Session(),
+        monotonic=monotonic,
+    )
+
+    assert result.status == "completed"
+    assert calls == []
+
+
+def test_database_statement_gate_stops_at_45_and_50_seconds(monkeypatch):
+    token = runtime.begin_run_window(10.0)
+    try:
+        monkeypatch.setattr(runtime, "monotonic", lambda: 55.0)
+        with pytest.raises(runtime.AutomationDeadlineReached):
+            runtime.check_statement_window()
+
+        monkeypatch.setattr(runtime, "monotonic", lambda: 60.0)
+        with pytest.raises(runtime.AutomationDeadlineReached):
+            runtime.check_statement_window()
+    finally:
+        runtime.end_run_window(token)

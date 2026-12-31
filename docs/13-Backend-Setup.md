@@ -1,8 +1,10 @@
 # Backend Setup
 
-## DC-86 scheduled publication and future automation runner
+## DC-87 one-shot lifecycle automation
 
-[Accepted ADR-014](decisions/ADR-014-scheduling-and-automation.md) now has schedule persistence, authenticated schedule APIs and a bounded internal due-publication service. No recurring `run_once` command, scheduler setting/process, deployment credential or FastAPI startup task exists. The schedule operation uses the existing API database session and does not perform Telegram I/O inside the publication transaction. A one-shot automation runner remains later work; scheduler selection and trusted deployment capability provisioning are not part of DC-86.
+[Accepted ADR-014](decisions/ADR-014-scheduling-and-automation.md) is implemented for the DC-87 one-shot lifecycle stages. `uv run python -m app.modules.automation.run_once` performs one pass and exits; it is disabled unless `DAILY_CHALLENGE_AUTOMATION_ENABLED=true`. The command fails closed unless `DAILY_CHALLENGE_AUTOMATION_DATABASE_URL` supplies the separately scoped runner database principal. Keep that credential in deployment secret configuration. The API database URL remains separate. Invoke from a deployment-selected external scheduler every 60 seconds only after independent review and the DC-70 pilot gate. No recurring loop or FastAPI startup task is added.
+
+The runner reuses scheduled publication, durable inbox, and finalization services in fixed order. It claims up to 25 candidates per inbound kind, finalizes at most 50 participant responses across at most 25 publication associations and 200 participant rows, and asks finalization to scan at most 100 closure candidates and close at most 25. Durable rotating keyset cursors let inbound, association, participant and closure scans continue fairly across invocations. It starts no new work after 45 seconds and uses five-second PostgreSQL statement and lock timeouts. Settlement and outbox dispatch remain DC-88 work.
 
 ## DC-83 manual finalization processing
 

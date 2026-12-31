@@ -74,7 +74,7 @@ flowchart LR
 
 ## Background work and accepted automation design
 
-DC-86 implements one approved publication schedule per challenge, authenticated schedule management, and an internal bounded due-publication pass. It uses existing PostgreSQL state and the publication service: Telegram mapping preflight is outside the transaction, then challenge state, complete participant snapshot, outbox event and schedule consumption commit atomically. Each pass scans at most 100 candidates and publishes at most 10; it does not run at FastAPI startup. Inbound/outbox commands and lifecycle reevaluation remain manually invoked. The recurring one-shot automation runner, 60-second deployment cadence, lifecycle orchestration and automated settlement remain unimplemented as specified in [Accepted ADR-014](decisions/ADR-014-scheduling-and-automation.md).
+DC-86 implements approved schedule persistence and bounded scheduled publication. DC-87 adds the disabled-by-default `app.modules.automation.run_once` command. One pass invokes scheduled publication, durable proof/poll-answer/poll-state processing, then finalization and its due closure call. Existing account locks, claim leases, immutable receipt evidence and poll confirmation rules remain authoritative. Durable keyset cursors rotate through inbox rows, publication associations, participant rows and closure candidates. The runner uses a separately configured database principal, an advisory lock for overlapping invocations, bounded work and PostgreSQL statement/lock timeouts. It does not start from FastAPI or contain a recurring loop. Settlement and outbox dispatch remain separate DC-88 work.
 
 ## Challenge lifecycle and participant snapshot implementation
 

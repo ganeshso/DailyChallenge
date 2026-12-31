@@ -1,5 +1,9 @@
 # Daily Challenge API
 
+## One-shot lifecycle automation
+
+DC-87 adds `uv run python -m app.modules.automation.run_once`. It exits without database access unless `DAILY_CHALLENGE_AUTOMATION_ENABLED=true`. Enabled runs require the separately scoped `DAILY_CHALLENGE_AUTOMATION_DATABASE_URL` and Telegram bot identity. The runner takes a PostgreSQL advisory lock, uses five-second statement and lock timeouts, and runs one pass in publication, proof, poll-answer, poll-state, and finalization order. It does not run at API startup or dispatch outbox events or settlements.
+
 FastAPI backend for the Daily Challenge modular monolith. Telegram inbound webhook intake is disabled by default. DC-65 provides `POST /api/v1/webhooks/telegram`, durable inbox deduplication, and the manual one-shot handoff described in the repository documentation. It does not register a live Telegram webhook or process identity links or votes.
 
 ## Prerequisites

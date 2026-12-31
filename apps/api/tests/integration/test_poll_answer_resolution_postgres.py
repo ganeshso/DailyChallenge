@@ -4092,7 +4092,12 @@ def test_due_closure_candidate_is_not_starved_by_earlier_open_challenge(
         bind=integration_session.connection(), join_transaction_mode="create_savepoint"
     )
 
-    assert close_due_participation_challenges(savepoint_sessions, limit=1) == 1
+    assert (
+        close_due_participation_challenges(
+            savepoint_sessions, limit=1, candidate_limit=100
+        )
+        == 1
+    )
     integration_session.refresh(open_challenge)
     integration_session.refresh(due_challenge)
     assert open_challenge.status == "published"

@@ -1,11 +1,13 @@
 """Manual one-shot finalization from complete immutable receipt evidence."""
 
+from collections.abc import Callable
 from datetime import datetime, timedelta
 from uuid import UUID
 
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session, sessionmaker
 
+from app.modules.automation.cursors import rotating_candidate_page
 from app.modules.challenges.lifecycle_service import (
     close_due_participation_challenges,
 )
@@ -56,16 +58,73 @@ def finalize_due_response_evidence(
     *,
     provider_account_id: str,
     limit: int = 500,
+    max_associations: int | None = None,
+    max_participant_rows: int | None = None,
+    should_continue: Callable[[], bool] | None = None,
 ) -> int:
     """Finalize due snapshot participants once, after manual inbox processing."""
     if not 1 <= limit <= 500:
         raise ValueError("invalid_finalization_limit")
     finalized = 0
+    scanned_participants = 0
+    candidate_ids = None
+    if max_associations is not None:
+        if not 1 <= max_associations <= 25:
+            raise ValueError("invalid_finalization_association_limit")
+        candidate_ids = rotating_candidate_page(
+            session_factory,
+            stage_key="finalization",
+            candidate_key=Challenge.id,
+            statement=(
+                select(Challenge.id)
+                .join(MessageOutbox, MessageOutbox.challenge_id == Challenge.id)
+                .join(
+                    ProviderPollAssociation,
+                    ProviderPollAssociation.publication_outbox_id == MessageOutbox.id,
+                )
+                .where(
+                    ProviderPollAssociation.provider == "telegram",
+                    ProviderPollAssociation.provider_account_id == provider_account_id,
+                    MessageOutbox.event_type == "challenge_published",
+                    MessageOutbox.delivery_status == "sent",
+                    Challenge.lifecycle_policy_version == "participation-v1",
+                    Challenge.status.in_(("published", "closed")),
+                )
+                .distinct()
+            ),
+            limit=max_associations,
+        )
+        if should_continue is not None and not should_continue():
+            return 0
+    participant_pages: dict[UUID, list[UUID]] = {}
+    if max_participant_rows is not None and candidate_ids:
+        if not 1 <= max_participant_rows <= 200:
+            raise ValueError("invalid_finalization_participant_limit")
+        rows_per_association = max(1, max_participant_rows // len(candidate_ids))
+        remaining = max_participant_rows
+        for challenge_id in candidate_ids:
+            if should_continue is not None and not should_continue():
+                break
+            page_limit = min(rows_per_association, remaining)
+            if page_limit <= 0:
+                break
+            participant_pages[challenge_id] = rotating_candidate_page(
+                session_factory,
+                stage_key=f"finalization-participants:{challenge_id}",
+                candidate_key=ChallengeParticipant.student_id,
+                statement=select(ChallengeParticipant.student_id).where(
+                    ChallengeParticipant.challenge_id == challenge_id
+                ),
+                limit=page_limit,
+            )
+            remaining -= len(participant_pages[challenge_id])
+    if should_continue is not None and not should_continue():
+        return 0
     with session_factory() as session:
         acquire_provider_sequence_lock(
             session, provider="telegram", provider_account_id=provider_account_id
         )
-        associations = session.execute(
+        association_statement = (
             select(ProviderPollAssociation, MessageOutbox)
             .join(
                 MessageOutbox,
@@ -81,8 +140,17 @@ def finalize_due_response_evidence(
                 Challenge.status.in_(("published", "closed")),
             )
             .order_by(Challenge.id)
-        ).all()
+        )
+        if max_associations is not None:
+            association_statement = association_statement.where(
+                Challenge.id.in_(candidate_ids or [])
+            )
+        if max_participant_rows is not None and not 1 <= max_participant_rows <= 200:
+            raise ValueError("invalid_finalization_participant_limit")
+        associations = session.execute(association_statement).all()
         for association, publication in associations:
+            if should_continue is not None and not should_continue():
+                break
             challenge = session.scalar(
                 select(Challenge)
                 .where(Challenge.id == publication.challenge_id)
@@ -101,14 +169,27 @@ def finalize_due_response_evidence(
                 else challenge.closes_at
             )
             now = session.scalar(select(func.clock_timestamp()))
-            participants = session.scalars(
+            participant_statement = (
                 select(ChallengeParticipant)
                 .where(ChallengeParticipant.challenge_id == challenge.id)
                 .order_by(ChallengeParticipant.student_id)
                 .with_for_update()
-            ).all()
+            )
+            if max_participant_rows is not None:
+                remaining = max_participant_rows - scanned_participants
+                if remaining <= 0:
+                    break
+                selected_students = participant_pages.get(challenge.id, [])
+                participant_statement = participant_statement.where(
+                    ChallengeParticipant.student_id.in_(selected_students)
+                )
+            participants = session.scalars(participant_statement).all()
             limit_reached = False
             for participant in participants:
+                if should_continue is not None and not should_continue():
+                    limit_reached = True
+                    break
+                scanned_participants += 1
                 existing = session.scalar(
                     select(ChallengeResponseFinalization.id).where(
                         ChallengeResponseFinalization.challenge_id == challenge.id,
@@ -217,7 +298,13 @@ def finalize_due_response_evidence(
                 session.commit()
                 break
         session.commit()
-    close_due_participation_challenges(session_factory)
+    if should_continue is None or should_continue():
+        close_due_participation_challenges(
+            session_factory,
+            limit=25 if max_associations is not None else 500,
+            candidate_limit=100 if max_associations is not None else None,
+            should_continue=should_continue,
+        )
     return finalized
 
 

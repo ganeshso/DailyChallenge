@@ -12,7 +12,7 @@
 | `POST .../reapprove` | Approve the current schedule/resource version; automation authorization must be requested again explicitly. |
 | `POST .../pause`, `.../resume`, `.../cancel`, `.../revoke-automation` | Apply the corresponding authorized lifecycle operation. Cancellation retains the draft. |
 
-The internal `scheduling.publish_due_schedules` entry point scans at most 100 candidates and publishes at most 10. It has no HTTP route and does not accept an actor identity. It reuses existing publication snapshot/outbox logic and requires mapping preflight. Manual publication remains supported. No recurring automation runner or external scheduler is implemented by DC-86.
+The internal `scheduling.publish_due_schedules` entry point scans at most 100 candidates and publishes at most 10. It has no HTTP route and does not accept an actor identity. It reuses existing publication snapshot/outbox logic and requires mapping preflight. Manual publication remains supported. DC-87 calls this entry point from the disabled-by-default one-shot runner; no HTTP route, FastAPI startup task, recurring loop or scheduler installation is added.
 
 The accepted design distinguishes manual-only challenges from challenges carrying an explicit, version-bound human grant for automation. Existing manual settlement remains available for both. Automatic settlement must revalidate the grant, initiator/ownership and complete eligible response evidence through a trusted internal authorization path; no route, JWT impersonation or automated settlement implementation is added here.
 
