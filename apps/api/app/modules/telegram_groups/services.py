@@ -7,7 +7,7 @@ from fastapi import HTTPException
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import Session
 
-from app.core.config import get_settings
+from app.core.config import Settings, get_settings
 from app.modules.groups import repository as group_repository
 from app.modules.messaging.errors import MessagingProviderError
 from app.modules.messaging.telegram_client import TelegramBotClient, TelegramTransport
@@ -155,9 +155,14 @@ def _snapshot(group, mapping) -> _Snapshot:
     )
 
 
-def _verify_destination(chat_id: int, transport: TelegramTransport | None) -> None:
+def _verify_destination(
+    chat_id: int,
+    transport: TelegramTransport | None,
+    *,
+    settings: Settings | None = None,
+) -> None:
     try:
-        client = TelegramBotClient(get_settings(), transport)
+        client = TelegramBotClient(settings or get_settings(), transport)
         bot_id = client.verify_connectivity().bot_id
         chat = client.get_chat(chat_id)
         member = client.get_chat_member(chat_id, bot_id)

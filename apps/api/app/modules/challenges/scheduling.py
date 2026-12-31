@@ -1,5 +1,6 @@
 """Authorized staff management for publication schedules."""
 
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from uuid import UUID
@@ -10,6 +11,7 @@ from sqlalchemy import select, update
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import Session
 
+from app.core.config import Settings
 from app.modules.challenges import repository
 from app.modules.challenges import services as challenge_services
 from app.modules.challenges.models import Challenge
@@ -305,6 +307,8 @@ def publish_due_schedules(
     *,
     transport: TelegramTransport | None = None,
     now: datetime | None = None,
+    should_continue: Callable[[], bool] | None = None,
+    settings: Settings | None = None,
 ) -> PublicationPassSummary:
     """Run one bounded scheduled-publication pass; no actor identity is accepted."""
     from app.modules.challenges.models import Challenge
@@ -334,6 +338,8 @@ def publish_due_schedules(
     session.rollback()
     published = expired = held = failed = scanned = 0
     for challenge_id, version in candidates:
+        if should_continue is not None and not should_continue():
+            break
         if published >= MAX_PUBLICATIONS_PER_PASS:
             break
         scanned += 1
@@ -403,11 +409,18 @@ def publish_due_schedules(
             ):
                 held += 1
                 continue
+            if should_continue is not None and not should_continue():
+                break
             try:
-                _verify_destination(mapping_values[1], transport)
+                if settings is None:
+                    _verify_destination(mapping_values[1], transport)
+                else:
+                    _verify_destination(mapping_values[1], transport, settings=settings)
             except HTTPException:
                 held += 1
                 continue
+            if should_continue is not None and not should_continue():
+                break
             challenge_services.publish_scheduled_challenge(
                 session,
                 challenge_id=challenge_id,
@@ -418,6 +431,9 @@ def publish_due_schedules(
                 mapping_updated_at=mapping_values[2],
             )
             published += 1
+        except SQLAlchemyError:
+            session.rollback()
+            raise
         except Exception:
             session.rollback()
             failed += 1

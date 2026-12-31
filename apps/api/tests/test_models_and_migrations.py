@@ -60,6 +60,15 @@ def test_feature_model_registration_is_visible_in_registry() -> None:
         model_registry.metadata.remove(MetadataRegistrationProbe.__table__)
 
 
+def test_dc87_durable_automation_cursor_shape_is_registered() -> None:
+    """The rotating continuation state is internal and has a small stable key."""
+    table = model_registry.metadata.tables["automation_stage_cursors"]
+
+    assert set(table.c.keys()) == {"stage_key", "last_candidate_id", "updated_at"}
+    assert table.c.stage_key.primary_key
+    assert not table.c.updated_at.nullable
+
+
 def test_alembic_configuration_has_no_database_url() -> None:
     """The INI contains script and logging setup but no URL placeholder or secret."""
     config = alembic_config()
@@ -70,7 +79,7 @@ def test_alembic_configuration_has_no_database_url() -> None:
     baseline = script.get_revision("0001_empty_baseline")
     assert baseline is not None
     assert baseline.down_revision is None
-    assert script.get_heads() == ["0029_grant_version_bound"]
+    assert script.get_heads() == ["0030_automation_stage_cursors"]
     assert script.get_revision("0002_user_profiles").down_revision == baseline.revision
     assert (
         script.get_revision("0003_students_and_classes").down_revision
@@ -491,8 +500,8 @@ def test_offline_upgrade_and_downgrade_use_application_settings(
             upgrade_sql
         )
         assert "trg_challenge_schedule_authorization_events_immutable" in upgrade_sql
-        assert upgrade_sql.count("ENABLE ROW LEVEL SECURITY") == 29
-        assert upgrade_sql.count("FROM PUBLIC, anon, authenticated") == 20
+        assert upgrade_sql.count("ENABLE ROW LEVEL SECURITY") == 30
+        assert upgrade_sql.count("FROM PUBLIC, anon, authenticated") == 21
         assert "FROM PUBLIC, anon, authenticated" in upgrade_sql
         assert "CREATE TABLE auth." not in upgrade_sql
         assert "DROP TABLE auth." not in upgrade_sql

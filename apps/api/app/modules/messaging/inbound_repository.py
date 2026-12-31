@@ -1,5 +1,6 @@
 """Transactional persistence and explicit claims for inbound provider updates."""
 
+from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import timedelta
 from uuid import UUID, uuid4
@@ -183,6 +184,7 @@ def claim_due_inbound_updates(
     limit: int,
     lease_seconds: int,
     event_kind: str | None = None,
+    candidate_ids: Sequence[UUID] | None = None,
 ) -> list[InboundClaim]:
     """Claim due rows for one provider account and commit ownership tokens."""
     if not 1 <= limit <= 500 or not 30 <= lease_seconds <= 3600:
@@ -221,6 +223,8 @@ def claim_due_inbound_updates(
         )
         if event_kind is not None:
             statement = statement.where(MessagingInboundUpdate.event_kind == event_kind)
+        if candidate_ids is not None:
+            statement = statement.where(MessagingInboundUpdate.id.in_(candidate_ids))
         rows = session.scalars(statement).all()
         for row in rows:
             token = uuid4()

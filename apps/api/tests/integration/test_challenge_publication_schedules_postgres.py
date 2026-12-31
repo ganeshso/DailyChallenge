@@ -695,7 +695,7 @@ def test_dc86_schedule_migration_rls_and_metadata_are_current(
         MigrationContext.configure(
             integration_session.connection()
         ).get_current_revision()
-        == "0029_grant_version_bound"
+        == "0030_automation_stage_cursors"
     )
     for table in (
         "challenge_publication_schedules",

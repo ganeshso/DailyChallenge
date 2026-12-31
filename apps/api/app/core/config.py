@@ -26,6 +26,8 @@ class Settings(BaseSettings):
 
     # Database
     database_url: SecretStr | None = None
+    automation_enabled: bool = False
+    automation_database_url: SecretStr | None = None
 
     # Supabase authentication
     supabase_url: AnyHttpUrl | None = None

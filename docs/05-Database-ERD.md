@@ -1,6 +1,6 @@
 # Core Domain Database ERD
 
-DC-86 implements `challenge_publication_schedules` as described in [ADR-014](decisions/ADR-014-scheduling-and-automation.md) and [Database Design](04-Database-Design.md#dc-86-implemented-challenge-publication-schedules). The schedule is separate from challenge lifecycle and delivery state. A separate automation runner/cursor orchestration remains unimplemented.
+DC-86 implements `challenge_publication_schedules`, and DC-87 adds the internal `automation_stage_cursors` table for fair bounded continuation, as described in [ADR-014](decisions/ADR-014-scheduling-and-automation.md) and [Database Design](04-Database-Design.md#dc-87-automation-stage-cursors).
 
 DC-78 implements lifecycle settings and frozen participant/required-count columns on `challenges`. DC-83 implements `challenge_response_finalizations` and the history acceptance disposition. DC-80 implements original-poll closure evidence and the final group explanation outbox handoff; DC-84 implements per-student private explanation and congratulations intents with partial uniqueness and participant/finalization references.
 
@@ -13,6 +13,11 @@ This overlay combines implemented DC-78–84 data and lifecycle behavior. Revisi
 ```mermaid
 erDiagram
     CHALLENGES ||--o{ CHALLENGE_PARTICIPANTS : snapshots
+    AUTOMATION_STAGE_CURSORS {
+        text stage_key PK
+        text last_candidate_id
+        timestamptz updated_at
+    }
     CHALLENGES ||--o| CHALLENGE_PUBLICATION_SCHEDULES : schedule
     CHALLENGE_PUBLICATION_SCHEDULES ||--o{ CHALLENGE_SCHEDULE_AUTHORIZATION_EVENTS : records
     USER_PROFILES ||--o{ CHALLENGE_PUBLICATION_SCHEDULES : approves
