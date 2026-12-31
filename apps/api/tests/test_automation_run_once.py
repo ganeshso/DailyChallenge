@@ -96,7 +96,11 @@ def test_run_pass_uses_fixed_stage_order(monkeypatch):
         ),
     )
     monkeypatch.setattr(
-        run_once, "_inbound_candidate_page", lambda *_args, **_kwargs: [1]
+        run_once,
+        "_inbound_candidate_page",
+        lambda _sessions, *, event_kind, **_kwargs: [
+            claims_by_kind[event_kind][0].update_id
+        ],
     )
     monkeypatch.setattr(
         run_once,
@@ -138,6 +142,59 @@ def test_run_pass_uses_fixed_stage_order(monkeypatch):
     ]
 
 
+def test_inbound_processing_keeps_rotated_order_after_database_claims(
+    monkeypatch,
+):
+    page_order = [uuid4(), uuid4()]
+    database_claim_order = list(reversed(page_order))
+    processed = []
+    monkeypatch.setattr(
+        run_once,
+        "_acquire_run_lock",
+        lambda _sessions: _LockConnection(),
+    )
+    monkeypatch.setattr(
+        run_once,
+        "publish_due_schedules",
+        lambda *_args, **_kwargs: SimpleNamespace(published=0, failed=0),
+    )
+    monkeypatch.setattr(
+        run_once,
+        "_inbound_candidate_page",
+        lambda _sessions, *, event_kind, **_kwargs: (
+            page_order if event_kind == "private_identity_start" else []
+        ),
+    )
+    monkeypatch.setattr(
+        run_once,
+        "claim_due_inbound_updates",
+        lambda _sessions, *, event_kind, **_kwargs: (
+            [SimpleNamespace(update_id=value) for value in database_claim_order]
+            if event_kind == "private_identity_start"
+            else []
+        ),
+    )
+    monkeypatch.setattr(
+        run_once,
+        "process_private_start_claim",
+        lambda _sessions, _settings, claim: processed.append(claim.update_id) or True,
+    )
+    monkeypatch.setattr(
+        run_once,
+        "finalize_due_response_evidence",
+        lambda *_args, **_kwargs: 0,
+    )
+
+    result = run_once.run_pass(
+        Settings(_env_file=None, automation_enabled=True, telegram_webhook_bot_id=123),
+        lambda: _Session(),
+        monotonic=lambda: 1.0,
+    )
+
+    assert result.status == "completed"
+    assert processed == page_order
+
+
 def test_duplicate_run_exits_without_starting_stages(monkeypatch):
     monkeypatch.setattr(run_once, "_acquire_run_lock", lambda _sessions: None)
 
@@ -148,6 +205,26 @@ def test_duplicate_run_exits_without_starting_stages(monkeypatch):
 
     assert result.status == "already_running"
     assert result.stages == ()
+
+
+def test_invocation_window_starts_before_advisory_lock_acquisition(monkeypatch):
+    observed_windows = []
+
+    def reject_duplicate(_sessions):
+        observed_windows.append(runtime._run_window.get())
+        return None
+
+    monkeypatch.setattr(run_once, "_acquire_run_lock", reject_duplicate)
+    result = run_once.run_pass(
+        Settings(_env_file=None, automation_enabled=True, telegram_webhook_bot_id=123),
+        lambda: None,
+        monotonic=lambda: 100.0,
+    )
+
+    assert result.status == "already_running"
+    assert observed_windows[0].start_deadline == 145.0
+    assert observed_windows[0].hard_deadline == 150.0
+    assert runtime._run_window.get() is None
 
 
 def test_inbound_candidate_claim_is_capped_per_kind(monkeypatch):

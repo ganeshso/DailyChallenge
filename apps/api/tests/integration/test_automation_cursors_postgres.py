@@ -103,6 +103,44 @@ def test_unfinished_page_keeps_its_candidates_after_repeated_deadlines(
     assert restarted_page == candidate_ids[1:3]
 
 
+def test_one_processed_candidate_per_pass_rotates_through_all_candidates(
+    integration_session: Session,
+) -> None:
+    """A bounded page does not skip candidates when each pass handles one."""
+    candidate_ids = sorted(uuid4() for _ in range(10))
+    candidate_rows = values(
+        column("candidate_id", Uuid(as_uuid=True)), name="dc87_one_at_a_time"
+    ).data([(candidate_id,) for candidate_id in candidate_ids])
+    sessions = sessionmaker(
+        bind=integration_session.connection(),
+        expire_on_commit=False,
+        join_transaction_mode="create_savepoint",
+    )
+    cursor_key = f"test:one-at-a-time:{uuid4().hex}"
+    statement = select(candidate_rows.c.candidate_id)
+    with sessions() as session:
+        advance_candidate_cursor(session, cursor_key, candidate_ids[6])
+        session.commit()
+    processed = []
+
+    for _ in candidate_ids:
+        page = rotating_candidate_page(
+            sessions,
+            stage_key=cursor_key,
+            candidate_key=candidate_rows.c.candidate_id,
+            statement=statement,
+            limit=4,
+            advance=False,
+        )
+        candidate_id = page[0]
+        processed.append(candidate_id)
+        with sessions() as session:
+            advance_candidate_cursor(session, cursor_key, candidate_id)
+            session.commit()
+
+    assert processed == candidate_ids[7:] + candidate_ids[:7]
+
+
 def test_automation_cursor_table_has_rls_and_no_browser_grants(
     integration_session: Session,
 ) -> None:
@@ -186,7 +224,12 @@ def test_deadline_expiry_releases_lock_for_the_next_invocation(
         _env_file=None, automation_enabled=True, telegram_webhook_bot_id=123
     )
     started = monotonic()
-    monkeypatch.setattr(runtime, "monotonic", lambda: started + 50)
+    expire_pass = [False]
+
+    def runtime_clock():
+        return started + 50 if expire_pass[0] else monotonic()
+
+    monkeypatch.setattr(runtime, "monotonic", runtime_clock)
 
     def enforce_deadline(*_args, **_kwargs):
         runtime.check_statement_window()
@@ -194,6 +237,7 @@ def test_deadline_expiry_releases_lock_for_the_next_invocation(
     event.listen(migrated_integration_engine, "before_cursor_execute", enforce_deadline)
 
     def expired_publication(*_args, **_kwargs):
+        expire_pass[0] = True
         with sessions() as session:
             session.execute(text("SELECT 1"))
         return SimpleNamespace(published=0, failed=0)

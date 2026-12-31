@@ -113,16 +113,16 @@ def close_due_participation_challenges(
                 Challenge.lifecycle_policy_version == "participation-v1",
                 Challenge.status == "published",
             )
-            .order_by(
-                *(
-                    [Challenge.id]
-                    if candidate_limit is not None
-                    else [Challenge.learning_group_id, Challenge.id]
-                )
-            )
+            .order_by(Challenge.learning_group_id, Challenge.id)
             .execution_options(populate_existing=True)
             .with_for_update(skip_locked=True)
         ).all()
+        if candidate_limit is not None:
+            candidate_order = {
+                challenge_id: index
+                for index, challenge_id in enumerate(candidate_ids or [])
+            }
+            challenge_rows.sort(key=lambda challenge: candidate_order[challenge.id])
         now = session.scalar(select(func.clock_timestamp()))
         for challenge in challenge_rows:
             if closed_count >= limit:

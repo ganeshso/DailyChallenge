@@ -153,14 +153,57 @@ def finalize_due_response_evidence(
         if max_participant_rows is not None and not 1 <= max_participant_rows <= 200:
             raise ValueError("invalid_finalization_participant_limit")
         associations = session.execute(association_statement).all()
+        automation_challenges: dict[UUID, Challenge] = {}
+        automation_participants: dict[UUID, list[ChallengeParticipant]] = {}
+        if max_associations is not None:
+            candidate_order = {
+                challenge_id: index
+                for index, challenge_id in enumerate(candidate_ids or [])
+            }
+            associations.sort(key=lambda pair: candidate_order[pair[1].challenge_id])
+            # Acquire challenge locks by challenge UUID, then each challenge's
+            # participant locks by student UUID. Page order is restored only
+            # after these established database lock orders are complete.
+            for challenge_id in sorted(candidate_order):
+                challenge = session.scalar(
+                    select(Challenge)
+                    .where(Challenge.id == challenge_id)
+                    .with_for_update()
+                    .execution_options(populate_existing=True)
+                )
+                if challenge is None:
+                    continue
+                automation_challenges[challenge_id] = challenge
+                selected_students = participant_pages.get(challenge_id, [])
+                locked_participants = session.scalars(
+                    select(ChallengeParticipant)
+                    .where(
+                        ChallengeParticipant.challenge_id == challenge_id,
+                        ChallengeParticipant.student_id.in_(selected_students),
+                    )
+                    .order_by(ChallengeParticipant.student_id)
+                    .with_for_update()
+                ).all()
+                participant_order = {
+                    student_id: index
+                    for index, student_id in enumerate(selected_students)
+                }
+                locked_participants.sort(
+                    key=lambda participant: participant_order[participant.student_id]
+                )
+                automation_participants[challenge_id] = locked_participants
         for association, publication in associations:
             if should_continue is not None and not should_continue():
                 break
-            challenge = session.scalar(
-                select(Challenge)
-                .where(Challenge.id == publication.challenge_id)
-                .with_for_update()
-                .execution_options(populate_existing=True)
+            challenge = (
+                automation_challenges.get(publication.challenge_id)
+                if max_associations is not None
+                else session.scalar(
+                    select(Challenge)
+                    .where(Challenge.id == publication.challenge_id)
+                    .with_for_update()
+                    .execution_options(populate_existing=True)
+                )
             )
             if (
                 challenge is None
@@ -178,21 +221,18 @@ def finalize_due_response_evidence(
                 else challenge.closes_at
             )
             now = session.scalar(select(func.clock_timestamp()))
-            participant_statement = (
-                select(ChallengeParticipant)
-                .where(ChallengeParticipant.challenge_id == challenge.id)
-                .order_by(ChallengeParticipant.student_id)
-                .with_for_update()
-            )
             if max_participant_rows is not None:
                 remaining = max_participant_rows - scanned_participants
                 if remaining <= 0:
                     break
-                selected_students = participant_pages.get(challenge.id, [])
-                participant_statement = participant_statement.where(
-                    ChallengeParticipant.student_id.in_(selected_students)
-                )
-            participants = session.scalars(participant_statement).all()
+                participants = automation_participants.get(challenge.id, [])
+            else:
+                participants = session.scalars(
+                    select(ChallengeParticipant)
+                    .where(ChallengeParticipant.challenge_id == challenge.id)
+                    .order_by(ChallengeParticipant.student_id)
+                    .with_for_update()
+                ).all()
             limit_reached = False
             for participant in participants:
                 if should_continue is not None and not should_continue():
@@ -450,6 +490,11 @@ def _stage_due_incorrect_explanations(
             ChallengeResponseFinalization.student_id.in_(student_ids)
         )
     rows = session.scalars(statement).all()
+    if student_ids is not None:
+        student_order = {
+            student_id: index for index, student_id in enumerate(student_ids)
+        }
+        rows.sort(key=lambda row: student_order[row.student_id])
     return sum(
         _stage_due_incorrect_explanation(session, challenge, row) for row in rows
     )

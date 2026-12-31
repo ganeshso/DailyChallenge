@@ -104,8 +104,10 @@ def _acquire_run_lock(sessions: sessionmaker[Session]) -> Connection | None:
         ).scalar_one()
         connection.commit()
     except Exception:
-        connection.rollback()
-        connection.close()
+        try:
+            connection.invalidate()
+        finally:
+            connection.close()
         raise
     if not acquired:
         connection.close()
@@ -152,15 +154,16 @@ def run_pass(
     if settings.telegram_webhook_bot_id is None:
         return RunResult(run_id, "configuration_missing")
 
-    lock_connection = _acquire_run_lock(sessions)
-    if lock_connection is None:
-        return RunResult(run_id, "already_running")
-
     started = monotonic()
     deadline_token = begin_run_window(started)
+    lock_connection: Connection | None = None
     results: list[StageResult] = []
     provider_account_id = str(settings.telegram_webhook_bot_id)
     try:
+        lock_connection = _acquire_run_lock(sessions)
+        if lock_connection is None:
+            return RunResult(run_id, "already_running")
+
         if _stage_allowed(started, monotonic):
             with sessions() as session:
                 publication = publish_due_schedules(
@@ -205,6 +208,10 @@ def run_pass(
                 event_kind=event_kind,
                 candidate_ids=candidate_ids,
             )
+            candidate_order = {
+                candidate_id: index for index, candidate_id in enumerate(candidate_ids)
+            }
+            claims = sorted(claims, key=lambda claim: candidate_order[claim.update_id])
             processed = failed = 0
             for claim in claims:
                 if not _stage_allowed(started, monotonic):
@@ -250,7 +257,10 @@ def run_pass(
     except Exception:
         return RunResult(run_id, "failed", tuple(results))
     finally:
-        _release_run_lock(lock_connection, deadline_token)
+        if lock_connection is not None:
+            _release_run_lock(lock_connection, deadline_token)
+        else:
+            end_run_window(deadline_token)
 
 
 def main(argv: Sequence[str] | None = None) -> int:
