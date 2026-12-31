@@ -22,6 +22,7 @@ from app.modules.challenges.lifecycle_service import (
     close_published_challenge_in_session,
 )
 from app.modules.challenges.models import Challenge, ChallengeParticipant
+from app.modules.messaging import finalization_service
 from app.modules.messaging.contracts import (
     ClosePollResult,
     PollOption,
@@ -4911,3 +4912,60 @@ def test_private_explanation_does_not_accelerate_at_closure_and_holds_revoked_id
     integration_session.expire(private_event)
     assert private_event.delivery_status == "pending"
     assert private_event.attempt_count == 0
+
+
+def test_automation_private_explanation_rechecks_large_participant_set_fairly(
+    integration_session: Session,
+    profile_identity: UUID,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Automation bounds reevaluation and resumes across participant pages."""
+    now = integration_session.scalar(select(func.clock_timestamp()))
+    bot_id = 8_000_000_000 + uuid4().int % 900_000_000
+    challenge, identity, _, _, _ = _make_scenario(
+        integration_session,
+        profile_identity,
+        lifecycle_policy_version="participation-v1",
+        bot_id=bot_id,
+        account_id=str(bot_id),
+        extra_participants=204,
+        option_ids=[1],
+        persistent_ids=["stable-second"],
+        publication_at=now - timedelta(minutes=5),
+        identity_verified_at=now - timedelta(minutes=10),
+        explanation="Bounded participant explanation.",
+    )
+    assert identity is not None
+    sessions = sessionmaker(
+        bind=integration_session.connection(),
+        class_=Session,
+        expire_on_commit=False,
+        join_transaction_mode="create_savepoint",
+    )
+    observed_pages: list[tuple[UUID, ...]] = []
+    stage_explanations = finalization_service._stage_due_incorrect_explanations
+
+    def record_page(session, challenge_row, *, student_ids=None):
+        assert student_ids is not None
+        observed_pages.append(tuple(student_ids))
+        return stage_explanations(session, challenge_row, student_ids=student_ids)
+
+    monkeypatch.setattr(
+        finalization_service, "_stage_due_incorrect_explanations", record_page
+    )
+
+    for _ in range(3):
+        finalize_due_response_evidence(
+            sessions,
+            provider_account_id=identity.provider_account_id,
+            max_associations=1,
+            max_participant_rows=100,
+        )
+
+    assert [len(page) for page in observed_pages] == [100, 100, 100]
+    assert set(observed_pages[0]).isdisjoint(observed_pages[1])
+    assert len(set().union(*map(set, observed_pages))) == 205
+    assert (
+        len(set(observed_pages[2]) - set(observed_pages[0]) - set(observed_pages[1]))
+        == 5
+    )

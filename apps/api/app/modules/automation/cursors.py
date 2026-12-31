@@ -13,8 +13,9 @@ def rotating_candidate_page(
     candidate_key,
     statement: Select,
     limit: int,
+    advance: bool = True,
 ) -> list:
-    """Advance a durable keyset cursor before returning a bounded candidate page."""
+    """Read a bounded page and optionally advance its durable keyset cursor."""
     with sessions() as session:
         cursor = session.get(AutomationStageCursor, stage_key)
         last_key = cursor.last_candidate_id if cursor is not None else None
@@ -35,10 +36,16 @@ def rotating_candidate_page(
                     wrap.order_by(candidate_key).limit(limit - len(page))
                 ).all()
             )
-        if page:
-            if cursor is None:
-                cursor = AutomationStageCursor(stage_key=stage_key)
-                session.add(cursor)
-            cursor.last_candidate_id = str(page[-1])
+        if page and advance:
+            advance_candidate_cursor(session, stage_key, page[-1])
             session.commit()
         return page
+
+
+def advance_candidate_cursor(session: Session, stage_key: str, candidate_id) -> None:
+    """Checkpoint one completed candidate in the caller's transaction."""
+    cursor = session.get(AutomationStageCursor, stage_key)
+    if cursor is None:
+        cursor = AutomationStageCursor(stage_key=stage_key)
+        session.add(cursor)
+    cursor.last_candidate_id = str(candidate_id)

@@ -1,13 +1,16 @@
 """Manual one-shot finalization from complete immutable receipt evidence."""
 
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from datetime import datetime, timedelta
 from uuid import UUID
 
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session, sessionmaker
 
-from app.modules.automation.cursors import rotating_candidate_page
+from app.modules.automation.cursors import (
+    advance_candidate_cursor,
+    rotating_candidate_page,
+)
 from app.modules.challenges.lifecycle_service import (
     close_due_participation_challenges,
 )
@@ -93,6 +96,7 @@ def finalize_due_response_evidence(
                 .distinct()
             ),
             limit=max_associations,
+            advance=False,
         )
         if should_continue is not None and not should_continue():
             return 0
@@ -116,6 +120,7 @@ def finalize_due_response_evidence(
                     ChallengeParticipant.challenge_id == challenge_id
                 ),
                 limit=page_limit,
+                advance=False,
             )
             remaining -= len(participant_pages[challenge_id])
     if should_continue is not None and not should_continue():
@@ -162,6 +167,10 @@ def finalize_due_response_evidence(
                 or challenge.published_at is None
                 or challenge.answer_revision_minutes is None
             ):
+                if max_associations is not None:
+                    advance_candidate_cursor(
+                        session, "finalization", publication.challenge_id
+                    )
                 continue
             cutoff = (
                 min(challenge.closes_at, challenge.closed_at)
@@ -190,6 +199,7 @@ def finalize_due_response_evidence(
                     limit_reached = True
                     break
                 scanned_participants += 1
+                participant_stage = f"finalization-participants:{challenge.id}"
                 existing = session.scalar(
                     select(ChallengeResponseFinalization.id).where(
                         ChallengeResponseFinalization.challenge_id == challenge.id,
@@ -198,6 +208,10 @@ def finalize_due_response_evidence(
                     )
                 )
                 if existing is not None:
+                    if max_participant_rows is not None:
+                        advance_candidate_cursor(
+                            session, participant_stage, participant.student_id
+                        )
                     continue
                 histories = session.scalars(
                     select(ChallengeResponseHistory)
@@ -240,6 +254,10 @@ def finalize_due_response_evidence(
                     evidence_limit=evidence_limit,
                     provider_account_id=provider_account_id,
                 ):
+                    if max_participant_rows is not None:
+                        advance_candidate_cursor(
+                            session, participant_stage, participant.student_id
+                        )
                     continue
                 if first_answer_at is None:
                     finalization = ChallengeResponseFinalization(
@@ -255,6 +273,10 @@ def finalize_due_response_evidence(
                         if history.received_at < deadline
                     ]
                     if not eligible:
+                        if max_participant_rows is not None:
+                            advance_candidate_cursor(
+                                session, participant_stage, participant.student_id
+                            )
                         continue
                     maximum = max(
                         (history.sequence_epoch, history.provider_sequence)
@@ -267,6 +289,10 @@ def finalize_due_response_evidence(
                         == maximum
                     ]
                     if len(terminal) != 1:
+                        if max_participant_rows is not None:
+                            advance_candidate_cursor(
+                                session, participant_stage, participant.student_id
+                            )
                         continue
                     selected = terminal[0]
                     finalization = ChallengeResponseFinalization(
@@ -283,6 +309,10 @@ def finalize_due_response_evidence(
                 session.add(finalization)
                 session.flush()
                 finalized += 1
+                if max_participant_rows is not None:
+                    advance_candidate_cursor(
+                        session, participant_stage, participant.student_id
+                    )
                 if finalized >= limit:
                     limit_reached = True
                     break
@@ -293,10 +323,20 @@ def finalize_due_response_evidence(
                 stage_final_group_explanation_if_ready(session, challenge)
             else:
                 _stage_due_participation_encouragement(session, challenge)
-            _stage_due_incorrect_explanations(session, challenge)
+            _stage_due_incorrect_explanations(
+                session,
+                challenge,
+                student_ids=(
+                    participant_pages.get(challenge.id, [])
+                    if max_participant_rows is not None
+                    else None
+                ),
+            )
             if limit_reached:
                 session.commit()
                 break
+            if max_associations is not None:
+                advance_candidate_cursor(session, "finalization", challenge.id)
         session.commit()
     if should_continue is None or should_continue():
         close_due_participation_challenges(
@@ -386,9 +426,14 @@ def _stage_due_participation_encouragement(
     return True
 
 
-def _stage_due_incorrect_explanations(session: Session, challenge: Challenge) -> int:
+def _stage_due_incorrect_explanations(
+    session: Session,
+    challenge: Challenge,
+    *,
+    student_ids: Sequence[UUID] | None = None,
+) -> int:
     """Reevaluate finalized incorrect answers on time and participation progress."""
-    rows = session.scalars(
+    statement = (
         select(ChallengeResponseFinalization)
         .where(
             ChallengeResponseFinalization.challenge_id == challenge.id,
@@ -397,7 +442,14 @@ def _stage_due_incorrect_explanations(session: Session, challenge: Challenge) ->
             ChallengeResponseFinalization.outcome == "answered",
         )
         .order_by(ChallengeResponseFinalization.student_id)
-    ).all()
+    )
+    if student_ids is not None:
+        if not student_ids:
+            return 0
+        statement = statement.where(
+            ChallengeResponseFinalization.student_id.in_(student_ids)
+        )
+    rows = session.scalars(statement).all()
     return sum(
         _stage_due_incorrect_explanation(session, challenge, row) for row in rows
     )

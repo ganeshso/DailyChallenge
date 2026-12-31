@@ -224,7 +224,11 @@ def claim_due_inbound_updates(
         if event_kind is not None:
             statement = statement.where(MessagingInboundUpdate.event_kind == event_kind)
         if candidate_ids is not None:
-            statement = statement.where(MessagingInboundUpdate.id.in_(candidate_ids))
+            statement = (
+                statement.order_by(None)
+                .where(MessagingInboundUpdate.id.in_(candidate_ids))
+                .order_by(MessagingInboundUpdate.id)
+            )
         rows = session.scalars(statement).all()
         for row in rows:
             token = uuid4()

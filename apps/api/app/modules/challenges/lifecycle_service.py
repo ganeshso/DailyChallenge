@@ -6,7 +6,10 @@ from datetime import datetime
 from sqlalchemy import func, or_, select
 from sqlalchemy.orm import Session, sessionmaker
 
-from app.modules.automation.cursors import rotating_candidate_page
+from app.modules.automation.cursors import (
+    advance_candidate_cursor,
+    rotating_candidate_page,
+)
 from app.modules.challenges.models import Challenge, ChallengeParticipant
 from app.modules.groups.models import LearningGroup
 from app.modules.messaging import repository as outbox_repository
@@ -69,6 +72,7 @@ def close_due_participation_challenges(
                 ),
             ),
             limit=candidate_limit,
+            advance=False,
         )
         if should_continue is not None and not should_continue():
             return 0
@@ -109,7 +113,13 @@ def close_due_participation_challenges(
                 Challenge.lifecycle_policy_version == "participation-v1",
                 Challenge.status == "published",
             )
-            .order_by(Challenge.learning_group_id, Challenge.id)
+            .order_by(
+                *(
+                    [Challenge.id]
+                    if candidate_limit is not None
+                    else [Challenge.learning_group_id, Challenge.id]
+                )
+            )
             .execution_options(populate_existing=True)
             .with_for_update(skip_locked=True)
         ).all()
@@ -146,9 +156,13 @@ def close_due_participation_challenges(
                 and answered_count >= challenge.early_completion_required_count
             )
             if now < challenge.closes_at and not early_completion_reached:
+                if candidate_limit is not None:
+                    advance_candidate_cursor(session, "closure", challenge.id)
                 continue
             close_published_challenge_in_session(session, challenge, closed_at=now)
             closed_count += 1
+            if candidate_limit is not None:
+                advance_candidate_cursor(session, "closure", challenge.id)
         session.commit()
     return closed_count
 

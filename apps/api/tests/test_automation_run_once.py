@@ -1,4 +1,5 @@
 from types import SimpleNamespace
+from uuid import uuid4
 
 import pytest
 
@@ -12,6 +13,12 @@ class _Session:
 
     def scalar(self, *_args, **_kwargs):
         return self.locked
+
+    def get(self, *_args, **_kwargs):
+        return None
+
+    def add(self, *_args, **_kwargs):
+        return None
 
     def execute(self, *_args, **_kwargs):
         return None
@@ -33,8 +40,14 @@ class _Session:
 
 
 class _LockConnection:
+    def __init__(self, released=True):
+        self.released = released
+        self.invalidated = False
+        self.closed = False
+
     def execute(self, *_args, **_kwargs):
-        return None
+        runtime.check_statement_window()
+        return SimpleNamespace(scalar_one=lambda: self.released)
 
     def commit(self):
         return None
@@ -43,7 +56,10 @@ class _LockConnection:
         return None
 
     def close(self):
-        return None
+        self.closed = True
+
+    def invalidate(self):
+        self.invalidated = True
 
 
 def test_run_pass_is_disabled_by_default():
@@ -56,9 +72,9 @@ def test_run_pass_is_disabled_by_default():
 def test_run_pass_uses_fixed_stage_order(monkeypatch):
     calls = []
     claims_by_kind = {
-        "private_identity_start": ["proof"],
-        "poll_answer": ["answer"],
-        "poll_state": ["state"],
+        "private_identity_start": [SimpleNamespace(update_id=uuid4())],
+        "poll_answer": [SimpleNamespace(update_id=uuid4())],
+        "poll_state": [SimpleNamespace(update_id=uuid4())],
     }
 
     monkeypatch.setattr(
@@ -230,3 +246,24 @@ def test_database_statement_gate_stops_at_45_and_50_seconds(monkeypatch):
             runtime.check_statement_window()
     finally:
         runtime.end_run_window(token)
+
+
+def test_deadline_expiry_does_not_block_lock_cleanup(monkeypatch):
+    token = runtime.begin_run_window(10.0)
+    monkeypatch.setattr(runtime, "monotonic", lambda: 100.0)
+    connection = _LockConnection()
+
+    run_once._release_run_lock(connection, token)
+
+    assert connection.closed
+    assert not connection.invalidated
+
+
+def test_unconfirmed_lock_release_invalidates_the_connection():
+    token = runtime.begin_run_window(10.0)
+    connection = _LockConnection(released=False)
+
+    run_once._release_run_lock(connection, token)
+
+    assert connection.invalidated
+    assert connection.closed

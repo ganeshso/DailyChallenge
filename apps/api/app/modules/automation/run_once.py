@@ -15,7 +15,10 @@ from sqlalchemy.orm import Session, sessionmaker
 
 from app.core.config import Settings, get_settings
 from app.core.database import get_automation_session_factory
-from app.modules.automation.cursors import rotating_candidate_page
+from app.modules.automation.cursors import (
+    advance_candidate_cursor,
+    rotating_candidate_page,
+)
 from app.modules.automation.runtime import (
     AutomationDeadlineReached,
     begin_run_window,
@@ -66,6 +69,7 @@ def _inbound_candidate_page(
             )
         ),
         limit=INBOUND_CANDIDATES_PER_KIND,
+        advance=False,
     )
 
 
@@ -107,6 +111,28 @@ def _acquire_run_lock(sessions: sessionmaker[Session]) -> Connection | None:
         connection.close()
         return None
     return connection
+
+
+def _release_run_lock(connection: Connection, deadline_token) -> None:
+    """Disable deadline hooks, confirm unlock, and discard uncertain sessions."""
+    end_run_window(deadline_token)
+    try:
+        released = connection.execute(
+            text("SELECT pg_advisory_unlock(hashtextextended(:lock_key, 0))"),
+            {"lock_key": RUN_LOCK_KEY},
+        ).scalar_one()
+        if released is not True:
+            raise RuntimeError("automation_lock_release_unconfirmed")
+        connection.commit()
+    except Exception:
+        # A pooled session lock survives rollback. Discarding the physical
+        # connection makes PostgreSQL release it before the pool can reuse it.
+        try:
+            connection.invalidate()
+        except SQLAlchemyError:
+            pass
+    finally:
+        connection.close()
 
 
 def _stage_allowed(started: float, now: Callable[[], float]) -> bool:
@@ -193,6 +219,13 @@ def run_pass(
                     owned = process_poll_state_claim(
                         sessions, claim, provider_account_id=provider_account_id
                     )
+                with sessions() as session:
+                    advance_candidate_cursor(
+                        session,
+                        f"inbound:{event_kind}",
+                        claim.update_id,
+                    )
+                    session.commit()
                 processed += int(owned)
                 failed += int(not owned)
             terminal_work += processed + failed
@@ -217,17 +250,7 @@ def run_pass(
     except Exception:
         return RunResult(run_id, "failed", tuple(results))
     finally:
-        try:
-            lock_connection.execute(
-                text("SELECT pg_advisory_unlock(hashtextextended(:lock_key, 0))"),
-                {"lock_key": RUN_LOCK_KEY},
-            )
-            lock_connection.commit()
-        except (SQLAlchemyError, AutomationDeadlineReached):
-            lock_connection.rollback()
-        finally:
-            lock_connection.close()
-            end_run_window(deadline_token)
+        _release_run_lock(lock_connection, deadline_token)
 
 
 def main(argv: Sequence[str] | None = None) -> int:
