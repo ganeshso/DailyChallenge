@@ -1,13 +1,13 @@
 # Teacher Dashboard Design (DC-90)
 
-**Status:** Proposed design; product-owner approval is required before implementation.
+**Status:** Accepted architecture and product decisions (2 January 2027); implementation follows DC-91–DC-95.
 **Scope:** Staff web application architecture and UX. The existing public student landing page remains separate and unchanged.
 
 ## Goals and boundaries
 
 The staff experience supports Teachers and Admins in managing learning groups, rosters, question content, daily challenges, publication schedules, and settled performance. The browser is a FastAPI client. It does not query API-owned tables through Supabase, and it never receives service-role credentials. FastAPI remains authoritative for active profile, stored role, resource ownership, lifecycle readiness, and reporting scope.
 
-The current `apps/web` is a Next.js 16 App Router scaffold with React 19, TypeScript, Tailwind CSS 4, and no authentication or API integration. Keep the current `/` public landing route. Staff routes live below `/staff`; a later product decision may choose different labels, but route and permission behavior should remain equivalent.
+The current `apps/web` is a Next.js 16 App Router scaffold with React 19, TypeScript, Tailwind CSS 4, and no authentication or API integration. Keep the current `/` public landing route. Staff routes live below the approved `/staff` prefix, with **Learning Management** as the approved navigation label. Protected staff content is not rendered before the user session and active Admin or Teacher role are verified. FastAPI remains the authoritative authorization boundary and checks role and resource ownership on every request.
 
 ## Navigation and routes
 
@@ -20,17 +20,18 @@ The current `apps/web` is a Next.js 16 App Router scaffold with React 19, TypeSc
 | `/staff/learning/classes` | Class catalog | Read | Manage |
 | `/staff/learning/students` | Shared student roster | Manage | Manage, including profile links |
 | `/staff/learning/subjects` | Subject/topic catalog | Read subjects, manage topics | Manage |
-| `/staff/questions` | Question bank | Manage | Manage |
+| `/staff/questions` | Question bank | Create drafts; edit own draft/in-review; submit own draft; use supported transitions; archive own questions | Create drafts; edit any draft/in-review; use supported lifecycle transitions |
 | `/staff/challenges` | Challenge list | Owned groups | All groups |
 | `/staff/challenges/[challengeId]` | Challenge detail and lifecycle | Owned groups | All groups |
 | `/staff/challenges/[challengeId]/schedule` | Publication schedule | Owned groups | All groups |
 | `/staff/reports/groups/[groupId]` | Settled group leaderboard | Owned groups | All groups |
+| `/staff/reports/groups/[groupId]/topics` | Settled topic performance | Owned groups | All groups |
 | `/staff/reports/groups/[groupId]/students/[studentId]` | Settled student progress | Owned groups | All groups |
 | `/staff/admin/telegram-mappings` | Group provider mappings | Read owned mappings | Read and manage all |
 | `/staff/admin/student-identities` | Student Telegram identity links | Hidden | Admin only |
 | `/staff/profile` | Own profile | Yes | Yes |
 
-Navigation is role-aware for usability, but a hidden item is never treated as access control. A user with both roles sees the union of permitted navigation. Teacher lists and selectors show only server-authorized owned resources. Admin-only actions are disabled or omitted for Teachers and remain enforced by the API.
+After session and active staff-role verification, navigation is role-aware for usability, but a hidden item is never treated as access control. A user with both roles sees the union of permitted navigation. Teacher lists and selectors show only server-authorized owned resources. Admin-only actions are disabled or omitted for Teachers and remain enforced by the API.
 
 ## Low-fidelity wireframes
 
@@ -54,7 +55,7 @@ Navigation is role-aware for usability, but a hidden item is never treated as ac
  * Admin-only items. Mobile: menu button opens an accessible drawer.
 ```
 
-Dashboard cards are summaries, not a second source of truth. Until a dashboard aggregate API exists, use modest counts from existing bounded list APIs and omit metrics that cannot be computed correctly. Never infer participation or correctness from current roster membership or raw answer data.
+Dashboard cards use an authorized dashboard summary API delivered in DC-94. Never infer participation or correctness from current roster membership or raw answer data. Group filters scope summaries and reports to groups the API authorizes for the caller.
 
 ### Learning management
 
@@ -88,7 +89,7 @@ Editor: class, topic, prompt, options (one correct), explanation,
         preview, save draft, lifecycle action with confirmation.
 ```
 
-Correctness is visible only in this authenticated staff surface because the staff question response explicitly includes `is_correct`. Do not reuse that response in student routes, public landing data, analytics payloads, or client logs. Publishing/review transitions must match actual API rules; the UI cannot silently approve a question as a side effect of scheduling.
+Question API authorization and lifecycle rules are reflected in the controls: both roles can create drafts; Teachers edit only their own draft or in-review questions, submit their own complete drafts for review, and archive only their own questions. Admins can edit any draft or in-review question. Supported lifecycle transitions remain enforced by FastAPI; moving to review or publication requires complete options and publication only follows an in-review state. Correctness is visible only in the authenticated staff question editor because the staff response explicitly includes `is_correct`. Do not reuse that response in student routes, public landing data, analytics payloads, or client logs. Scheduling cannot silently approve a question.
 
 ### Challenges and schedule
 
@@ -122,6 +123,10 @@ Settled challenges: N   Answer rate: %   Correctness: %
 └──────┴──────────────┴────────┴─────────┴──────────┴──────────────┘
 Select a student → settled progress detail; no option text or key.
 
+Topic performance (DC-94): [Group ▾] settled topics table with participant
+denominator, answered/correct counts, answer and correctness rates, and
+settled challenge count. No advanced date filters, exports, or pagination.
+
 Admin: staff/identity operations (only where API contract exists),
        Telegram mappings (verification state, never bot secret/token).
 ```
@@ -152,7 +157,7 @@ Keep pages mostly server-rendered where useful; use client components for intera
 5. The browser calls FastAPI only. It does not access API-owned tables via Supabase client or rely on RLS as a substitute for API authorization. RLS and browser-role restrictions remain defense in depth.
 6. Never put question keys, student selections, inbound payloads, Telegram credentials, or raw provider errors in client logs, URLs, telemetry, or error UI. Staff question editing is an authorized exception for viewing the key in context; reporting APIs return aggregates and settled evidence only.
 
-Use same-origin deployment/proxy configuration where available. If cross-origin deployment is required, allow only the explicit web origin and required headers/methods. CSRF protections must be reviewed if auth moves to cookies; bearer requests must not be copied into server-rendered caches. On 401 clear the session and return to sign-in; on 403 show access denied; never optimistically grant a role from client state.
+Configure explicit local CORS origins and only the required methods/headers. Prefer same-origin production deployment/proxying; if production is cross-origin, allow only the explicit deployed web origin. CSRF protections must be reviewed if auth moves to cookies; bearer requests must not be copied into server-rendered caches. On 401 clear the session and return to sign-in; on 403 show access denied; never optimistically grant a role from client state.
 
 ## Role and permission matrix
 
@@ -162,7 +167,9 @@ Use same-origin deployment/proxy configuration where available. If cross-origin 
 | Create/update classes and subjects | No | Yes |
 | Manage topics, students, groups, membership | Yes, API scope applies | Yes |
 | Set/clear student profile association | No | Yes |
-| Read/write question bank | Yes | Yes |
+| Create question drafts | Yes | Yes |
+| Edit questions | Own draft/in-review only | Any draft/in-review |
+| Question lifecycle | Submit own draft; publish in-review questions; archive own published questions; API validates transitions | Publish in-review questions; archive published questions; API validates transitions |
 | Manage challenge and publication schedule | Owned groups | All groups |
 | Approve/revoke schedule automation | Owned groups | All groups |
 | Settle closed challenge | Owned groups, readiness enforced | All groups, readiness enforced |
@@ -187,16 +194,17 @@ All paths are prefixed `/api/v1`. Existing endpoints are authenticated with a Su
 | Schedules | `/challenges/{id}/publication-schedule` plus reapprove/pause/resume/cancel/revoke-automation | Explicit versioned approval and authorization |
 | Settlement | `POST /challenges/{id}/settle` | Closed/readiness gates remain server-authoritative |
 | Reports | `/groups/{id}/leaderboard`; `/groups/{id}/students/{id}/progress` | All-time settled evidence; no date range or pagination today |
+| Dashboard and topic reports | DC-94 authorized summary and settled topic-performance read models (new API work) | Group-scoped; topic metrics use immutable participant and settlement ledger evidence |
 | Telegram mappings | `/groups/{id}/telegram-mapping` | Read staff-scoped; mutation Admin-only |
 | Identity operations | `/admin/students/{id}/telegram-identity-link` and revoke route | Admin-only; deep link is one-time/no-store; omit from routine UI telemetry |
 
-**Minimum API gaps for useful aggregate dashboard/reporting:**
+**DC-94 API work required for useful aggregate dashboard/reporting**
 
-1. Add a role/ownership-scoped dashboard summary read model for counts of groups, challenge lifecycle buckets, due/paused schedule counts and recent settled activity. Return only aggregates and authorized resource IDs/labels; do not expose inbox diagnostics or student answer evidence. Without it, dashboard cards should link to lists and avoid expensive client-side aggregation.
-2. Add a settled topic-performance read model if product confirms topic comparison is required. It must aggregate only committed settlement participant/ledger evidence joined to the immutable challenge question/topic reference, preserve group ownership, disclose denominator and null-rate semantics, and exclude unsettled/current answers. No such endpoint exists now.
-3. Add staff listing/role assignment endpoints only if staff administration means managing other staff accounts. Current `/users/me` supports only self profile; no staff directory or role mutation API exists. Until separately designed and authorized, “Staff administration” is limited to own profile and existing Admin-only student identity/mapping operations, not staff account management.
+1. Add an authorized dashboard summary read model for essential group and challenge lifecycle summaries. Return only aggregates and authorized resource IDs/labels; do not expose inbox diagnostics or student answer evidence.
+2. Add a settled topic-performance read model. It must aggregate only committed settlement participant/ledger evidence joined to the immutable challenge question/topic reference, preserve group ownership, disclose denominator and null-rate semantics, and exclude unsettled/current answers.
+3. Defer staff listing/role assignment endpoints. Current `/users/me` supports only self profile; staff administration in this sequence is limited to own profile and existing Admin-only student identity/mapping operations.
 
-Do not add API changes as part of this design-only work.
+DC-90 remains documentation-only. DC-94 is the approved implementation story for the two reporting APIs above; no API behavior is added by this design update.
 
 ## Reporting definitions
 
@@ -205,29 +213,27 @@ Do not add API changes as part of this design-only work.
 - **Answered / incorrect / correct / retracted / unanswered:** use the settled point ledger outcome counts and the accepted read model definitions. `unanswered` includes final no-response; retracted is separately shown and is a subset of unanswered participation semantics as documented by the API.
 - **Answer rate:** answered / settled participant challenges; null if denominator is zero.
 - **Correctness rate:** correct / answered; null if no answers exist.
+- **Topic performance:** aggregate only settled challenge ledger outcomes by the immutable topic reference of each challenge's question. State settled participant-challenge denominator, answered and correct counts, and nullable answer/correctness rates; exclude drafts, unsettled challenges, and current roster/response state.
 - **Points:** sum immutable settled `PointTransaction.points`, including explicit zero-point outcomes.
 - **Daily Star:** settled challenge award count; **Maths Explorer:** one-time learning-group milestone award. Read persisted badge counts, do not rederive in the browser.
-- Existing reports are all-time and not paginated. Add date filters/exports only with a separately scoped API contract and explicit timezone/denominator decisions.
+- Start with group filters and the existing all-time leaderboard model. Advanced date filters, exports, and pagination are deferred. DC-94 settled topic-performance results must include clear denominator and null-rate semantics.
 
 ## Loading, empty, and error behavior
 
 Use skeletons only for stable page structure; mark busy regions and keep an announced textual loading label. Empty states distinguish “no records” from “filters returned none” and offer a relevant clear/create action only when authorized. Errors show a short safe message and retry for transient reads; preserve form input and map FastAPI 422 field errors. Handle 401 by reauthentication, 403 with access denied, 404 with unavailable/not found, 409 as stale state or lifecycle conflict with refresh guidance, 422 as field validation, 429 with bounded retry guidance, and 5xx with a generic message and correlation ID only if the server provides a safe one. Never automatically retry non-idempotent mutations without an idempotency contract. For schedule and settlement mutations, refresh authoritative state after completion.
 
-## Delivery sequence (DC-91–DC-95)
+## Approved delivery sequence (DC-91–DC-95)
 
-1. **DC-91 — Staff auth and application shell:** Supabase sign-in/session boundary, `/staff` route protection, profile resolution, role-aware responsive shell, API client/error handling, accessibility baseline. Keep landing page intact.
-2. **DC-92 — Learning management:** groups, memberships, classes, students, subjects/topics; wire existing endpoints and preserve Admin/Teacher write distinctions.
-3. **DC-93 — Question bank:** filters/editor/status lifecycle and explicit staff-only answer-key handling.
-4. **DC-94 — Challenge and schedule management:** draft lifecycle, settings, explicit schedule approvals, pause/cancel/reapprove, settlement readiness UX; no browser scheduler.
-5. **DC-95 — Reports and dashboard:** settled leaderboard/progress first; implement aggregate dashboard/topic APIs only after separately approved contracts. Profile and scoped Admin mapping/identity tools may be included if acceptance and authorization are explicit.
+1. **DC-91 — Authentication and application shell:** Supabase sign-in/session boundary, verify active staff role before rendering protected content, `/staff` route protection, profile resolution, role-aware responsive shell, API client/error handling, accessibility baseline. Keep landing page intact.
+2. **DC-92 — Learning management and staff administration:** groups, memberships, classes, shared student roster, subjects/topics, own profile, and existing Admin-only mapping and student-identity operations. Do not add staff directory or role-assignment APIs.
+3. **DC-93 — Question bank and challenge scheduling:** implement question author/lifecycle permissions, challenge draft lifecycle, settings, explicit schedule approvals, pause/cancel/reapprove, and settlement readiness UX; no browser scheduler.
+4. **DC-94 — Dashboard and performance reports:** deliver authorized dashboard summaries, group filters, settled all-time leaderboard/progress, and settled topic-performance metrics from immutable evidence. Advanced date filters, exports, and pagination remain deferred.
+5. **DC-95 — End-to-end frontend validation:** verify protected rendering, auth/session expiry, role/ownership enforcement, question lifecycle controls, dashboard/report evidence and scope, responsive/accessibility behavior, and safe error handling against API contracts.
 
 Every implementation story must include role/ownership tests, loading/error/empty UX, keyboard checks, API contract verification, and no answer-key leakage. Live messaging remains outside browser validation; DC-70 remains the mandatory live pre-pilot gate.
 
-## Open design decisions
+## Approved decisions and remaining implementation details
 
-1. Product owner: approve route terminology and whether “Learning management” is the preferred top-level label.
-2. Product owner: define staff account provisioning/role assignment ownership and whether an Admin staff directory is required.
-3. Product owner: confirm dashboard cards and topic performance dimensions, date ranges, timezone, and denominator semantics before API design.
-4. Product owner: decide if settled report pagination/date filters are needed for the POC.
-5. Deployment owner: confirm same-origin proxy versus explicit CORS deployment and production Supabase redirect origins.
-6. Product owner: confirm whether Teachers can edit all shared roster/student records as current API behavior allows, or whether future ownership rules are needed.
+Approved on 2 January 2027: retain `/staff` routes and Learning Management navigation; defer new staff directory and role-assignment APIs; include essential authorized dashboard summaries and settled topic-performance metrics in DC-94; initially use group filters and the all-time leaderboard while deferring advanced date filters, exports, and pagination; use explicit local CORS and prefer same-origin production deployment; preserve existing shared student-roster permissions.
+
+Implementation still needs to choose exact summary fields, topic metric presentation, local origin values, and production Supabase redirect origins within these approved boundaries. Those details must preserve authorized group scope and settled-evidence semantics.

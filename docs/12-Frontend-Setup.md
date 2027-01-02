@@ -1,6 +1,6 @@
 # Frontend Setup
 
-The current app remains a placeholder with no staff authentication or backend integration. The proposed staff architecture and wireframes are in [Teacher Dashboard Design](15-Teacher-Dashboard-Design.md); [ADR-015](decisions/ADR-015-teacher-dashboard-frontend-architecture.md) is awaiting product-owner approval. DC-90 adds no application implementation or dependencies.
+The current app remains a placeholder with no staff authentication or backend integration. The accepted staff architecture and wireframes are in [Teacher Dashboard Design](15-Teacher-Dashboard-Design.md); [ADR-015](decisions/ADR-015-teacher-dashboard-frontend-architecture.md) was accepted on 2 January 2027. Protected staff content must remain unrendered until session and active staff-role verification. Configure explicit local CORS origins; prefer same-origin production deployment. DC-90 adds no application implementation or dependencies.
 
 The Daily Challenge web app is a minimal Next.js application. Its landing page is a student-facing preview for daily maths challenges for Classes 3–5. The initial proof of concept also includes teacher-facing functionality planned for later implementation. The current page is a placeholder and does not yet provide application features or backend integration.
 
