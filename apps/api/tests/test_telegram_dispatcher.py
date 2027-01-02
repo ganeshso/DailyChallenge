@@ -19,6 +19,7 @@ from app.modules.messaging.dispatcher import (
     _ClaimedEvent,
     _ClaimedTelegramGroupMessage,
     _ClaimedTelegramPublication,
+    _dispatch_automation_bounded,
     _GroupMessageCandidate,
     _PublicationCandidate,
     _record_private_message_failure,
@@ -345,6 +346,99 @@ def test_dispatch_sends_claimed_final_group_explanation_after_commit(
 
     assert dispatch_telegram_outbox_events(lambda: None, Provider(), limit=1) == 1
     assert outcomes == ["recorded"]
+
+
+def test_automation_dispatch_rotates_past_blocked_family_and_attempts_once(
+    monkeypatch,
+) -> None:
+    publication_id = uuid4()
+    group_event_id = uuid4()
+    challenge_id = uuid4()
+    group_id = uuid4()
+    request = GroupMessageRequest(
+        challenge_id=challenge_id,
+        learning_group_id=group_id,
+        text="Participation encouragement.",
+        idempotency_key=f"participation-threshold:{challenge_id}",
+    )
+    context = TelegramDispatchContext(challenge_id, group_id, -10055, 123456789)
+    claimed = _ClaimedTelegramGroupMessage(
+        _ClaimedEvent(
+            group_event_id,
+            challenge_id,
+            "participation_threshold_reached",
+            request.idempotency_key,
+            {"text": request.text},
+            None,
+        ),
+        request,
+        context,
+    )
+    attempted = []
+    recorded = []
+    page_calls = []
+
+    class Provider:
+        requires_locked_publication_dispatch = True
+
+        async def send_group_message(self, actual_request, *, dispatch_context):
+            attempted.append((actual_request, dispatch_context))
+            return MessageResult(message_reference="telegram-message:v1:-10055:702")
+
+    monkeypatch.setattr(
+        "app.modules.messaging.dispatcher._automation_event_ids",
+        lambda _sessions, family, _filter, limit: (
+            page_calls.append((family, limit))
+            or (
+                [publication_id]
+                if family == "publication"
+                else [group_event_id]
+                if family == "group"
+                else []
+            )
+        ),
+    )
+    monkeypatch.setattr(
+        "app.modules.messaging.dispatcher._publication_candidates",
+        lambda *_args, **_kwargs: [
+            _PublicationCandidate(publication_id, challenge_id, group_id)
+        ],
+    )
+    monkeypatch.setattr(
+        "app.modules.messaging.dispatcher._claim_telegram_publication",
+        lambda *_args, **_kwargs: (None, False),
+    )
+    monkeypatch.setattr(
+        "app.modules.messaging.dispatcher._closure_candidates",
+        lambda *_args, **_kwargs: [],
+    )
+    monkeypatch.setattr(
+        "app.modules.messaging.dispatcher._group_message_candidates",
+        lambda *_args, **_kwargs: [
+            _GroupMessageCandidate(group_event_id, challenge_id, group_id)
+        ],
+    )
+    monkeypatch.setattr(
+        "app.modules.messaging.dispatcher._claim_telegram_group_message",
+        lambda *_args, **_kwargs: claimed,
+    )
+    monkeypatch.setattr(
+        "app.modules.messaging.dispatcher._record_success",
+        lambda *_args: recorded.append(True),
+    )
+
+    count = _dispatch_automation_bounded(
+        lambda: None,
+        Provider(),
+        candidate_limit=100,
+        attempt_limit=1,
+        family_order=("publication", "closure", "group", "private", "other"),
+    )
+
+    assert count == 1
+    assert attempted == [(request, context)]
+    assert recorded == [True]
+    assert page_calls == [("publication", 100), ("closure", 100), ("group", 100)]
 
 
 @pytest.mark.parametrize(

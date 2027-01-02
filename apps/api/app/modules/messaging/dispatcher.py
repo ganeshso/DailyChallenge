@@ -10,6 +10,8 @@ from sqlalchemy import and_, func, or_, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, sessionmaker
 
+from app.modules.automation.cursors import advance_candidate_cursor
+from app.modules.automation.models import AutomationStageCursor
 from app.modules.challenges.models import Challenge, ChallengeParticipant
 from app.modules.groups import repository as group_repository
 from app.modules.messaging.contracts import (
@@ -70,6 +72,7 @@ PRIVATE_MESSAGE_EVENT_TYPES = (
     "private_incorrect_explanation",
     "private_correct_congratulations",
 )
+MAX_AUTOMATION_CANDIDATES_PER_FAMILY = 100
 
 
 @dataclass(frozen=True, slots=True)
@@ -192,6 +195,9 @@ def dispatch_telegram_outbox_events(
     provider: MessagingProvider,
     *,
     limit: int = 20,
+    max_candidates_per_family: int | None = None,
+    max_provider_attempts: int | None = None,
+    family_order: tuple[str, ...] | None = None,
 ) -> int:
     """Dispatch Telegram events, locking group → mapping → publication before I/O.
 
@@ -205,6 +211,18 @@ def dispatch_telegram_outbox_events(
     ensure_configuration = getattr(provider, "ensure_dispatch_configuration", None)
     if ensure_configuration is not None:
         ensure_configuration()
+
+    if max_provider_attempts is not None:
+        return _dispatch_automation_bounded(
+            session_factory,
+            provider,
+            candidate_limit=min(
+                MAX_AUTOMATION_CANDIDATES_PER_FAMILY,
+                max_candidates_per_family or MAX_AUTOMATION_CANDIDATES_PER_FAMILY,
+            ),
+            attempt_limit=max_provider_attempts,
+            family_order=family_order,
+        )
 
     processed = 0
     for candidate in _publication_candidates(session_factory, limit=limit):
@@ -304,13 +322,251 @@ def dispatch_telegram_outbox_events(
     return processed
 
 
+def _dispatch_automation_bounded(
+    session_factory: sessionmaker[Session],
+    provider: MessagingProvider,
+    *,
+    candidate_limit: int,
+    attempt_limit: int,
+    family_order: tuple[str, ...] | None,
+) -> int:
+    """Automation dispatcher: inspect bounded families and attempt at most N."""
+    families = family_order or ("publication", "closure", "group", "private", "other")
+    attempted = 0
+    family_keys = {
+        "publication": (MessageOutbox.event_type == "challenge_published"),
+        "closure": (MessageOutbox.event_type == "challenge_closed"),
+        "group": MessageOutbox.event_type.in_(GROUP_MESSAGE_EVENT_TYPES),
+        "private": MessageOutbox.event_type.in_(PRIVATE_MESSAGE_EVENT_TYPES),
+        "other": MessageOutbox.event_type.not_in(
+            (
+                "challenge_published",
+                "challenge_closed",
+                *GROUP_MESSAGE_EVENT_TYPES,
+                *PRIVATE_MESSAGE_EVENT_TYPES,
+            )
+        ),
+    }
+    for family in families:
+        if attempted >= attempt_limit:
+            break
+        if family not in family_keys:
+            continue
+        ordered_ids = _automation_event_ids(
+            session_factory,
+            family,
+            family_keys[family],
+            candidate_limit,
+        )
+        if family == "publication":
+            candidates = _publication_candidates(
+                session_factory,
+                limit=candidate_limit,
+                candidate_ids=tuple(ordered_ids),
+            )
+        elif family == "closure":
+            candidates = _closure_candidates(
+                session_factory,
+                limit=candidate_limit,
+                candidate_ids=tuple(ordered_ids),
+            )
+        elif family == "group":
+            candidates = _group_message_candidates(
+                session_factory,
+                limit=candidate_limit,
+                candidate_ids=tuple(ordered_ids),
+            )
+        elif family == "private":
+            candidates = _private_message_candidates(
+                session_factory,
+                limit=candidate_limit,
+                candidate_ids=tuple(ordered_ids),
+            )
+        else:
+            candidates = []
+        candidate_order = {
+            event_id: index for index, event_id in enumerate(ordered_ids)
+        }
+        if family == "closure":
+            candidates.sort(key=lambda candidate: candidate_order[candidate[0]])
+        elif family != "other":
+            candidates.sort(key=lambda candidate: candidate_order[candidate.event_id])
+        if family == "publication":
+            for candidate in candidates:
+                claimed, terminal = _claim_telegram_publication(
+                    session_factory, candidate
+                )
+                if claimed is None:
+                    continue
+                attempted += 1
+                try:
+                    result = _run_provider(
+                        provider.publish_poll(  # type: ignore[attr-defined]
+                            claimed.request,
+                            dispatch_context=claimed.dispatch_context,
+                        )
+                    )
+                except MessagingProviderError as error:
+                    _record_failure(session_factory, claimed.event.id, error)
+                else:
+                    _record_success(session_factory, claimed.event.id, result)
+                break
+        elif family == "closure":
+            for event_id, challenge_id in candidates:
+                claimed = _claim_telegram_closure(
+                    session_factory, event_id, challenge_id
+                )
+                if claimed is None:
+                    continue
+                attempted += 1
+                try:
+                    result = _run_provider(
+                        provider.close_poll(  # type: ignore[attr-defined]
+                            ClosePollRequest(
+                                challenge_id=claimed.challenge_id,
+                                poll_reference=claimed.poll_reference,
+                                idempotency_key=claimed.idempotency_key,
+                            )
+                        )
+                    )
+                except MessagingProviderError as error:
+                    _record_failure(session_factory, claimed.id, error)
+                else:
+                    _record_success(session_factory, claimed.id, result)
+                break
+        elif family == "group":
+            for candidate in candidates:
+                claimed = _claim_telegram_group_message(session_factory, candidate)
+                if claimed is None:
+                    continue
+                attempted += 1
+                try:
+                    result = _run_provider(
+                        provider.send_group_message(  # type: ignore[attr-defined]
+                            claimed.request,
+                            dispatch_context=claimed.dispatch_context,
+                        )
+                    )
+                except MessagingProviderError as error:
+                    _record_failure(session_factory, claimed.event.id, error)
+                else:
+                    _record_success(session_factory, claimed.event.id, result)
+                break
+        elif family == "private":
+            for candidate in candidates:
+                claimed = _claim_telegram_private_message(session_factory, candidate)
+                if claimed is None:
+                    continue
+                attempted += 1
+                try:
+                    result = _run_provider(
+                        provider.send_private_message(  # type: ignore[attr-defined]
+                            claimed.request,
+                            dispatch_context=claimed.dispatch_context,
+                        )
+                    )
+                except MessagingProviderError as error:
+                    _record_failure(session_factory, claimed.event.id, error)
+                else:
+                    _record_success(session_factory, claimed.event.id, result)
+                break
+        elif family == "other":
+            if ordered_ids:
+                attempted += _dispatch_one_other_outbox_event(
+                    session_factory, provider, event_id=ordered_ids[0]
+                )
+    return attempted
+
+
+def _automation_event_ids(
+    session_factory: sessionmaker[Session], family: str, family_filter, limit: int
+) -> list[UUID]:
+    """Read one durable rotated page and checkpoint examined event candidates."""
+    with session_factory() as session:
+        cursor = session.get(AutomationStageCursor, f"outbox:{family}")
+        last_id = cursor.last_candidate_id if cursor else None
+        base = select(MessageOutbox.id).where(
+            family_filter,
+            MessageOutbox.delivery_status == "pending",
+            MessageOutbox.available_at <= func.clock_timestamp(),
+        )
+        statement = base.order_by(MessageOutbox.id)
+        if last_id:
+            statement = statement.where(MessageOutbox.id > UUID(last_id))
+        ordered_ids = list(session.scalars(statement.limit(limit)).all())
+        if last_id and len(ordered_ids) < limit:
+            wrap = base.where(MessageOutbox.id <= UUID(last_id)).order_by(
+                MessageOutbox.id
+            )
+            ordered_ids.extend(
+                session.scalars(wrap.limit(limit - len(ordered_ids))).all()
+            )
+        session.rollback()
+    if ordered_ids:
+        with session_factory() as session:
+            advance_candidate_cursor(session, f"outbox:{family}", ordered_ids[-1])
+            session.commit()
+    return ordered_ids
+
+
+def _dispatch_one_other_outbox_event(
+    session_factory: sessionmaker[Session],
+    provider: MessagingProvider,
+    *,
+    event_id: UUID,
+) -> int:
+    """Claim and deliver at most one due non-specialized outbox event."""
+    with session_factory() as session:
+        rows = claim_due_events(
+            session,
+            limit=1,
+            exclude_event_types=(
+                "challenge_published",
+                "challenge_closed",
+                *GROUP_MESSAGE_EVENT_TYPES,
+                *PRIVATE_MESSAGE_EVENT_TYPES,
+            ),
+            candidate_ids=(event_id,),
+        )
+        if not rows:
+            return 0
+        row = rows[0]
+        event = _ClaimedEvent(
+            id=row.id,
+            challenge_id=row.challenge_id,
+            event_type=row.event_type,
+            idempotency_key=row.idempotency_key,
+            payload=dict(row.payload),
+            poll_reference=None,
+        )
+        session.commit()
+    try:
+        operation, request = _prepare_delivery(event)
+        result = _deliver(provider, operation, request)
+    except (ValidationError, ValueError):
+        _record_failure(
+            session_factory,
+            event.id,
+            MessagingProviderError(MessagingErrorCode.INVALID_OUTBOX_PAYLOAD),
+        )
+    except MessagingProviderError as error:
+        _record_failure(session_factory, event.id, error)
+    else:
+        _record_success(session_factory, event.id, result)
+    return 1
+
+
 def _group_message_candidates(
     session_factory: sessionmaker[Session],
+    *,
+    limit: int | None = None,
+    candidate_ids: tuple[UUID, ...] = (),
 ) -> list[_GroupMessageCandidate]:
     """Read all due group intents in stable order so blocked rows cannot starve."""
     candidates: list[_GroupMessageCandidate] = []
     after: tuple[datetime, UUID] | None = None
     page_size = 128
+    examined = 0
     with session_factory() as session:
         while True:
             statement = (
@@ -325,6 +581,7 @@ def _group_message_candidates(
                     MessageOutbox.event_type.in_(GROUP_MESSAGE_EVENT_TYPES),
                     MessageOutbox.delivery_status == "pending",
                     MessageOutbox.available_at <= func.clock_timestamp(),
+                    *((MessageOutbox.id.in_(candidate_ids),) if candidate_ids else ()),
                 )
                 .order_by(MessageOutbox.created_at, MessageOutbox.id)
                 .limit(page_size)
@@ -342,10 +599,14 @@ def _group_message_candidates(
             rows = session.execute(statement).all()
             if not rows:
                 break
+            examined += len(rows)
             candidates.extend(
                 _GroupMessageCandidate(event_id, challenge_id, group_id)
                 for event_id, challenge_id, group_id, _created_at in rows
             )
+            if limit is not None and examined >= limit:
+                candidates = candidates[:limit]
+                break
             last_row = rows[-1]
             after = (last_row.created_at, last_row.id)
             if len(rows) < page_size:
@@ -355,6 +616,9 @@ def _group_message_candidates(
 
 def _private_message_candidates(
     session_factory: sessionmaker[Session],
+    *,
+    limit: int | None = None,
+    candidate_ids: tuple[UUID, ...] = (),
 ) -> list[_PrivateMessageCandidate]:
     """Scan all due private events so blocked recipients cannot starve others."""
     with session_factory() as session:
@@ -367,8 +631,10 @@ def _private_message_candidates(
                 MessageOutbox.delivery_status == "pending",
                 MessageOutbox.available_at <= func.clock_timestamp(),
                 MessageOutbox.student_id.is_not(None),
+                *((MessageOutbox.id.in_(candidate_ids),) if candidate_ids else ()),
             )
             .order_by(MessageOutbox.created_at, MessageOutbox.id)
+            .limit(limit)
         ).all()
     return [
         _PrivateMessageCandidate(event_id, challenge_id, student_id)
@@ -959,7 +1225,10 @@ def _claim_telegram_group_message(
 
 
 def _publication_candidates(
-    session_factory: sessionmaker[Session], *, limit: int
+    session_factory: sessionmaker[Session],
+    *,
+    limit: int,
+    candidate_ids: tuple[UUID, ...] = (),
 ) -> list[_PublicationCandidate]:
     with session_factory() as session:
         rows = session.execute(
@@ -973,6 +1242,7 @@ def _publication_candidates(
                 MessageOutbox.event_type == "challenge_published",
                 MessageOutbox.delivery_status == "pending",
                 MessageOutbox.available_at <= datetime.now(UTC),
+                *((MessageOutbox.id.in_(candidate_ids),) if candidate_ids else ()),
             )
             .order_by(MessageOutbox.created_at, MessageOutbox.id)
             .limit(limit)
@@ -981,7 +1251,10 @@ def _publication_candidates(
 
 
 def _closure_candidates(
-    session_factory: sessionmaker[Session], *, limit: int
+    session_factory: sessionmaker[Session],
+    *,
+    limit: int,
+    candidate_ids: tuple[UUID, ...] = (),
 ) -> list[tuple[UUID, UUID]]:
     """Find the first valid, ready closures without letting blocked rows starve.
 
@@ -994,7 +1267,9 @@ def _closure_candidates(
     after: tuple[datetime, UUID] | None = None
     page_size = min(max(limit * 2, 32), 128)
     with session_factory() as session:
-        while len(candidates) < limit:
+        examined = 0
+        scan_limit = len(candidate_ids) if candidate_ids else None
+        while len(candidates) < limit and (scan_limit is None or examined < scan_limit):
             statement = (
                 select(
                     MessageOutbox.id,
@@ -1016,6 +1291,7 @@ def _closure_candidates(
                     MessageOutbox.delivery_status == "pending",
                     MessageOutbox.available_at <= datetime.now(UTC),
                     publication.c.provider_reference.like("telegram-poll:v1:%"),
+                    *((MessageOutbox.id.in_(candidate_ids),) if candidate_ids else ()),
                 )
                 .order_by(MessageOutbox.created_at, MessageOutbox.id)
                 .limit(page_size)
@@ -1034,12 +1310,15 @@ def _closure_candidates(
             if not rows:
                 break
             for event_id, challenge_id, _created_at, reference in rows:
+                examined += 1
                 try:
                     validate_poll_reference(reference, challenge_id)
                 except MessagingProviderError:
                     continue
                 candidates.append((event_id, challenge_id))
-                if len(candidates) >= limit:
+                if len(candidates) >= limit or (
+                    scan_limit is not None and examined >= scan_limit
+                ):
                     break
             last_row = rows[-1]
             after = (last_row.created_at, last_row.id)

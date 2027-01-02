@@ -78,14 +78,16 @@ def claim_due_events(
     *,
     limit: int,
     exclude_event_types: tuple[str, ...] = (),
+    candidate_ids: tuple[UUID, ...] = (),
 ) -> list[MessageOutbox]:
     if limit < 1:
         return []
-    events = list(
-        session.scalars(
-            due_event_statement(limit=limit, exclude_event_types=exclude_event_types)
-        ).all()
+    statement = due_event_statement(
+        limit=limit, exclude_event_types=exclude_event_types
     )
+    if candidate_ids:
+        statement = statement.where(MessageOutbox.id.in_(candidate_ids))
+    events = list(session.scalars(statement).all())
     claimed_at = datetime.now(UTC)
     for event in events:
         event.delivery_status = "processing"

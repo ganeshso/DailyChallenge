@@ -19,18 +19,25 @@ from app.modules.automation.cursors import (
     advance_candidate_cursor,
     rotating_candidate_page,
 )
+from app.modules.automation.models import AutomationStageCursor
 from app.modules.automation.runtime import (
     AutomationDeadlineReached,
     begin_run_window,
     end_run_window,
 )
+from app.modules.challenges.models import Challenge
+from app.modules.challenges.schedule_models import ChallengePublicationSchedule
 from app.modules.challenges.scheduling import publish_due_schedules
+from app.modules.messaging.dispatcher import dispatch_telegram_outbox_events
 from app.modules.messaging.finalization_service import finalize_due_response_evidence
 from app.modules.messaging.identity_service import process_private_start_claim
 from app.modules.messaging.inbound_repository import claim_due_inbound_updates
 from app.modules.messaging.lifecycle_service import process_poll_state_claim
 from app.modules.messaging.models import MessagingInboundUpdate
+from app.modules.messaging.providers.telegram import TelegramMessagingProvider
 from app.modules.messaging.response_service import process_poll_answer_claim
+from app.modules.messaging.telegram_client import TelegramBotClient
+from app.modules.scoring.services import settle_challenge
 
 RUN_LOCK_KEY = "daily-challenge:automation:run-once"
 START_BUDGET_SECONDS = 45
@@ -39,6 +46,90 @@ PUBLICATION_START_BUDGET_SECONDS = 25
 INBOUND_CANDIDATES_PER_KIND = 25
 INBOUND_TERMINAL_LIMIT = 75
 FINALIZATION_LIMIT = 50
+SETTLEMENT_CANDIDATES_PER_PASS = 50
+SETTLEMENTS_PER_PASS = 10
+OUTBOX_FAMILIES = ("publication", "closure", "group", "private", "other")
+
+
+def _settlement_candidates(sessions: sessionmaker[Session]) -> list:
+    """Read a durable fair page of closed challenges with current human grants."""
+    return rotating_candidate_page(
+        sessions,
+        stage_key="settlement",
+        candidate_key=Challenge.id,
+        statement=(
+            select(Challenge.id)
+            .join(
+                ChallengePublicationSchedule,
+                ChallengePublicationSchedule.challenge_id == Challenge.id,
+            )
+            .where(
+                Challenge.status == "closed",
+                ChallengePublicationSchedule.status == "published",
+                ChallengePublicationSchedule.automation_authorized_at.is_not(None),
+                ChallengePublicationSchedule.automation_authorized_by_user_profile_id.is_not(
+                    None
+                ),
+                ChallengePublicationSchedule.automation_authorized_version
+                == ChallengePublicationSchedule.version,
+                ChallengePublicationSchedule.approved_version
+                == ChallengePublicationSchedule.version,
+                ChallengePublicationSchedule.automation_revoked_at.is_(None),
+            )
+            .order_by(Challenge.id)
+        ),
+        limit=SETTLEMENT_CANDIDATES_PER_PASS,
+        advance=False,
+    )
+
+
+def _settle_due_challenges(
+    sessions: sessionmaker[Session],
+    *,
+    should_continue: Callable[[], bool] | None = None,
+) -> StageResult:
+    candidates = _settlement_candidates(sessions)
+    processed = failed = successful = 0
+    for challenge_id in candidates:
+        if (
+            processed >= SETTLEMENT_CANDIDATES_PER_PASS
+            or successful >= SETTLEMENTS_PER_PASS
+            or (should_continue is not None and not should_continue())
+        ):
+            break
+        created = False
+        handled = False
+        try:
+            with sessions() as session:
+                grantor_id = session.scalar(
+                    select(
+                        ChallengePublicationSchedule.automation_authorized_by_user_profile_id
+                    ).where(ChallengePublicationSchedule.challenge_id == challenge_id)
+                )
+                if grantor_id is None:
+                    session.rollback()
+                    handled = True
+                else:
+                    settlement = settle_challenge(
+                        session,
+                        None,
+                        challenge_id,
+                        automation_profile_id=grantor_id,
+                    )
+                    created = settlement.created
+                    handled = True
+        except Exception:
+            failed += 1
+            created = False
+            handled = True
+        if created:
+            successful += 1
+        if handled:
+            with sessions() as session:
+                advance_candidate_cursor(session, "settlement", challenge_id)
+                session.commit()
+            processed += 1
+    return StageResult("settlement", successful, failed)
 
 
 def _inbound_candidate_page(
@@ -147,7 +238,7 @@ def run_pass(
     *,
     monotonic: Callable[[], float] = time.monotonic,
 ) -> RunResult:
-    """Run publication, durable inbound kinds, then finalization in fixed order."""
+    """Run publication, inbound, lifecycle, settlement, then outbox stages."""
     run_id = str(uuid4())
     if not settings.automation_enabled:
         return RunResult(run_id, "disabled")
@@ -248,6 +339,45 @@ def run_pass(
                 should_continue=lambda: _stage_allowed(started, monotonic),
             )
             results.append(StageResult("finalization", finalized))
+
+        if _stage_allowed(started, monotonic):
+            results.append(
+                _settle_due_challenges(
+                    sessions,
+                    should_continue=lambda: _stage_allowed(started, monotonic),
+                )
+            )
+
+        if _stage_allowed(started, monotonic) and settings.telegram_enabled:
+            client = TelegramBotClient(
+                settings.model_copy(update={"telegram_timeout_seconds": 5})
+            )
+            client.ensure_configured()
+            provider = TelegramMessagingProvider(settings, sessions, client)
+            # Persist family continuation independently of delivery outcome. Each
+            # pass starts at the next family, so blocked families cannot monopolize.
+            with sessions() as session:
+                cursor = session.get(AutomationStageCursor, "outbox:family")
+                last_family = cursor.last_candidate_id if cursor else None
+                start_index = (
+                    (OUTBOX_FAMILIES.index(last_family) + 1)
+                    if last_family in OUTBOX_FAMILIES
+                    else 0
+                )
+                family_order = (
+                    OUTBOX_FAMILIES[start_index:] + OUTBOX_FAMILIES[:start_index]
+                )
+                next_family = family_order[0]
+                advance_candidate_cursor(session, "outbox:family", next_family)
+                session.commit()
+            delivered = dispatch_telegram_outbox_events(
+                sessions,
+                provider,
+                max_candidates_per_family=100,
+                max_provider_attempts=1,
+                family_order=family_order,
+            )
+            results.append(StageResult("outbox", delivered))
 
         if monotonic() - started > PASS_BUDGET_SECONDS:
             return RunResult(run_id, "budget_exceeded", tuple(results))
