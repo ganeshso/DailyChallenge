@@ -23,6 +23,7 @@ from app.modules.challenges.schedule_models import (
     ChallengePublicationSchedule,
     ChallengeScheduleAuthorizationEvent,
 )
+from app.modules.challenges.schedule_schemas import PublicationScheduleCreate
 from app.modules.messaging import dispatcher
 from app.modules.messaging.models import MessageOutbox, ProviderPollAssociation
 from app.modules.messaging.telegram_client import TelegramBotClient
@@ -113,14 +114,40 @@ def _add_due_schedule(
     *,
     add_mapping: bool = True,
     record_event: bool = True,
+    service_approval: bool = False,
 ) -> UUID:
     session.execute(
         text(
             "INSERT INTO user_profile_roles(profile_id,role) "
-            "VALUES (:profile,'admin') ON CONFLICT DO NOTHING"
+            "VALUES (:profile,:role) ON CONFLICT DO NOTHING"
         ),
-        {"profile": owner},
+        {"profile": owner, "role": "teacher" if service_approval else "admin"},
     )
+    mapping_admin_id = owner
+    if service_approval:
+        mapping_admin_id = uuid4()
+        session.execute(
+            text(
+                "INSERT INTO auth.users(id,aud,role,email,raw_app_meta_data,"
+                "raw_user_meta_data,created_at,updated_at,is_anonymous) VALUES "
+                "(:id,'authenticated','authenticated',:email,'{}','{}',now(),now(),false)"
+            ),
+            {
+                "id": mapping_admin_id,
+                "email": f"dc89-mapping-admin-{mapping_admin_id}@example.test",
+            },
+        )
+        session.add(
+            UserProfile(id=mapping_admin_id, display_name="DC-89 mapping Admin")
+        )
+        session.flush()
+        session.execute(
+            text(
+                "INSERT INTO user_profile_roles(profile_id,role) "
+                "VALUES (:profile,'admin')"
+            ),
+            {"profile": mapping_admin_id},
+        )
     challenge_id = _draft_challenge(session, owner)
     challenge = session.get(Challenge, challenge_id)
     now = datetime.now(UTC)
@@ -149,39 +176,70 @@ def _add_due_schedule(
                 "SELECT learning_group_id,:chat_id,:admin FROM challenges "
                 "WHERE id=:challenge"
             ),
-            {"challenge": challenge_id, "admin": owner, "chat_id": chat_id},
+            {
+                "challenge": challenge_id,
+                "admin": mapping_admin_id,
+                "chat_id": chat_id,
+            },
         )
-    session.execute(
-        text(
-            "INSERT INTO challenge_publication_schedules("
-            "challenge_id,scheduled_for,local_publication_time,time_zone,status,"
-            "version,approved_version,approved_resource_snapshot,"
-            "approved_by_user_profile_id,approved_at,"
-            "automation_authorized_by_user_profile_id,automation_authorized_at,"
-            "automation_authorized_version) VALUES ("
-            ":challenge,:due,time '17:00','Asia/Kolkata','scheduled',1,1,"
-            "CAST(:snapshot AS jsonb),:approver,:approved_at,:approver,:approved_at,1)"
-        ),
-        {
-            "challenge": challenge_id,
-            "due": now - timedelta(minutes=1),
-            "snapshot": dumps(services._publication_resource_snapshot(challenge)),
-            "approver": owner,
-            "approved_at": now,
-        },
-    )
-    if record_event:
-        session.add(
-            ChallengeScheduleAuthorizationEvent(
-                challenge_id=challenge_id,
-                schedule_version=1,
-                action="schedule_approved",
-                actor_user_profile_id=owner,
-                approved_resource_snapshot=services._publication_resource_snapshot(
-                    challenge
-                ),
+    if service_approval:
+        current = ActiveUserProfile(
+            profile=UserProfile(
+                id=owner,
+                display_name="DC-89 synthetic Teacher",
+                account_status="active",
+            ),
+            roles=frozenset({ApplicationRole.TEACHER}),
+        )
+        with _service_session(session) as service_session:
+            scheduling.create_schedule(
+                service_session,
+                current,
+                challenge_id,
+                PublicationScheduleCreate(authorize_automation=True),
             )
+            service_session.execute(
+                text(
+                    "UPDATE challenge_publication_schedules "
+                    "SET scheduled_for=clock_timestamp()-interval '1 minute' "
+                    "WHERE challenge_id=:challenge"
+                ),
+                {"challenge": challenge_id},
+            )
+            service_session.commit()
+    else:
+        session.execute(
+            text(
+                "INSERT INTO challenge_publication_schedules("
+                "challenge_id,scheduled_for,local_publication_time,time_zone,status,"
+                "version,approved_version,approved_resource_snapshot,"
+                "approved_by_user_profile_id,approved_at,"
+                "automation_authorized_by_user_profile_id,automation_authorized_at,"
+                "automation_authorized_version) VALUES ("
+                ":challenge,:due,time '17:00','Asia/Kolkata','scheduled',1,1,"
+                "CAST(:snapshot AS jsonb),:approver,:approved_at,"
+                ":approver,:approved_at,1)"
+            ),
+            {
+                "challenge": challenge_id,
+                "due": now - timedelta(minutes=1),
+                "snapshot": dumps(services._publication_resource_snapshot(challenge)),
+                "approver": owner,
+                "approved_at": now,
+            },
         )
+        if record_event:
+            session.add(
+                ChallengeScheduleAuthorizationEvent(
+                    challenge_id=challenge_id,
+                    schedule_version=1,
+                    action="schedule_approved",
+                    actor_user_profile_id=owner,
+                    approved_resource_snapshot=services._publication_resource_snapshot(
+                        challenge
+                    ),
+                )
+            )
     session.flush()
     return challenge_id
 
@@ -535,31 +593,53 @@ def test_automation_runner_publishes_approved_schedule_and_associates_mock_poll(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Exercise the due schedule through the real runner and mocked Bot API."""
-    challenge_id = _add_due_schedule(integration_session, profile_identity)
+    monkeypatch.setattr(
+        scheduling,
+        "_scheduled_instant",
+        lambda *_args: datetime.now(UTC) + timedelta(hours=1),
+    )
+    challenge_id = _add_due_schedule(
+        integration_session, profile_identity, service_approval=True
+    )
     transport = _InboundFlowTelegramTransport()
     publish_due_schedules = run_once.publish_due_schedules
     automation_event_ids = dispatcher._automation_event_ids
+    publication_summaries = []
+    publication_errors = []
+    publish_scheduled_challenge = services.publish_scheduled_challenge
+
+    def publish_and_capture_error(*args, **kwargs):
+        try:
+            return publish_scheduled_challenge(*args, **kwargs)
+        except Exception as error:
+            publication_errors.append(type(error).__name__)
+            raise
+
+    monkeypatch.setattr(
+        services, "publish_scheduled_challenge", publish_and_capture_error
+    )
 
     def publish_with_deterministic_dispatch_order(session, **kwargs):
         summary = publish_due_schedules(session, **kwargs)
+        publication_summaries.append(summary)
         publication_id = session.scalar(
             select(MessageOutbox.id).where(
                 MessageOutbox.challenge_id == challenge_id,
                 MessageOutbox.event_type == "challenge_published",
             )
         )
-        assert publication_id is not None
-        monkeypatch.setattr(
-            dispatcher,
-            "_automation_event_ids",
-            lambda session_factory, family, family_filter, limit: [
-                event_id
-                for event_id in automation_event_ids(
-                    session_factory, family, family_filter, limit
-                )
-                if event_id == publication_id
-            ],
-        )
+        if publication_id is not None:
+            monkeypatch.setattr(
+                dispatcher,
+                "_automation_event_ids",
+                lambda session_factory, family, family_filter, limit: [
+                    event_id
+                    for event_id in automation_event_ids(
+                        session_factory, family, family_filter, limit
+                    )
+                    if event_id == publication_id
+                ],
+            )
         return summary
 
     monkeypatch.setattr(
@@ -592,7 +672,10 @@ def test_automation_runner_publishes_approved_schedule_and_associates_mock_poll(
 
     result = run_once.run_pass(settings, sessions)
 
-    assert result.status == "completed"
+    assert len(publication_summaries) == 1
+    assert publication_summaries[0].published == 1, publication_errors
+    assert publication_summaries[0].failed == 0
+    assert result.status == "completed", result.stages
     assert transport.methods.count("sendPoll") == 1
     assert (
         integration_session.scalar(
