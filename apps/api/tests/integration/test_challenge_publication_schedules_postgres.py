@@ -9,18 +9,28 @@ from uuid import UUID, uuid4
 import pytest
 from alembic.migration import MigrationContext
 from fastapi import HTTPException
-from sqlalchemy import Engine, text
+from pydantic import SecretStr
+from sqlalchemy import Engine, func, select, text
 from sqlalchemy.exc import DBAPIError, SQLAlchemyError
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, sessionmaker
 
 from alembic import command
+from app.core.config import Settings
+from app.modules.automation import run_once
 from app.modules.challenges import scheduling, services
-from app.modules.challenges.models import Challenge
+from app.modules.challenges.models import Challenge, ChallengeParticipant
 from app.modules.challenges.schedule_models import (
+    ChallengePublicationSchedule,
     ChallengeScheduleAuthorizationEvent,
 )
+from app.modules.messaging import dispatcher
+from app.modules.messaging.models import MessageOutbox, ProviderPollAssociation
+from app.modules.messaging.telegram_client import TelegramBotClient
 from app.modules.users.models import ApplicationRole, UserProfile
 from app.modules.users.services import ActiveUserProfile
+from tests.integration.test_poll_answer_resolution_postgres import (
+    _InboundFlowTelegramTransport,
+)
 from tests.integration_support.database import (
     IntegrationTarget,
     require_permission_denied,
@@ -517,6 +527,120 @@ def test_due_publication_atomically_consumes_schedule_and_is_idempotent(
         ).scalar_one()
         == 1
     )
+
+
+def test_automation_runner_publishes_approved_schedule_and_associates_mock_poll(
+    integration_session: Session,
+    profile_identity: UUID,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Exercise the due schedule through the real runner and mocked Bot API."""
+    challenge_id = _add_due_schedule(integration_session, profile_identity)
+    transport = _InboundFlowTelegramTransport()
+    publish_due_schedules = run_once.publish_due_schedules
+    automation_event_ids = dispatcher._automation_event_ids
+
+    def publish_with_deterministic_dispatch_order(session, **kwargs):
+        summary = publish_due_schedules(session, **kwargs)
+        publication_id = session.scalar(
+            select(MessageOutbox.id).where(
+                MessageOutbox.challenge_id == challenge_id,
+                MessageOutbox.event_type == "challenge_published",
+            )
+        )
+        assert publication_id is not None
+        monkeypatch.setattr(
+            dispatcher,
+            "_automation_event_ids",
+            lambda session_factory, family, family_filter, limit: [
+                event_id
+                for event_id in automation_event_ids(
+                    session_factory, family, family_filter, limit
+                )
+                if event_id == publication_id
+            ],
+        )
+        return summary
+
+    monkeypatch.setattr(
+        run_once, "publish_due_schedules", publish_with_deterministic_dispatch_order
+    )
+    monkeypatch.setattr(scheduling, "_verify_destination", lambda *args, **kwargs: None)
+    monkeypatch.setattr(run_once, "_acquire_run_lock", lambda _sessions: object())
+    monkeypatch.setattr(
+        run_once,
+        "_release_run_lock",
+        lambda _connection, deadline_token: run_once.end_run_window(deadline_token),
+    )
+    monkeypatch.setattr(
+        run_once,
+        "TelegramBotClient",
+        lambda settings: TelegramBotClient(settings, transport),
+    )
+    sessions = sessionmaker(
+        bind=integration_session.connection(),
+        expire_on_commit=False,
+        join_transaction_mode="create_savepoint",
+    )
+    settings = Settings(
+        _env_file=None,
+        automation_enabled=True,
+        telegram_enabled=True,
+        telegram_bot_token=SecretStr("9100000123:AAAAAAAAAAAAAAAAAAAA"),
+        telegram_webhook_bot_id=9_100_000_123,
+    )
+
+    result = run_once.run_pass(settings, sessions)
+
+    assert result.status == "completed"
+    assert transport.methods.count("sendPoll") == 1
+    assert (
+        integration_session.scalar(
+            select(Challenge.status).where(Challenge.id == challenge_id)
+        )
+        == "published"
+    )
+    assert (
+        integration_session.scalar(
+            select(ChallengePublicationSchedule.status).where(
+                ChallengePublicationSchedule.challenge_id == challenge_id
+            )
+        )
+        == "published"
+    )
+    assert (
+        integration_session.scalar(
+            select(func.count())
+            .select_from(ChallengeParticipant)
+            .where(ChallengeParticipant.challenge_id == challenge_id)
+        )
+        == 1
+    )
+    publication = integration_session.scalar(
+        select(MessageOutbox).where(
+            MessageOutbox.challenge_id == challenge_id,
+            MessageOutbox.event_type == "challenge_published",
+        )
+    )
+    assert publication is not None
+    integration_session.refresh(publication)
+    assert publication.delivery_status == "sent", (
+        result.stages,
+        publication.attempt_count,
+        publication.claimed_at,
+        publication.provider_reference,
+        publication.last_error,
+        transport.methods,
+    )
+    association = integration_session.scalar(
+        select(ProviderPollAssociation).where(
+            ProviderPollAssociation.challenge_id == challenge_id
+        )
+    )
+    assert association is not None
+    assert association.provider_poll_id == transport.poll_id
+    assert association.publication_outbox_id == publication.id
+    assert "is_correct" not in str(publication.payload)
 
 
 def test_due_publication_rolls_back_schedule_snapshot_and_outbox_together(
