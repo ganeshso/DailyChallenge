@@ -3,6 +3,7 @@
 ## Unreleased
 
 - DC-88 extends the existing one-shot automation runner with guarded closed-challenge settlement and bounded provider-neutral outbox dispatch. It reuses the transactional scoring and Telegram dispatcher services, checks current human grant authorization and complete response evidence, preserves scoring idempotency, and caps settlement at 50 candidates/10 successes and outbox scanning at 100 candidates per family/one provider attempt per pass. Manual commands remain available; no scheduler or worker was added.
+- DC-88 merge-readiness corrections reserve the bounded claim, provider-request, and known-outcome persistence windows under the 45-second start cutoff and 50-second hard limit. Outbox candidate pages are ID-scoped, empty pages cannot fall through to unrestricted scans, and cursors advance only as candidates are examined. Settlement continues only after clean domain rollback; deadline and persistence uncertainty stop the pass without checkpointing.
 
 ## Unreleased
 

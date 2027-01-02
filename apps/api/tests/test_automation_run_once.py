@@ -2,6 +2,8 @@ from types import SimpleNamespace
 from uuid import uuid4
 
 import pytest
+from fastapi import HTTPException
+from sqlalchemy.exc import OperationalError
 
 from app.core.config import Settings
 from app.modules.automation import run_once, runtime
@@ -241,6 +243,74 @@ def test_settlement_continues_after_blocked_candidate(monkeypatch):
     assert calls == ["settle"]
 
 
+def test_settlement_continues_after_clean_domain_failure(monkeypatch):
+    ids = [uuid4(), uuid4()]
+    advanced = []
+    attempted = []
+
+    class Session(_Session):
+        def scalar(self, *_args, **_kwargs):
+            return uuid4()
+
+    def settle(_session, _user, challenge_id, **_kwargs):
+        attempted.append(challenge_id)
+        if challenge_id == ids[0]:
+            raise HTTPException(409, "settlement_not_ready")
+        return SimpleNamespace(created=True)
+
+    monkeypatch.setattr(run_once, "_settlement_candidates", lambda _sessions: ids)
+    monkeypatch.setattr(run_once, "settle_challenge", settle)
+    monkeypatch.setattr(
+        run_once,
+        "advance_candidate_cursor",
+        lambda _session, _stage, candidate: advanced.append(candidate),
+    )
+
+    result = run_once._settle_due_challenges(lambda: Session())
+
+    assert result.processed == 1
+    assert result.failed == 1
+    assert attempted == ids
+    assert advanced == ids
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [
+        OperationalError("COMMIT", {}, RuntimeError("connection lost")),
+        runtime.AutomationDeadlineReached("automation_start_deadline"),
+    ],
+)
+def test_uncertain_or_interrupted_settlement_stops_without_checkpoint(
+    monkeypatch, failure
+):
+    challenge_id = uuid4()
+    advanced = []
+
+    class Session(_Session):
+        def scalar(self, *_args, **_kwargs):
+            return uuid4()
+
+    monkeypatch.setattr(
+        run_once, "_settlement_candidates", lambda _sessions: [challenge_id]
+    )
+    monkeypatch.setattr(
+        run_once,
+        "settle_challenge",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(failure),
+    )
+    monkeypatch.setattr(
+        run_once,
+        "advance_candidate_cursor",
+        lambda _session, _stage, candidate: advanced.append(candidate),
+    )
+
+    with pytest.raises(type(failure)):
+        run_once._settle_due_challenges(lambda: Session())
+
+    assert advanced == []
+
+
 def test_inbound_processing_keeps_rotated_order_after_database_claims(
     monkeypatch,
 ):
@@ -430,6 +500,26 @@ def test_database_statement_gate_stops_at_45_and_50_seconds(monkeypatch):
         monkeypatch.setattr(runtime, "monotonic", lambda: 60.0)
         with pytest.raises(runtime.AutomationDeadlineReached):
             runtime.check_statement_window()
+    finally:
+        runtime.end_run_window(token)
+
+
+def test_deadline_reserve_and_known_outcome_recording(monkeypatch):
+    token = runtime.begin_run_window(0.0)
+    try:
+        monkeypatch.setattr(runtime, "monotonic", lambda: 34.0)
+        runtime.check_new_work_window(reserve_seconds=15)
+        monkeypatch.setattr(runtime, "monotonic", lambda: 35.0)
+        with pytest.raises(runtime.AutomationDeadlineReached):
+            runtime.check_new_work_window(reserve_seconds=15)
+
+        monkeypatch.setattr(runtime, "monotonic", lambda: 46.0)
+        with runtime.recording_known_outcome():
+            runtime.check_statement_window()
+        monkeypatch.setattr(runtime, "monotonic", lambda: 50.0)
+        with pytest.raises(runtime.AutomationDeadlineReached):
+            with runtime.recording_known_outcome():
+                pass
     finally:
         runtime.end_run_window(token)
 

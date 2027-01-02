@@ -330,6 +330,10 @@ def settle_challenge(
         ) from None
     except SQLAlchemyError:
         session.rollback()
+        if current is None:
+            # The automation runner must distinguish uncertain persistence from
+            # a clean domain rejection and must stop without checkpointing it.
+            raise
         raise HTTPException(
             status.HTTP_503_SERVICE_UNAVAILABLE, "Database is unavailable."
         ) from None

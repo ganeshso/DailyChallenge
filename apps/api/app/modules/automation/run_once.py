@@ -8,6 +8,8 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from uuid import uuid4
 
+from fastapi import HTTPException
+from sqlalchemy import event as sqlalchemy_event
 from sqlalchemy import func, or_, select, text
 from sqlalchemy.engine import Connection
 from sqlalchemy.exc import SQLAlchemyError
@@ -15,6 +17,7 @@ from sqlalchemy.orm import Session, sessionmaker
 
 from app.core.config import Settings, get_settings
 from app.core.database import get_automation_session_factory
+from app.modules.automation import runtime
 from app.modules.automation.cursors import (
     advance_candidate_cursor,
     rotating_candidate_page,
@@ -98,8 +101,8 @@ def _settle_due_challenges(
         ):
             break
         created = False
-        handled = False
         try:
+            runtime.check_statement_window()
             with sessions() as session:
                 grantor_id = session.scalar(
                     select(
@@ -108,7 +111,7 @@ def _settle_due_challenges(
                 )
                 if grantor_id is None:
                     session.rollback()
-                    handled = True
+                    failed += 1
                 else:
                     settlement = settle_challenge(
                         session,
@@ -117,18 +120,19 @@ def _settle_due_challenges(
                         automation_profile_id=grantor_id,
                     )
                     created = settlement.created
-                    handled = True
-        except Exception:
+        except HTTPException as error:
+            if error.status_code not in {403, 404, 409}:
+                raise
             failed += 1
-            created = False
-            handled = True
         if created:
             successful += 1
-        if handled:
-            with sessions() as session:
-                advance_candidate_cursor(session, "settlement", challenge_id)
-                session.commit()
-            processed += 1
+        # Expected domain/authorization failures are rolled back by the service.
+        # Persistence and deadline errors escape, so uncertain work is not saved.
+        with sessions() as session:
+            runtime.check_statement_window()
+            advance_candidate_cursor(session, "settlement", challenge_id)
+            session.commit()
+        processed += 1
     return StageResult("settlement", successful, failed)
 
 
@@ -187,6 +191,8 @@ def _acquire_run_lock(sessions: sessionmaker[Session]) -> Connection | None:
     session = sessions()
     engine = session.get_bind()
     session.close()
+    if not sqlalchemy_event.contains(engine, "before_cursor_execute", _guard_deadline):
+        sqlalchemy_event.listen(engine, "before_cursor_execute", _guard_deadline)
     connection = engine.connect()
     try:
         acquired = connection.execute(
@@ -204,6 +210,10 @@ def _acquire_run_lock(sessions: sessionmaker[Session]) -> Connection | None:
         connection.close()
         return None
     return connection
+
+
+def _guard_deadline(_connection, _cursor, _statement, _parameters, _context, _many):
+    runtime.check_statement_window()
 
 
 def _release_run_lock(connection: Connection, deadline_token) -> None:

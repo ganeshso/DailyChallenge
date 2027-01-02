@@ -7,6 +7,7 @@ from uuid import uuid4
 import pytest
 
 from app.core.config import Settings
+from app.modules.automation import runtime as automation_runtime
 from app.modules.messaging.contracts import (
     GroupMessageRequest,
     MessageResult,
@@ -352,6 +353,7 @@ def test_automation_dispatch_rotates_past_blocked_family_and_attempts_once(
     monkeypatch,
 ) -> None:
     publication_id = uuid4()
+    blocked_group_id = uuid4()
     group_event_id = uuid4()
     challenge_id = uuid4()
     group_id = uuid4()
@@ -377,6 +379,7 @@ def test_automation_dispatch_rotates_past_blocked_family_and_attempts_once(
     attempted = []
     recorded = []
     page_calls = []
+    checkpoints = []
 
     class Provider:
         requires_locked_publication_dispatch = True
@@ -392,11 +395,15 @@ def test_automation_dispatch_rotates_past_blocked_family_and_attempts_once(
             or (
                 [publication_id]
                 if family == "publication"
-                else [group_event_id]
+                else [blocked_group_id, group_event_id]
                 if family == "group"
                 else []
             )
         ),
+    )
+    monkeypatch.setattr(
+        "app.modules.messaging.dispatcher._advance_outbox_candidate",
+        lambda _sessions, family, event_id: checkpoints.append((family, event_id)),
     )
     monkeypatch.setattr(
         "app.modules.messaging.dispatcher._publication_candidates",
@@ -439,6 +446,126 @@ def test_automation_dispatch_rotates_past_blocked_family_and_attempts_once(
     assert attempted == [(request, context)]
     assert recorded == [True]
     assert page_calls == [("publication", 100), ("closure", 100), ("group", 100)]
+    assert checkpoints == [
+        ("publication", publication_id),
+        ("group", blocked_group_id),
+        ("group", group_event_id),
+    ]
+
+
+def test_empty_automation_candidate_page_never_runs_unrestricted_discovery():
+    class NoSession:
+        def __call__(self):
+            raise AssertionError("empty ID page must not query for unrestricted rows")
+
+    sessions = NoSession()
+    from app.modules.messaging.dispatcher import (
+        _closure_candidates,
+        _group_message_candidates,
+        _private_message_candidates,
+        _publication_candidates,
+    )
+
+    assert _publication_candidates(sessions, limit=10, candidate_ids=()) == []
+    assert _closure_candidates(sessions, limit=10, candidate_ids=()) == []
+    assert _group_message_candidates(sessions, limit=10, candidate_ids=()) == []
+    assert _private_message_candidates(sessions, limit=10, candidate_ids=()) == []
+
+
+def test_outbox_page_read_does_not_checkpoint_unexamined_candidates(monkeypatch):
+    from app.modules.messaging.dispatcher import _automation_event_ids
+
+    ids = [uuid4(), uuid4(), uuid4()]
+
+    class Session:
+        def get(self, *_args):
+            return SimpleNamespace(last_candidate_id=None)
+
+        def scalars(self, *_args):
+            return SimpleNamespace(all=lambda: ids)
+
+        def rollback(self):
+            return None
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return None
+
+    def checkpoint_must_not_run(*_args):
+        raise AssertionError("page discovery cannot checkpoint unexamined IDs")
+
+    monkeypatch.setattr(
+        "app.modules.messaging.dispatcher.advance_candidate_cursor",
+        checkpoint_must_not_run,
+    )
+
+    assert _automation_event_ids(lambda: Session(), "group", True, 3) == ids
+
+
+def test_outbox_page_rotates_across_wraparound_in_candidate_order():
+    from app.modules.messaging.dispatcher import _automation_event_ids
+
+    ids = [uuid4(), uuid4(), uuid4()]
+
+    class Session:
+        def __init__(self):
+            self.reads = 0
+
+        def get(self, *_args):
+            return SimpleNamespace(last_candidate_id=str(ids[1]))
+
+        def scalars(self, *_args):
+            self.reads += 1
+            page = [ids[2]] if self.reads == 1 else ids[:2]
+            return SimpleNamespace(all=lambda: page)
+
+        def rollback(self):
+            return None
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return None
+
+    assert (
+        _automation_event_ids(lambda: Session(), "private", True, 3)
+        == ids[2:] + ids[:2]
+    )
+
+
+def test_outbox_deadline_is_checked_before_claim(monkeypatch):
+    event_id = uuid4()
+    claimed = []
+    token = automation_runtime.begin_run_window(0.0)
+    monkeypatch.setattr(automation_runtime, "monotonic", lambda: 35.0)
+    try:
+        monkeypatch.setattr(
+            "app.modules.messaging.dispatcher._automation_event_ids",
+            lambda *_args: [event_id],
+        )
+        monkeypatch.setattr(
+            "app.modules.messaging.dispatcher._advance_outbox_candidate",
+            lambda *_args: claimed.append("checkpoint"),
+        )
+
+        class Provider:
+            requires_locked_publication_dispatch = True
+
+        with pytest.raises(automation_runtime.AutomationDeadlineReached):
+            _dispatch_automation_bounded(
+                lambda: None,
+                Provider(),
+                candidate_limit=100,
+                attempt_limit=1,
+                family_order=("publication",),
+            )
+
+        assert claimed == []
+    finally:
+        automation_runtime.end_run_window(token)
 
 
 @pytest.mark.parametrize(
