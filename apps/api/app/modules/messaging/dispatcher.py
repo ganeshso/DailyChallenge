@@ -6,7 +6,7 @@ from typing import Any
 from uuid import UUID
 
 from pydantic import ValidationError
-from sqlalchemy import and_, func, or_, select
+from sqlalchemy import and_, func, or_, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, sessionmaker
 
@@ -404,13 +404,15 @@ def _dispatch_automation_bounded(
                     _advance_outbox_candidate(session_factory, family, event_id)
                     continue
                 claimed, _terminal = _claim_telegram_publication(
-                    session_factory, candidate
+                    session_factory, candidate, automation=True
                 )
                 if claimed is None:
                     _advance_outbox_candidate(session_factory, family, event_id)
                     continue
                 attempted += 1
-                automation_runtime.check_new_work_window(reserve_seconds=10)
+                _ensure_unsubmitted_claim_has_delivery_budget(
+                    session_factory, claimed.event.id
+                )
                 try:
                     result = _run_provider(
                         provider.publish_poll(  # type: ignore[attr-defined]
@@ -435,13 +437,15 @@ def _dispatch_automation_bounded(
                     _advance_outbox_candidate(session_factory, family, event_id)
                     continue
                 claimed = _claim_telegram_closure(
-                    session_factory, event_id, challenge_id
+                    session_factory, event_id, challenge_id, automation=True
                 )
                 if claimed is None:
                     _advance_outbox_candidate(session_factory, family, event_id)
                     continue
                 attempted += 1
-                automation_runtime.check_new_work_window(reserve_seconds=10)
+                _ensure_unsubmitted_claim_has_delivery_budget(
+                    session_factory, claimed.id
+                )
                 try:
                     result = _run_provider(
                         provider.close_poll(  # type: ignore[attr-defined]
@@ -468,12 +472,16 @@ def _dispatch_automation_bounded(
                 if candidate is None:
                     _advance_outbox_candidate(session_factory, family, event_id)
                     continue
-                claimed = _claim_telegram_group_message(session_factory, candidate)
+                claimed = _claim_telegram_group_message(
+                    session_factory, candidate, automation=True
+                )
                 if claimed is None:
                     _advance_outbox_candidate(session_factory, family, event_id)
                     continue
                 attempted += 1
-                automation_runtime.check_new_work_window(reserve_seconds=10)
+                _ensure_unsubmitted_claim_has_delivery_budget(
+                    session_factory, claimed.event.id
+                )
                 try:
                     result = _run_provider(
                         provider.send_group_message(  # type: ignore[attr-defined]
@@ -499,12 +507,16 @@ def _dispatch_automation_bounded(
                 if candidate is None:
                     _advance_outbox_candidate(session_factory, family, event_id)
                     continue
-                claimed = _claim_telegram_private_message(session_factory, candidate)
+                claimed = _claim_telegram_private_message(
+                    session_factory, candidate, automation=True
+                )
                 if claimed is None:
                     _advance_outbox_candidate(session_factory, family, event_id)
                     continue
                 attempted += 1
-                automation_runtime.check_new_work_window(reserve_seconds=10)
+                _ensure_unsubmitted_claim_has_delivery_budget(
+                    session_factory, claimed.event.id
+                )
                 try:
                     result = _run_provider(
                         provider.send_private_message(  # type: ignore[attr-defined]
@@ -575,6 +587,36 @@ def _record_automation_failure(session_factory, event_id, error) -> None:
         _record_failure(session_factory, event_id, error)
 
 
+def _check_automation_claim_commit_budget(automation: bool) -> None:
+    if automation:
+        automation_runtime.check_new_work_window(reserve_seconds=15)
+
+
+def _ensure_unsubmitted_claim_has_delivery_budget(session_factory, event_id) -> None:
+    """Release a committed claim if bounded delivery cannot still start."""
+    try:
+        # Telegram may verify bot connectivity (one request), submit delivery
+        # (one request), and persist the known outcome (one bounded DB write).
+        automation_runtime.check_new_work_window(reserve_seconds=15)
+    except automation_runtime.AutomationDeadlineReached:
+        with automation_runtime.recording_known_outcome():
+            with session_factory.begin() as session:
+                session.execute(
+                    update(MessageOutbox)
+                    .where(
+                        MessageOutbox.id == event_id,
+                        MessageOutbox.delivery_status == "processing",
+                        MessageOutbox.attempt_count > 0,
+                    )
+                    .values(
+                        delivery_status="pending",
+                        attempt_count=MessageOutbox.attempt_count - 1,
+                        claimed_at=None,
+                    )
+                )
+        raise
+
+
 def _dispatch_one_other_outbox_event(
     session_factory: sessionmaker[Session],
     provider: MessagingProvider,
@@ -606,8 +648,11 @@ def _dispatch_one_other_outbox_event(
             payload=dict(row.payload),
             poll_reference=None,
         )
+        # Do not durably claim unless the bounded connectivity check, delivery,
+        # and result-recording windows remain available after this transaction.
+        automation_runtime.check_new_work_window(reserve_seconds=15)
         session.commit()
-    automation_runtime.check_new_work_window(reserve_seconds=10)
+    _ensure_unsubmitted_claim_has_delivery_budget(session_factory, event.id)
     try:
         operation, request = _prepare_delivery(event)
         result = _deliver(provider, operation, request)
@@ -724,7 +769,10 @@ def _private_message_candidates(
 
 
 def _claim_telegram_private_message(
-    session_factory: sessionmaker[Session], candidate: _PrivateMessageCandidate
+    session_factory: sessionmaker[Session],
+    candidate: _PrivateMessageCandidate,
+    *,
+    automation: bool = False,
 ) -> _ClaimedTelegramPrivateMessage | None:
     """Pin a currently active original identity and commit claim before provider I/O."""
     with session_factory() as session:
@@ -1032,6 +1080,7 @@ def _claim_telegram_private_message(
         event.attempt_count += 1
         event.claimed_at = claim_now
         event.sent_at = None
+        _check_automation_claim_commit_budget(automation)
         session.commit()
         return _ClaimedTelegramPrivateMessage(
             _ClaimedEvent(
@@ -1062,7 +1111,10 @@ def _fail_private_payload(session: Session, event_id: UUID) -> None:
 
 
 def _claim_telegram_group_message(
-    session_factory: sessionmaker[Session], candidate: _GroupMessageCandidate
+    session_factory: sessionmaker[Session],
+    candidate: _GroupMessageCandidate,
+    *,
+    automation: bool = False,
 ) -> _ClaimedTelegramGroupMessage | None:
     """Revalidate intent, lifecycle and original destination before claim commit."""
     with session_factory() as session:
@@ -1284,6 +1336,7 @@ def _claim_telegram_group_message(
         event.attempt_count += 1
         event.claimed_at = now
         event.sent_at = None
+        _check_automation_claim_commit_budget(automation)
         session.commit()
         return _ClaimedTelegramGroupMessage(
             _ClaimedEvent(
@@ -1420,7 +1473,11 @@ def _closure_candidates(
 
 
 def _claim_telegram_closure(
-    session_factory: sessionmaker[Session], event_id: UUID, challenge_id: UUID
+    session_factory: sessionmaker[Session],
+    event_id: UUID,
+    challenge_id: UUID,
+    *,
+    automation: bool = False,
 ) -> _ClaimedEvent | None:
     """Validate the stored sent-publication reference before claiming closure."""
     with session_factory() as session:
@@ -1457,6 +1514,7 @@ def _claim_telegram_closure(
         event.attempt_count += 1
         event.claimed_at = datetime.now(UTC)
         event.sent_at = None
+        _check_automation_claim_commit_budget(automation)
         session.commit()
         return _ClaimedEvent(
             id=event.id,
@@ -1469,7 +1527,10 @@ def _claim_telegram_closure(
 
 
 def _claim_telegram_publication(
-    session_factory: sessionmaker[Session], candidate: _PublicationCandidate
+    session_factory: sessionmaker[Session],
+    candidate: _PublicationCandidate,
+    *,
+    automation: bool = False,
 ) -> tuple[_ClaimedTelegramPublication | None, bool]:
     """Lock and revalidate one publication in the global destination order."""
     with session_factory() as session:
@@ -1549,6 +1610,7 @@ def _claim_telegram_publication(
 
         event.delivery_status = "processing"
         event.claimed_at = now
+        _check_automation_claim_commit_budget(automation)
         session.commit()
         claimed_event = _ClaimedEvent(
             id=event.id,

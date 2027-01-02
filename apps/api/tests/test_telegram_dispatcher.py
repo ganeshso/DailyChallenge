@@ -21,6 +21,7 @@ from app.modules.messaging.dispatcher import (
     _ClaimedTelegramGroupMessage,
     _ClaimedTelegramPublication,
     _dispatch_automation_bounded,
+    _ensure_unsubmitted_claim_has_delivery_budget,
     _GroupMessageCandidate,
     _PublicationCandidate,
     _record_private_message_failure,
@@ -566,6 +567,134 @@ def test_outbox_deadline_is_checked_before_claim(monkeypatch):
         assert claimed == []
     finally:
         automation_runtime.end_run_window(token)
+
+
+def test_deadline_during_claim_rolls_back_before_provider_submission(monkeypatch):
+    event_id = uuid4()
+    challenge_id = uuid4()
+    event = SimpleNamespace(
+        id=event_id,
+        challenge_id=challenge_id,
+        event_type="challenge_closed",
+        idempotency_key="challenge-closed:test",
+        payload={},
+        delivery_status="pending",
+        available_at=datetime.now(UTC),
+        attempt_count=0,
+        claimed_at=None,
+        sent_at=None,
+    )
+    original = {
+        "delivery_status": event.delivery_status,
+        "attempt_count": event.attempt_count,
+        "claimed_at": event.claimed_at,
+        "sent_at": event.sent_at,
+    }
+
+    class Session:
+        def __init__(self):
+            self.reads = 0
+
+        def scalar(self, *_args, **_kwargs):
+            self.reads += 1
+            return event if self.reads == 1 else "original-poll-reference"
+
+        def commit(self):
+            raise AssertionError("deadline must be checked before claim commit")
+
+        def rollback(self):
+            for name, value in original.items():
+                setattr(event, name, value)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, exc_type, *_args):
+            if exc_type is not None:
+                self.rollback()
+            return None
+
+    class Provider:
+        requires_locked_publication_dispatch = True
+
+        async def close_poll(self, *_args, **_kwargs):
+            raise AssertionError("provider must not be called after claim deadline")
+
+    clock_reads = iter([34.0, 34.0, 45.0])
+    token = automation_runtime.begin_run_window(0.0)
+    monkeypatch.setattr(
+        automation_runtime, "monotonic", lambda: next(clock_reads, 45.0)
+    )
+    monkeypatch.setattr(
+        "app.modules.messaging.dispatcher._automation_event_ids",
+        lambda *_args: [event_id],
+    )
+    monkeypatch.setattr(
+        "app.modules.messaging.dispatcher._closure_candidates",
+        lambda *_args, **_kwargs: [(event_id, challenge_id)],
+    )
+    monkeypatch.setattr(
+        "app.modules.messaging.dispatcher.validate_poll_reference", lambda *_args: None
+    )
+    checkpoints = []
+    monkeypatch.setattr(
+        "app.modules.messaging.dispatcher._advance_outbox_candidate",
+        lambda *_args: checkpoints.append(True),
+    )
+    try:
+        with pytest.raises(automation_runtime.AutomationDeadlineReached):
+            _dispatch_automation_bounded(
+                lambda: Session(),
+                Provider(),
+                candidate_limit=100,
+                attempt_limit=1,
+                family_order=("closure",),
+            )
+    finally:
+        automation_runtime.end_run_window(token)
+
+    assert event.delivery_status == "pending"
+    assert event.attempt_count == 0
+    assert event.claimed_at is None
+    assert checkpoints == []
+
+
+def test_deadline_after_claim_commit_releases_unsubmitted_event(monkeypatch):
+    event = SimpleNamespace(
+        id=uuid4(),
+        delivery_status="processing",
+        attempt_count=1,
+        claimed_at=datetime.now(UTC),
+    )
+
+    class Session:
+        def execute(self, *_args, **_kwargs):
+            event.delivery_status = "pending"
+            event.attempt_count = 0
+            event.claimed_at = None
+            return SimpleNamespace(rowcount=1)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return None
+
+    class Factory:
+        def begin(self):
+            return Session()
+
+    token = automation_runtime.begin_run_window(0.0)
+    monkeypatch.setattr(automation_runtime, "monotonic", lambda: 45.0)
+    try:
+        with pytest.raises(automation_runtime.AutomationDeadlineReached):
+            _ensure_unsubmitted_claim_has_delivery_budget(Factory(), event.id)
+    finally:
+        automation_runtime.end_run_window(token)
+
+    assert event.delivery_status == "pending"
+    assert event.attempt_count == 0
+    assert event.claimed_at is None
 
 
 @pytest.mark.parametrize(
