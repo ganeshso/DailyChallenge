@@ -33,7 +33,6 @@ export function StaffApplicationShell({
   roles: StaffRole[];
 }) {
   const [navigationOpen, setNavigationOpen] = useState(false);
-  const [signOutError, setSignOutError] = useState(false);
   const { signOut } = useStaffAuth();
   const primaryRole = roles.includes("admin") ? "Admin" : "Teacher";
 
@@ -47,11 +46,10 @@ export function StaffApplicationShell({
   }, [navigationOpen]);
 
   const handleSignOut = async () => {
-    setSignOutError(false);
     try {
       await signOut();
     } catch {
-      setSignOutError(true);
+      // The auth guard displays the sanitized failure state after revocation.
     }
   };
 
@@ -159,18 +157,7 @@ export function StaffApplicationShell({
           id="staff-main"
           tabIndex={-1}
         >
-          <div className="mx-auto max-w-6xl">
-            {signOutError ? (
-              <p
-                className="mb-5 rounded-xl border border-red-300 bg-red-50 px-4 py-3 text-sm text-red-900"
-                role="alert"
-              >
-                Sign out could not be confirmed. The protected workspace has
-                been hidden.
-              </p>
-            ) : null}
-            {children}
-          </div>
+          <div className="mx-auto max-w-6xl">{children}</div>
         </main>
       </div>
     </div>

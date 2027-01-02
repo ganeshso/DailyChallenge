@@ -27,6 +27,7 @@ export type StaffAuthStatus =
   | "authorized"
   | "forbidden"
   | "unavailable"
+  | "signout-failed"
   | "misconfigured";
 
 interface StaffAuthContextValue {
@@ -123,6 +124,11 @@ export function StaffAuthProvider({ children }: { children: ReactNode }) {
     };
     const { data } = client.auth.onAuthStateChange((_event, session) => {
       const eventRevision = ++revision;
+      controller?.abort();
+      controller = null;
+      setProfile(null);
+      setRoles([]);
+      setStatus(session?.access_token ? "checking" : "anonymous");
       // Auth SDK callbacks must not wait on another auth operation.
       window.setTimeout(() => {
         if (active && eventRevision === revision) authorize(session);
@@ -168,9 +174,16 @@ export function StaffAuthProvider({ children }: { children: ReactNode }) {
     authorizeRef.current(null);
     if (!authClient) return;
 
-    const { error } = await authClient.auth.signOut({ scope: "local" });
-    if (error)
-      throw new Error("Sign out could not be completed. Please try again.");
+    try {
+      const { error } = await authClient.auth.signOut({ scope: "local" });
+      if (error) throw error;
+      authorizeRef.current(null);
+    } catch {
+      // Invalidate any queued SIGNED_OUT callback from the failed attempt.
+      authorizeRef.current(null);
+      setStatus("signout-failed");
+      throw new Error("Sign out could not be confirmed. Please try again.");
+    }
   }, []);
 
   const retry = useCallback(() => {

@@ -21,10 +21,12 @@ export function AccessState({
   title,
   message,
   canRetry = false,
+  signOutLabel = "Sign out",
 }: {
   title: string;
   message: string;
   canRetry?: boolean;
+  signOutLabel?: string;
 }) {
   const { retry, signOut } = useStaffAuth();
 
@@ -50,10 +52,10 @@ export function AccessState({
           ) : null}
           <button
             className="rounded-lg border px-4 py-2 font-semibold focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary"
-            onClick={() => void signOut()}
+            onClick={() => void signOut().catch(() => undefined)}
             type="button"
           >
-            Sign out
+            {signOutLabel}
           </button>
           <Link
             className="rounded-lg px-4 py-2 font-semibold underline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary"

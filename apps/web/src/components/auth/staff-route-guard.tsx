@@ -43,6 +43,15 @@ export function StaffRouteGuard({ children }: { children: ReactNode }) {
       />
     );
   }
+  if (status === "signout-failed") {
+    return (
+      <AccessState
+        message="The session could not be cleared. Protected content remains hidden. Try again to complete sign out."
+        signOutLabel="Retry sign out"
+        title="Sign out could not be confirmed"
+      />
+    );
+  }
   if (!profile || roles.length === 0) return <LoadingState />;
 
   return (

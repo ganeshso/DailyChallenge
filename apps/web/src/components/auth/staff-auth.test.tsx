@@ -1,4 +1,10 @@
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import {
+  act,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+} from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 const mocks = vi.hoisted(() => ({
@@ -219,6 +225,36 @@ describe("staff authentication and protected shell", () => {
     expect(await screen.findByText("Protected staff content")).toBeTruthy();
   });
 
+  it("hides the authorized Admin profile while a switched Teacher is verified", async () => {
+    let resolveTeacher: ((value: Response) => void) | undefined;
+    vi.mocked(fetch).mockImplementationOnce(() =>
+      Promise.resolve(response(200, adminProfile)),
+    );
+    vi.mocked(fetch).mockImplementationOnce(
+      () =>
+        new Promise<Response>((resolve) => {
+          resolveTeacher = resolve;
+        }),
+    );
+    renderGuard();
+    emit("SIGNED_IN", session("admin-token", "admin-id"));
+
+    expect(await screen.findByText("Administration")).toBeTruthy();
+    await act(async () => {
+      emit("SIGNED_IN", session("teacher-token", "teacher-id"));
+    });
+
+    expect(screen.queryByText("Administration")).toBeNull();
+    expect(screen.queryByText("A Teacher Admin")).toBeNull();
+    expect(screen.queryByText("Protected staff content")).toBeNull();
+    expect(screen.getByText("Checking staff access")).toBeTruthy();
+
+    await waitFor(() => expect(resolveTeacher).toBeTypeOf("function"));
+    resolveTeacher?.(response(200, teacherProfile));
+    expect(await screen.findByText("Protected staff content")).toBeTruthy();
+    expect(screen.queryByText("Administration")).toBeNull();
+  });
+
   it("opens the mobile navigation accessibly and closes it with Escape", async () => {
     renderGuard();
     emit("SIGNED_IN", session("valid-token"));
@@ -319,6 +355,35 @@ describe("staff authentication and protected shell", () => {
     await waitFor(() =>
       expect(mocks.auth.signOut).toHaveBeenCalledWith({ scope: "local" }),
     );
+    await waitFor(() =>
+      expect(mocks.routerReplace).toHaveBeenCalledWith("/staff/sign-in"),
+    );
+    expect(screen.queryByText("Protected staff content")).toBeNull();
+  });
+
+  it("keeps content hidden and offers retry after sign out fails", async () => {
+    mocks.auth.signOut
+      .mockImplementationOnce(async () => {
+        emit("SIGNED_OUT", null);
+        return { error: new Error("internal provider details") };
+      })
+      .mockResolvedValueOnce({ error: null });
+    renderGuard();
+    emit("SIGNED_IN", session("valid-token"));
+    expect(await screen.findByText("Protected staff content")).toBeTruthy();
+
+    fireEvent.click(screen.getByRole("button", { name: "Sign out" }));
+    expect(
+      await screen.findByRole("heading", {
+        name: "Sign out could not be confirmed",
+      }),
+    ).toBeTruthy();
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    expect(screen.queryByText("Protected staff content")).toBeNull();
+    expect(screen.queryByText("internal provider details")).toBeNull();
+
+    fireEvent.click(screen.getByRole("button", { name: "Retry sign out" }));
+    await waitFor(() => expect(mocks.auth.signOut).toHaveBeenCalledTimes(2));
     await waitFor(() =>
       expect(mocks.routerReplace).toHaveBeenCalledWith("/staff/sign-in"),
     );
