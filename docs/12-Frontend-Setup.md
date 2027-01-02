@@ -1,5 +1,7 @@
 # Frontend Setup
 
+The current app remains a placeholder with no staff authentication or backend integration. The proposed staff architecture and wireframes are in [Teacher Dashboard Design](15-Teacher-Dashboard-Design.md); [ADR-015](decisions/ADR-015-teacher-dashboard-frontend-architecture.md) is awaiting product-owner approval. DC-90 adds no application implementation or dependencies.
+
 The Daily Challenge web app is a minimal Next.js application. Its landing page is a student-facing preview for daily maths challenges for Classes 3–5. The initial proof of concept also includes teacher-facing functionality planned for later implementation. The current page is a placeholder and does not yet provide application features or backend integration.
 
 ## Prerequisites
@@ -72,3 +74,5 @@ ESLint checks code quality; Prettier owns formatting. Run both `npm run lint` an
 The scaffold pins Next.js and `eslint-config-next` to 16.5.3, with React and React DOM 19.3.1. TypeScript and Tailwind CSS versions are recorded in `apps/web/package.json` and locked in `apps/web/package-lock.json`.
 
 No environment variables are required for the placeholder page. Do not add secrets, credentials, or private backend URLs to browser code. Keep any future API configuration in environment variables and only expose values intended to be public.
+
+For the proposed future staff experience, use Supabase Auth for identity/session lifecycle and send its access token to FastAPI. Never expose a service-role key or access API-owned tables directly from the browser. FastAPI remains authoritative for active profiles, stored roles, group ownership, and lifecycle gates. See the design document for route and API mapping, answer-key boundaries, and reporting semantics.
