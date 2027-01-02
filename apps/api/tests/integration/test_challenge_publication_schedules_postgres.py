@@ -9,18 +9,46 @@ from uuid import UUID, uuid4
 import pytest
 from alembic.migration import MigrationContext
 from fastapi import HTTPException
-from sqlalchemy import Engine, text
+from pydantic import SecretStr
+from sqlalchemy import Engine, func, select, text
 from sqlalchemy.exc import DBAPIError, SQLAlchemyError
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, sessionmaker
 
 from alembic import command
+from app.core.config import Settings
+from app.modules.automation import run_once
 from app.modules.challenges import scheduling, services
-from app.modules.challenges.models import Challenge
+from app.modules.challenges.models import Challenge, ChallengeParticipant
 from app.modules.challenges.schedule_models import (
+    ChallengePublicationSchedule,
     ChallengeScheduleAuthorizationEvent,
+)
+from app.modules.challenges.schedule_schemas import PublicationScheduleCreate
+from app.modules.messaging import dispatcher, inbound_repository
+from app.modules.messaging.identity_models import StudentExternalIdentity
+from app.modules.messaging.inbound_repository import persist_inbound_update
+from app.modules.messaging.models import (
+    ChallengeResponse,
+    ChallengeResponseFinalization,
+    MessageOutbox,
+    ProviderPollAssociation,
+    ProviderPollClosureEvidence,
+)
+from app.modules.messaging.telegram_client import (
+    TelegramBotClient,
+    TelegramHttpResponse,
+)
+from app.modules.messaging.telegram_webhook import normalize_telegram_update
+from app.modules.scoring.models import (
+    ChallengeScoreSettlement,
+    PointTransaction,
+    StudentBadge,
 )
 from app.modules.users.models import ApplicationRole, UserProfile
 from app.modules.users.services import ActiveUserProfile
+from tests.integration.test_poll_answer_resolution_postgres import (
+    _InboundFlowTelegramTransport,
+)
 from tests.integration_support.database import (
     IntegrationTarget,
     require_permission_denied,
@@ -31,7 +59,9 @@ from tests.integration_support.database import (
 pytestmark = pytest.mark.integration
 
 
-def _draft_challenge(session: Session, owner: UUID) -> UUID:
+def _draft_challenge(
+    session: Session, owner: UUID, *, explanation: str | None = None
+) -> UUID:
     token = uuid4().hex
     class_id = session.execute(
         text("SELECT id FROM academic_classes WHERE grade_level=3 AND status='active'")
@@ -61,6 +91,11 @@ def _draft_challenge(session: Session, owner: UUID) -> UUID:
         ),
         {"topic": topic_id, "class": class_id},
     ).scalar_one()
+    if explanation is not None:
+        session.execute(
+            text("UPDATE questions SET explanation=:explanation WHERE id=:question"),
+            {"explanation": explanation, "question": question_id},
+        )
     session.execute(
         text(
             "INSERT INTO question_options(question_id,option_text,display_order,"
@@ -103,16 +138,57 @@ def _add_due_schedule(
     *,
     add_mapping: bool = True,
     record_event: bool = True,
+    service_approval: bool = False,
+    extra_participants: int = 0,
+    participation_policy: bool = False,
+    explanation: str | None = None,
 ) -> UUID:
     session.execute(
         text(
             "INSERT INTO user_profile_roles(profile_id,role) "
-            "VALUES (:profile,'admin') ON CONFLICT DO NOTHING"
+            "VALUES (:profile,:role) ON CONFLICT DO NOTHING"
         ),
-        {"profile": owner},
+        {"profile": owner, "role": "teacher" if service_approval else "admin"},
     )
-    challenge_id = _draft_challenge(session, owner)
+    mapping_admin_id = owner
+    if service_approval:
+        mapping_admin_id = uuid4()
+        session.execute(
+            text(
+                "INSERT INTO auth.users(id,aud,role,email,raw_app_meta_data,"
+                "raw_user_meta_data,created_at,updated_at,is_anonymous) VALUES "
+                "(:id,'authenticated','authenticated',:email,'{}','{}',now(),now(),false)"
+            ),
+            {
+                "id": mapping_admin_id,
+                "email": f"dc89-mapping-admin-{mapping_admin_id}@example.test",
+            },
+        )
+        session.add(
+            UserProfile(id=mapping_admin_id, display_name="DC-89 mapping Admin")
+        )
+        session.flush()
+        session.execute(
+            text(
+                "INSERT INTO user_profile_roles(profile_id,role) "
+                "VALUES (:profile,'admin')"
+            ),
+            {"profile": mapping_admin_id},
+        )
+    challenge_id = _draft_challenge(session, owner, explanation=explanation)
     challenge = session.get(Challenge, challenge_id)
+    if participation_policy:
+        session.execute(
+            text(
+                "UPDATE challenges SET lifecycle_policy_version='participation-v1',"
+                "poll_duration_minutes=240,answer_revision_minutes=5,"
+                "participation_threshold_percent=50,"
+                "participation_evaluation_delay_minutes=1,"
+                "private_explanation_delay_minutes=1,"
+                "early_completion_threshold_percent=100 WHERE id=:challenge"
+            ),
+            {"challenge": challenge_id},
+        )
     now = datetime.now(UTC)
     student_id = session.execute(
         text(
@@ -130,6 +206,26 @@ def _add_due_schedule(
         ),
         {"challenge": challenge_id, "student": student_id},
     )
+    for participant_number in range(extra_participants):
+        extra_student_id = session.execute(
+            text(
+                "INSERT INTO students(display_name,academic_class_id) "
+                "SELECT :display_name,q.academic_class_id FROM questions q "
+                "JOIN challenges c ON c.question_id=q.id WHERE c.id=:challenge "
+                "RETURNING id"
+            ),
+            {
+                "display_name": f"DC-89 synthetic student {participant_number + 2}",
+                "challenge": challenge_id,
+            },
+        ).scalar_one()
+        session.execute(
+            text(
+                "INSERT INTO group_memberships(learning_group_id,student_id) "
+                "SELECT learning_group_id,:student FROM challenges WHERE id=:challenge"
+            ),
+            {"challenge": challenge_id, "student": extra_student_id},
+        )
     if add_mapping:
         chat_id = -int(uuid4().hex[:10], 16)
         session.execute(
@@ -139,39 +235,70 @@ def _add_due_schedule(
                 "SELECT learning_group_id,:chat_id,:admin FROM challenges "
                 "WHERE id=:challenge"
             ),
-            {"challenge": challenge_id, "admin": owner, "chat_id": chat_id},
+            {
+                "challenge": challenge_id,
+                "admin": mapping_admin_id,
+                "chat_id": chat_id,
+            },
         )
-    session.execute(
-        text(
-            "INSERT INTO challenge_publication_schedules("
-            "challenge_id,scheduled_for,local_publication_time,time_zone,status,"
-            "version,approved_version,approved_resource_snapshot,"
-            "approved_by_user_profile_id,approved_at,"
-            "automation_authorized_by_user_profile_id,automation_authorized_at,"
-            "automation_authorized_version) VALUES ("
-            ":challenge,:due,time '17:00','Asia/Kolkata','scheduled',1,1,"
-            "CAST(:snapshot AS jsonb),:approver,:approved_at,:approver,:approved_at,1)"
-        ),
-        {
-            "challenge": challenge_id,
-            "due": now - timedelta(minutes=1),
-            "snapshot": dumps(services._publication_resource_snapshot(challenge)),
-            "approver": owner,
-            "approved_at": now,
-        },
-    )
-    if record_event:
-        session.add(
-            ChallengeScheduleAuthorizationEvent(
-                challenge_id=challenge_id,
-                schedule_version=1,
-                action="schedule_approved",
-                actor_user_profile_id=owner,
-                approved_resource_snapshot=services._publication_resource_snapshot(
-                    challenge
-                ),
+    if service_approval:
+        current = ActiveUserProfile(
+            profile=UserProfile(
+                id=owner,
+                display_name="DC-89 synthetic Teacher",
+                account_status="active",
+            ),
+            roles=frozenset({ApplicationRole.TEACHER}),
+        )
+        with _service_session(session) as service_session:
+            scheduling.create_schedule(
+                service_session,
+                current,
+                challenge_id,
+                PublicationScheduleCreate(authorize_automation=True),
             )
+            service_session.execute(
+                text(
+                    "UPDATE challenge_publication_schedules "
+                    "SET scheduled_for=clock_timestamp()-interval '1 minute' "
+                    "WHERE challenge_id=:challenge"
+                ),
+                {"challenge": challenge_id},
+            )
+            service_session.commit()
+    else:
+        session.execute(
+            text(
+                "INSERT INTO challenge_publication_schedules("
+                "challenge_id,scheduled_for,local_publication_time,time_zone,status,"
+                "version,approved_version,approved_resource_snapshot,"
+                "approved_by_user_profile_id,approved_at,"
+                "automation_authorized_by_user_profile_id,automation_authorized_at,"
+                "automation_authorized_version) VALUES ("
+                ":challenge,:due,time '17:00','Asia/Kolkata','scheduled',1,1,"
+                "CAST(:snapshot AS jsonb),:approver,:approved_at,"
+                ":approver,:approved_at,1)"
+            ),
+            {
+                "challenge": challenge_id,
+                "due": now - timedelta(minutes=1),
+                "snapshot": dumps(services._publication_resource_snapshot(challenge)),
+                "approver": owner,
+                "approved_at": now,
+            },
         )
+        if record_event:
+            session.add(
+                ChallengeScheduleAuthorizationEvent(
+                    challenge_id=challenge_id,
+                    schedule_version=1,
+                    action="schedule_approved",
+                    actor_user_profile_id=owner,
+                    approved_resource_snapshot=services._publication_resource_snapshot(
+                        challenge
+                    ),
+                )
+            )
     session.flush()
     return challenge_id
 
@@ -517,6 +644,487 @@ def test_due_publication_atomically_consumes_schedule_and_is_idempotent(
         ).scalar_one()
         == 1
     )
+
+
+def test_automation_runner_publishes_approved_schedule_and_associates_mock_poll(
+    integration_session: Session,
+    profile_identity: UUID,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Exercise the scheduled challenge lifecycle through successive real passes."""
+    monkeypatch.setattr(
+        scheduling,
+        "_scheduled_instant",
+        lambda *_args: datetime.now(UTC) + timedelta(hours=1),
+    )
+    challenge_id = _add_due_schedule(
+        integration_session,
+        profile_identity,
+        service_approval=True,
+        extra_participants=1,
+        participation_policy=True,
+        explanation="A short synthetic explanation for the scheduled challenge.",
+    )
+    integration_session.execute(
+        text(
+            "UPDATE challenge_publication_schedules SET scheduled_for="
+            "clock_timestamp() - interval '11 minutes' WHERE challenge_id=:challenge"
+        ),
+        {"challenge": challenge_id},
+    )
+    bot_id = 9_100_000_000 + uuid4().int % 899_999_999
+
+    class LifecycleTelegramTransport(_InboundFlowTelegramTransport):
+        def __init__(self, transport_bot_id: int) -> None:
+            super().__init__(bot_id=transport_bot_id)
+            self.closure_calls = 0
+
+        def post_json(
+            self,
+            url: str,
+            *,
+            timeout_seconds: int,
+            follow_redirects: bool,
+            json_body: dict[str, object] | None = None,
+        ) -> TelegramHttpResponse:
+            if url.rsplit("/", 1)[-1] != "stopPoll":
+                return super().post_json(
+                    url,
+                    timeout_seconds=timeout_seconds,
+                    follow_redirects=follow_redirects,
+                    json_body=json_body,
+                )
+            assert follow_redirects is False
+            self.methods.append("stopPoll")
+            self.bodies.append(json_body)
+            self.closure_calls += 1
+            return TelegramHttpResponse(
+                status_code=200,
+                headers={"Content-Type": "application/json"},
+                body=dumps(
+                    {
+                        "ok": True,
+                        "result": {
+                            "id": self.poll_id,
+                            "is_closed": True,
+                        },
+                    }
+                ).encode(),
+            )
+
+    transport = LifecycleTelegramTransport(bot_id)
+    publish_due_schedules = run_once.publish_due_schedules
+    automation_event_ids = dispatcher._automation_event_ids
+    publication_summaries = []
+    publication_errors = []
+    publish_scheduled_challenge = services.publish_scheduled_challenge
+    real_datetime = services.datetime
+
+    class DeterministicPublicationDateTime(real_datetime):
+        @classmethod
+        def now(cls, tz=None):
+            current = real_datetime.now(tz)
+            return current - timedelta(minutes=10)
+
+    def publish_and_capture_error(*args, **kwargs):
+        try:
+            services.datetime = DeterministicPublicationDateTime
+            return publish_scheduled_challenge(*args, **kwargs)
+        except Exception as error:
+            publication_errors.append(type(error).__name__)
+            raise
+        finally:
+            services.datetime = real_datetime
+
+    monkeypatch.setattr(
+        services, "publish_scheduled_challenge", publish_and_capture_error
+    )
+
+    def publish_with_deterministic_dispatch_order(session, **kwargs):
+        summary = publish_due_schedules(session, **kwargs)
+        publication_summaries.append(summary)
+        return summary
+
+    def challenge_event_ids(session_factory, family, family_filter, limit):
+        selected = automation_event_ids(session_factory, family, family_filter, limit)
+        if not selected:
+            return []
+        with session_factory() as session:
+            allowed = set(
+                session.scalars(
+                    select(MessageOutbox.id).where(
+                        MessageOutbox.challenge_id == challenge_id,
+                        MessageOutbox.id.in_(selected),
+                    )
+                ).all()
+            )
+        return [event_id for event_id in selected if event_id in allowed]
+
+    monkeypatch.setattr(
+        run_once, "publish_due_schedules", publish_with_deterministic_dispatch_order
+    )
+    monkeypatch.setattr(dispatcher, "_automation_event_ids", challenge_event_ids)
+    monkeypatch.setattr(scheduling, "_verify_destination", lambda *args, **kwargs: None)
+    monkeypatch.setattr(run_once, "_acquire_run_lock", lambda _sessions: object())
+    monkeypatch.setattr(
+        run_once,
+        "_release_run_lock",
+        lambda _connection, deadline_token: run_once.end_run_window(deadline_token),
+    )
+    monkeypatch.setattr(
+        run_once,
+        "TelegramBotClient",
+        lambda settings: TelegramBotClient(settings, transport),
+    )
+    sessions = sessionmaker(
+        bind=integration_session.connection(),
+        expire_on_commit=False,
+        join_transaction_mode="create_savepoint",
+    )
+    settings = Settings(
+        _env_file=None,
+        automation_enabled=True,
+        telegram_enabled=True,
+        telegram_bot_token=SecretStr(f"{bot_id}:AAAAAAAAAAAAAAAAAAAA"),
+        telegram_webhook_bot_id=bot_id,
+        telegram_link_token_pepper=SecretStr("C" * 43),
+    )
+
+    def run_at_offset(_minutes: int = 0):
+        # Each pass is a real runner invocation. Deterministic DB evidence below
+        # advances lifecycle timestamps while the outer transaction rolls back.
+        return run_once.run_pass(settings, sessions)
+
+    result = run_at_offset()
+
+    assert len(publication_summaries) == 1
+    assert publication_summaries[0].published == 1, publication_errors
+    assert publication_summaries[0].failed == 0
+    assert result.status == "completed", result.stages
+    assert transport.methods.count("sendPoll") == 1
+    assert (
+        integration_session.scalar(
+            select(Challenge.status).where(Challenge.id == challenge_id)
+        )
+        == "published"
+    )
+    assert (
+        integration_session.scalar(
+            select(ChallengePublicationSchedule.status).where(
+                ChallengePublicationSchedule.challenge_id == challenge_id
+            )
+        )
+        == "published"
+    )
+    assert (
+        integration_session.scalar(
+            select(func.count())
+            .select_from(ChallengeParticipant)
+            .where(ChallengeParticipant.challenge_id == challenge_id)
+        )
+        == 2
+    )
+    publication = integration_session.scalar(
+        select(MessageOutbox).where(
+            MessageOutbox.challenge_id == challenge_id,
+            MessageOutbox.event_type == "challenge_published",
+        )
+    )
+    assert publication is not None
+    integration_session.refresh(publication)
+    assert publication.delivery_status == "sent", (
+        result.stages,
+        publication.attempt_count,
+        publication.claimed_at,
+        publication.provider_reference,
+        publication.last_error,
+        transport.methods,
+    )
+    association = integration_session.scalar(
+        select(ProviderPollAssociation).where(
+            ProviderPollAssociation.challenge_id == challenge_id
+        )
+    )
+    assert association is not None
+    assert association.provider_poll_id == transport.poll_id
+    assert association.publication_outbox_id == publication.id
+    assert "is_correct" not in str(publication.payload)
+
+    participants = list(
+        integration_session.scalars(
+            select(ChallengeParticipant)
+            .where(ChallengeParticipant.challenge_id == challenge_id)
+            .order_by(ChallengeParticipant.student_id)
+        ).all()
+    )
+    assert len(participants) == 2
+    for index, participant in enumerate(participants, start=1):
+        integration_session.add(
+            StudentExternalIdentity(
+                student_id=participant.student_id,
+                provider="telegram",
+                provider_account_id=str(bot_id),
+                provider_user_id=str(bot_id + index),
+                verified_at=integration_session.scalar(
+                    select(func.clock_timestamp() - text("interval '20 minutes'"))
+                ),
+            )
+        )
+    integration_session.flush()
+    inbound_settings = Settings(
+        _env_file=None,
+        telegram_webhook_bot_id=bot_id,
+        telegram_link_token_pepper=SecretStr("C" * 43),
+    )
+
+    class HistoricalReceiptFunctions:
+        def __getattr__(self, name):
+            if name == "clock_timestamp":
+                return lambda: func.clock_timestamp() - text("interval '9 minutes'")
+            return getattr(func, name)
+
+    def receive_answer(update_id: int, student_number: int, option_index: int) -> None:
+        normalized = normalize_telegram_update(
+            {
+                "update_id": update_id,
+                "poll_answer": {
+                    "poll_id": transport.poll_id,
+                    "user": {"id": bot_id + student_number, "is_bot": False},
+                    "option_ids": [option_index],
+                    "option_persistent_ids": [
+                        "dc69-option-first"
+                        if option_index == 0
+                        else "dc69-option-second"
+                    ],
+                },
+            },
+            inbound_settings,
+        )
+        assert normalized is not None
+        original_functions = inbound_repository.func
+        inbound_repository.func = HistoricalReceiptFunctions()
+        try:
+            assert persist_inbound_update(
+                integration_session, inbound_settings, normalized
+            ).accepted
+        finally:
+            inbound_repository.func = original_functions
+
+    receive_answer(7_600_000_001, 1, 0)
+    receive_answer(7_600_000_002, 2, 1)
+    integration_session.flush()
+    intake_state = (
+        integration_session.execute(
+            text(
+                "SELECT event_kind,status,last_error_code,attempt_count,"
+                "received_at,available_at "
+                "FROM messaging_inbound_updates WHERE provider_account_id=:account "
+                "ORDER BY provider_sequence"
+            ),
+            {"account": str(bot_id)},
+        )
+        .mappings()
+        .all()
+    )
+
+    result = run_at_offset(10)
+    integration_session.expire_all()
+    runner_state = (
+        integration_session.execute(
+            text(
+                "SELECT event_kind,status,last_error_code,attempt_count,"
+                "received_at,available_at "
+                "FROM messaging_inbound_updates WHERE provider_account_id=:account "
+                "ORDER BY provider_sequence"
+            ),
+            {"account": str(bot_id)},
+        )
+        .mappings()
+        .all()
+    )
+    assert result.status == "completed", result.stages
+    assert all(row["status"] == "processed" for row in runner_state), {
+        "intake": [dict(row) for row in intake_state],
+        "after_runner": [dict(row) for row in runner_state],
+        "stages": result.stages,
+    }
+    assert (
+        integration_session.scalar(
+            select(func.count())
+            .select_from(ChallengeResponse)
+            .where(ChallengeResponse.challenge_id == challenge_id)
+        )
+        == 2
+    ), {
+        "intake": [dict(row) for row in intake_state],
+        "after_runner": [dict(row) for row in runner_state],
+        "stages": result.stages,
+    }
+    assert (
+        integration_session.scalar(
+            select(func.count())
+            .select_from(ChallengeResponseFinalization)
+            .where(ChallengeResponseFinalization.challenge_id == challenge_id)
+        )
+        == 2
+    )
+    assert (
+        integration_session.scalar(
+            select(Challenge.status).where(Challenge.id == challenge_id)
+        )
+        == "closed"
+    )
+    correct_notification = integration_session.scalar(
+        select(MessageOutbox).where(
+            MessageOutbox.challenge_id == challenge_id,
+            MessageOutbox.event_type == "private_correct_congratulations",
+        )
+    )
+    assert correct_notification is not None
+    assert correct_notification.delivery_status == "pending"
+
+    result = run_at_offset(70)
+    assert result.status == "completed", result.stages
+    integration_session.expire_all()
+    assert (
+        integration_session.scalar(
+            select(func.count())
+            .select_from(ChallengeResponseFinalization)
+            .where(ChallengeResponseFinalization.challenge_id == challenge_id)
+        )
+        == 2
+    )
+    assert (
+        integration_session.scalar(
+            select(Challenge.status).where(Challenge.id == challenge_id)
+        )
+        == "closed"
+    )
+    assert transport.methods.count("stopPoll") == 1
+    closure_evidence = integration_session.scalar(
+        select(ProviderPollClosureEvidence).where(
+            ProviderPollClosureEvidence.challenge_id == challenge_id
+        )
+    )
+    closure_event = integration_session.scalar(
+        select(MessageOutbox).where(
+            MessageOutbox.challenge_id == challenge_id,
+            MessageOutbox.event_type == "challenge_closed",
+        )
+    )
+    assert closure_evidence is not None, (
+        transport.methods,
+        None
+        if closure_event is None
+        else (closure_event.delivery_status, closure_event.last_error),
+    )
+    assert closure_evidence.evidence_source == "stop_poll_result"
+    assert (
+        integration_session.scalar(
+            select(func.count())
+            .select_from(ChallengeScoreSettlement)
+            .where(ChallengeScoreSettlement.challenge_id == challenge_id)
+        )
+        == 1
+    )
+    settlement = integration_session.scalar(
+        select(ChallengeScoreSettlement).where(
+            ChallengeScoreSettlement.challenge_id == challenge_id
+        )
+    )
+    assert settlement is not None
+    assert (
+        settlement.participant_count,
+        settlement.answered_count,
+        settlement.correct_count,
+    ) == (2, 2, 1)
+    points = list(
+        integration_session.scalars(
+            select(PointTransaction)
+            .where(PointTransaction.challenge_id == challenge_id)
+            .order_by(PointTransaction.student_id)
+        ).all()
+    )
+    assert sorted((row.outcome, row.points) for row in points) == [
+        ("correct", 10),
+        ("incorrect", 0),
+    ]
+    badges = list(
+        integration_session.scalars(
+            select(StudentBadge).where(
+                StudentBadge.challenge_id == challenge_id,
+                StudentBadge.badge_code == "daily_star",
+            )
+        ).all()
+    )
+    assert len(badges) == 1
+    required_events = (
+        "final_group_explanation",
+        "private_correct_congratulations",
+        "private_incorrect_explanation",
+    )
+    for _ in range(8):
+        result = run_at_offset()
+        assert result.status == "completed", result.stages
+    integration_session.expire_all()
+    for event_type in required_events:
+        outbox_rows = list(
+            integration_session.scalars(
+                select(MessageOutbox).where(
+                    MessageOutbox.challenge_id == challenge_id,
+                    MessageOutbox.event_type == event_type,
+                )
+            ).all()
+        )
+        assert len(outbox_rows) == 1, event_type
+        assert outbox_rows[0].delivery_status == "sent", event_type
+
+    # Repeated real runner invocations use deterministic later database time.
+    for _ in range(3):
+        result = run_at_offset()
+        assert result.status == "completed", result.stages
+    integration_session.expire_all()
+    assert (
+        integration_session.scalar(
+            select(func.count())
+            .select_from(ChallengeScoreSettlement)
+            .where(ChallengeScoreSettlement.challenge_id == challenge_id)
+        )
+        == 1
+    )
+    assert (
+        integration_session.scalar(
+            select(func.count())
+            .select_from(PointTransaction)
+            .where(PointTransaction.challenge_id == challenge_id)
+        )
+        == 2
+    )
+    assert (
+        integration_session.scalar(
+            select(func.count())
+            .select_from(StudentBadge)
+            .where(
+                StudentBadge.challenge_id == challenge_id,
+                StudentBadge.badge_code == "daily_star",
+            )
+        )
+        == 1
+    )
+    for event_type in required_events:
+        assert (
+            integration_session.scalar(
+                select(func.count())
+                .select_from(MessageOutbox)
+                .where(
+                    MessageOutbox.challenge_id == challenge_id,
+                    MessageOutbox.event_type == event_type,
+                )
+            )
+            == 1
+        )
+    assert transport.methods.count("sendPoll") == 1
+    assert transport.methods.count("stopPoll") == 1
 
 
 def test_due_publication_rolls_back_schedule_snapshot_and_outbox_together(
