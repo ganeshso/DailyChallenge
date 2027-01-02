@@ -21,7 +21,7 @@ DC-94 includes essential authorized dashboard summaries and settled topic-perfor
 
 Do not add a staff directory or role-assignment API in this sequence. Staff administration screens remain limited to the caller's profile and existing Admin-authorized mapping and student-identity operations.
 
-For local development, configure explicit CORS origins and required methods/headers. Prefer same-origin production deployment or proxying; if production is cross-origin, allow only the explicit deployed web origin. Do not use wildcard origins with credentials.
+The DC-91 same-origin Next.js rewrite needs no browser CORS policy. If local or production browser requests are configured cross-origin, allow only the exact web origin and required methods/headers. Prefer same-origin production deployment or proxying; if production is cross-origin, allow only the explicit deployed web origin. Do not use wildcard origins with credentials.
 
 ## Approved product decisions
 
@@ -31,7 +31,7 @@ The product owner approved the following on 2 January 2027:
 2. Defer new staff directory and role-assignment APIs.
 3. Include essential authorized dashboard summaries and settled topic-performance metrics in DC-94.
 4. Start with group filters and the all-time leaderboard; defer advanced date filters, exports, and pagination.
-5. Configure explicit local CORS and prefer same-origin production deployment.
+5. Use explicit origins for any cross-origin browser API requests and prefer same-origin production deployment.
 6. Preserve existing shared student-roster permissions.
 
 ## Consequences
@@ -50,3 +50,7 @@ The product owner approved the following on 2 January 2027:
 2. **Authorize routes from client role claims:** rejected because browser state is not authoritative and claims can be stale; FastAPI resolves stored roles and ownership.
 3. **Read tables directly through Supabase from the browser:** rejected because API-owned data and business lifecycle rules must remain behind FastAPI.
 4. **Compute analytics by downloading all records:** rejected because it is inefficient, risks scope leakage, and cannot safely reproduce immutable settlement semantics.
+
+## DC-91 implementation status
+
+DC-91 implements Supabase Auth in the existing Next.js app, `/staff/sign-in`, a profile-gated `/staff` shell, role-aware deferred navigation, and a typed same-origin no-store API client. Profile authorization is resolved only through FastAPI `GET /api/v1/users/me`; the SDK handles session refresh/expiration, while request generation checks prevent stale profile responses from restoring access after sign-out or account switching. The public landing page remains independent. Local configuration examples use public Supabase settings plus a server-only FastAPI origin consumed by a narrowly validated Next.js rewrite. No backend, CORS, database, or additional auth-system changes were required.
