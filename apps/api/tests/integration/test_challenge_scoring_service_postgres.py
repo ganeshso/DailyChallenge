@@ -30,7 +30,7 @@ from app.modules.messaging.response_service import (
 from app.modules.scoring import routes as scoring_routes
 from app.modules.scoring.models import ChallengeScoreSettlement, PointTransaction
 from app.modules.scoring.services import settle_challenge
-from app.modules.users.models import ApplicationRole, UserProfile
+from app.modules.users.models import ApplicationRole, UserProfile, UserProfileRole
 from app.modules.users.services import ActiveUserProfile, get_user_session
 from tests.integration.test_poll_answer_resolution_postgres import (
     _add_poll_answer,
@@ -66,6 +66,164 @@ def _teacher(profile_id: UUID) -> ActiveUserProfile:
             account_status="active",
         ),
         roles=frozenset({ApplicationRole.TEACHER}),
+    )
+
+
+def _grant_automation_settlement(
+    session: Session,
+    challenge: Challenge,
+    grantor_id: UUID,
+    *,
+    state: str = "active",
+) -> None:
+    session.add(UserProfileRole(profile_id=grantor_id, role=ApplicationRole.TEACHER))
+    session.flush()
+    now = session.scalar(select(func.clock_timestamp()))
+    values = {
+        "challenge_id": challenge.id,
+        "scheduled_for": now - timedelta(hours=1),
+        "local_publication_time": "17:00",
+        "time_zone": "Asia/Kolkata",
+        "status": "published",
+        "version": 2 if state == "stale" else 1,
+        "approved_version": 2 if state == "stale" else 1,
+        "approved_resource_snapshot": "{}",
+        "approved_by_user_profile_id": grantor_id,
+        "approved_at": now - timedelta(hours=1),
+        "automation_authorized_by_user_profile_id": grantor_id,
+        "automation_authorized_at": now - timedelta(hours=1),
+        "automation_authorized_version": 1,
+        "automation_revoked_at": now if state == "revoked" else None,
+    }
+    session.execute(
+        text(
+            "INSERT INTO challenge_publication_schedules("
+            "challenge_id,scheduled_for,local_publication_time,time_zone,status,"
+            "version,approved_version,approved_resource_snapshot,"
+            "approved_by_user_profile_id,approved_at,"
+            "automation_authorized_by_user_profile_id,automation_authorized_at,"
+            "automation_authorized_version,automation_revoked_at) VALUES ("
+            ":challenge_id,:scheduled_for,time '17:00',:time_zone,:status,:version,"
+            ":approved_version,CAST(:approved_resource_snapshot AS jsonb),"
+            ":approved_by_user_profile_id,:approved_at,"
+            ":automation_authorized_by_user_profile_id,:automation_authorized_at,"
+            ":automation_authorized_version,:automation_revoked_at)"
+        ),
+        values,
+    )
+    if state == "suspended":
+        session.execute(
+            text("UPDATE user_profiles SET account_status='suspended' WHERE id=:id"),
+            {"id": grantor_id},
+        )
+    elif state == "role_removed":
+        session.execute(
+            text("DELETE FROM user_profile_roles WHERE profile_id=:id"),
+            {"id": grantor_id},
+        )
+
+
+@pytest.mark.parametrize(
+    "grant_state",
+    ["missing", "revoked", "stale", "suspended", "role_removed"],
+)
+def test_automation_settlement_rejects_inactive_human_grants(
+    integration_session: Session,
+    profile_identity: UUID,
+    grant_state: str,
+) -> None:
+    challenge, _identity, inbox, *_ = _scoring_scenario(
+        integration_session, profile_identity, challenge_status="closed"
+    )
+    processed = _process_scoring(integration_session, inbox)
+    assert processed.disposition == "accepted"
+    if grant_state != "missing":
+        _grant_automation_settlement(
+            integration_session, challenge, profile_identity, state=grant_state
+        )
+    sessions = sessionmaker(
+        bind=integration_session.connection(),
+        class_=Session,
+        expire_on_commit=False,
+        join_transaction_mode="create_savepoint",
+    )
+    with sessions() as session, pytest.raises(HTTPException):
+        settle_challenge(
+            session,
+            None,
+            challenge.id,
+            automation_profile_id=profile_identity,
+        )
+    assert (
+        integration_session.scalar(
+            select(ChallengeScoreSettlement.id).where(
+                ChallengeScoreSettlement.challenge_id == challenge.id
+            )
+        )
+        is None
+    )
+
+
+def test_automation_settlement_waits_for_definitive_evidence_then_scores_once(
+    integration_session: Session,
+    profile_identity: UUID,
+) -> None:
+    challenge, _identity, inbox, *_ = _scoring_scenario(
+        integration_session, profile_identity
+    )
+    now = integration_session.scalar(select(func.clock_timestamp()))
+    challenge.status = "closed"
+    challenge.closed_at = now + timedelta(minutes=5)
+    _grant_automation_settlement(integration_session, challenge, profile_identity)
+    sessions = sessionmaker(
+        bind=integration_session.connection(),
+        class_=Session,
+        expire_on_commit=False,
+        join_transaction_mode="create_savepoint",
+    )
+    with sessions() as session, pytest.raises(HTTPException) as blocked:
+        settle_challenge(
+            session,
+            None,
+            challenge.id,
+            automation_profile_id=profile_identity,
+        )
+    assert blocked.value.detail == "settlement_not_ready"
+
+    processed = process_poll_answer_claim(
+        sessions,
+        Settings(
+            _env_file=None,
+            telegram_webhook_bot_id=int(inbox.provider_account_id),
+        ),
+        InboundClaim(inbox.id, inbox.claim_token),
+    )
+    assert processed.disposition == "accepted"
+    with sessions() as session:
+        first = settle_challenge(
+            session,
+            None,
+            challenge.id,
+            automation_profile_id=profile_identity,
+        )
+    with sessions() as session:
+        retry = settle_challenge(
+            session,
+            None,
+            challenge.id,
+            automation_profile_id=profile_identity,
+        )
+    assert first.created is True
+    assert retry.created is False
+    assert first.settlement.id == retry.settlement.id
+    assert first.settlement.settled_by_user_profile_id == profile_identity
+    assert (
+        integration_session.scalar(
+            select(func.count())
+            .select_from(PointTransaction)
+            .where(PointTransaction.settlement_id == first.settlement.id)
+        )
+        == 1
     )
 
 
@@ -614,7 +772,7 @@ def test_dc73_mismatched_current_history_receipt_fails_closed(
     )
 
 
-def test_dc73_concurrent_settlement_requests_create_one_ledger(
+def test_dc88_concurrent_manual_and_automatic_settlement_create_one_ledger(
     integration_session: Session,
     profile_identity: UUID,
     migrated_integration_engine,
@@ -636,6 +794,7 @@ def test_dc73_concurrent_settlement_requests_create_one_ledger(
         InboundClaim(inbox.id, inbox.claim_token),
     )
     assert processed.disposition == "accepted"
+    _grant_automation_settlement(integration_session, challenge, profile_identity)
     integration_session.execute(
         text("SET CONSTRAINTS trg_challenge_participants_sealed IMMEDIATE")
     )
@@ -656,13 +815,20 @@ def test_dc73_concurrent_settlement_requests_create_one_ledger(
         published_challenge.closed_at = closure_time
     start = Barrier(2)
 
-    def settle_once():
+    def settle_once(automated: bool):
         with independent_sessions() as session:
             start.wait(timeout=10)
+            if automated:
+                return settle_challenge(
+                    session,
+                    None,
+                    challenge.id,
+                    automation_profile_id=profile_identity,
+                )
             return settle_challenge(session, _teacher(profile_identity), challenge.id)
 
     with ThreadPoolExecutor(max_workers=2) as executor:
-        results = list(executor.map(lambda _index: settle_once(), range(2)))
+        results = list(executor.map(settle_once, (False, True)))
 
     assert sum(result.created for result in results) == 1
     assert results[0].settlement.id == results[1].settlement.id

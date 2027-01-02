@@ -6,10 +6,13 @@ from typing import Any
 from uuid import UUID
 
 from pydantic import ValidationError
-from sqlalchemy import and_, func, or_, select
+from sqlalchemy import and_, func, or_, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, sessionmaker
 
+from app.modules.automation import runtime as automation_runtime
+from app.modules.automation.cursors import advance_candidate_cursor
+from app.modules.automation.models import AutomationStageCursor
 from app.modules.challenges.models import Challenge, ChallengeParticipant
 from app.modules.groups import repository as group_repository
 from app.modules.messaging.contracts import (
@@ -70,6 +73,7 @@ PRIVATE_MESSAGE_EVENT_TYPES = (
     "private_incorrect_explanation",
     "private_correct_congratulations",
 )
+MAX_AUTOMATION_CANDIDATES_PER_FAMILY = 100
 
 
 @dataclass(frozen=True, slots=True)
@@ -192,6 +196,9 @@ def dispatch_telegram_outbox_events(
     provider: MessagingProvider,
     *,
     limit: int = 20,
+    max_candidates_per_family: int | None = None,
+    max_provider_attempts: int | None = None,
+    family_order: tuple[str, ...] | None = None,
 ) -> int:
     """Dispatch Telegram events, locking group → mapping → publication before I/O.
 
@@ -205,6 +212,18 @@ def dispatch_telegram_outbox_events(
     ensure_configuration = getattr(provider, "ensure_dispatch_configuration", None)
     if ensure_configuration is not None:
         ensure_configuration()
+
+    if max_provider_attempts is not None:
+        return _dispatch_automation_bounded(
+            session_factory,
+            provider,
+            candidate_limit=min(
+                MAX_AUTOMATION_CANDIDATES_PER_FAMILY,
+                max_candidates_per_family or MAX_AUTOMATION_CANDIDATES_PER_FAMILY,
+            ),
+            attempt_limit=max_provider_attempts,
+            family_order=family_order,
+        )
 
     processed = 0
     for candidate in _publication_candidates(session_factory, limit=limit):
@@ -304,13 +323,365 @@ def dispatch_telegram_outbox_events(
     return processed
 
 
+def _dispatch_automation_bounded(
+    session_factory: sessionmaker[Session],
+    provider: MessagingProvider,
+    *,
+    candidate_limit: int,
+    attempt_limit: int,
+    family_order: tuple[str, ...] | None,
+) -> int:
+    """Automation dispatcher: inspect bounded families and attempt at most N."""
+    families = family_order or ("publication", "closure", "group", "private", "other")
+    attempted = 0
+    family_keys = {
+        "publication": (MessageOutbox.event_type == "challenge_published"),
+        "closure": (MessageOutbox.event_type == "challenge_closed"),
+        "group": MessageOutbox.event_type.in_(GROUP_MESSAGE_EVENT_TYPES),
+        "private": MessageOutbox.event_type.in_(PRIVATE_MESSAGE_EVENT_TYPES),
+        "other": MessageOutbox.event_type.not_in(
+            (
+                "challenge_published",
+                "challenge_closed",
+                *GROUP_MESSAGE_EVENT_TYPES,
+                *PRIVATE_MESSAGE_EVENT_TYPES,
+            )
+        ),
+    }
+    for family in families:
+        if attempted >= attempt_limit:
+            break
+        if family not in family_keys:
+            continue
+        automation_runtime.check_new_work_window(reserve_seconds=15)
+        ordered_ids = _automation_event_ids(
+            session_factory,
+            family,
+            family_keys[family],
+            candidate_limit,
+        )
+        if family == "publication":
+            candidates = _publication_candidates(
+                session_factory,
+                limit=candidate_limit,
+                candidate_ids=tuple(ordered_ids),
+            )
+        elif family == "closure":
+            candidates = _closure_candidates(
+                session_factory,
+                limit=candidate_limit,
+                candidate_ids=tuple(ordered_ids),
+            )
+        elif family == "group":
+            candidates = _group_message_candidates(
+                session_factory,
+                limit=candidate_limit,
+                candidate_ids=tuple(ordered_ids),
+            )
+        elif family == "private":
+            candidates = _private_message_candidates(
+                session_factory,
+                limit=candidate_limit,
+                candidate_ids=tuple(ordered_ids),
+            )
+        else:
+            candidates = []
+        candidate_order = {
+            event_id: index for index, event_id in enumerate(ordered_ids)
+        }
+        if family == "closure":
+            candidates.sort(key=lambda candidate: candidate_order[candidate[0]])
+        elif family != "other":
+            candidates.sort(key=lambda candidate: candidate_order[candidate.event_id])
+        if family == "publication":
+            candidate_by_id = {
+                candidate.event_id: candidate for candidate in candidates
+            }
+            for event_id in ordered_ids:
+                automation_runtime.check_new_work_window(reserve_seconds=15)
+                candidate = candidate_by_id.get(event_id)
+                if candidate is None:
+                    _advance_outbox_candidate(session_factory, family, event_id)
+                    continue
+                claimed, _terminal = _claim_telegram_publication(
+                    session_factory, candidate, automation=True
+                )
+                if claimed is None:
+                    _advance_outbox_candidate(session_factory, family, event_id)
+                    continue
+                attempted += 1
+                _ensure_unsubmitted_claim_has_delivery_budget(
+                    session_factory, claimed.event.id
+                )
+                try:
+                    result = _run_provider(
+                        provider.publish_poll(  # type: ignore[attr-defined]
+                            claimed.request,
+                            dispatch_context=claimed.dispatch_context,
+                        )
+                    )
+                except MessagingProviderError as error:
+                    _record_automation_failure(session_factory, claimed.event.id, error)
+                else:
+                    _record_automation_success(
+                        session_factory, claimed.event.id, result
+                    )
+                _advance_outbox_candidate(session_factory, family, event_id)
+                break
+        elif family == "closure":
+            candidate_by_id = dict(candidates)
+            for event_id in ordered_ids:
+                automation_runtime.check_new_work_window(reserve_seconds=15)
+                challenge_id = candidate_by_id.get(event_id)
+                if challenge_id is None:
+                    _advance_outbox_candidate(session_factory, family, event_id)
+                    continue
+                claimed = _claim_telegram_closure(
+                    session_factory, event_id, challenge_id, automation=True
+                )
+                if claimed is None:
+                    _advance_outbox_candidate(session_factory, family, event_id)
+                    continue
+                attempted += 1
+                _ensure_unsubmitted_claim_has_delivery_budget(
+                    session_factory, claimed.id
+                )
+                try:
+                    result = _run_provider(
+                        provider.close_poll(  # type: ignore[attr-defined]
+                            ClosePollRequest(
+                                challenge_id=claimed.challenge_id,
+                                poll_reference=claimed.poll_reference,
+                                idempotency_key=claimed.idempotency_key,
+                            )
+                        )
+                    )
+                except MessagingProviderError as error:
+                    _record_automation_failure(session_factory, claimed.id, error)
+                else:
+                    _record_automation_success(session_factory, claimed.id, result)
+                _advance_outbox_candidate(session_factory, family, event_id)
+                break
+        elif family == "group":
+            candidate_by_id = {
+                candidate.event_id: candidate for candidate in candidates
+            }
+            for event_id in ordered_ids:
+                automation_runtime.check_new_work_window(reserve_seconds=15)
+                candidate = candidate_by_id.get(event_id)
+                if candidate is None:
+                    _advance_outbox_candidate(session_factory, family, event_id)
+                    continue
+                claimed = _claim_telegram_group_message(
+                    session_factory, candidate, automation=True
+                )
+                if claimed is None:
+                    _advance_outbox_candidate(session_factory, family, event_id)
+                    continue
+                attempted += 1
+                _ensure_unsubmitted_claim_has_delivery_budget(
+                    session_factory, claimed.event.id
+                )
+                try:
+                    result = _run_provider(
+                        provider.send_group_message(  # type: ignore[attr-defined]
+                            claimed.request,
+                            dispatch_context=claimed.dispatch_context,
+                        )
+                    )
+                except MessagingProviderError as error:
+                    _record_automation_failure(session_factory, claimed.event.id, error)
+                else:
+                    _record_automation_success(
+                        session_factory, claimed.event.id, result
+                    )
+                _advance_outbox_candidate(session_factory, family, event_id)
+                break
+        elif family == "private":
+            candidate_by_id = {
+                candidate.event_id: candidate for candidate in candidates
+            }
+            for event_id in ordered_ids:
+                automation_runtime.check_new_work_window(reserve_seconds=15)
+                candidate = candidate_by_id.get(event_id)
+                if candidate is None:
+                    _advance_outbox_candidate(session_factory, family, event_id)
+                    continue
+                claimed = _claim_telegram_private_message(
+                    session_factory, candidate, automation=True
+                )
+                if claimed is None:
+                    _advance_outbox_candidate(session_factory, family, event_id)
+                    continue
+                attempted += 1
+                _ensure_unsubmitted_claim_has_delivery_budget(
+                    session_factory, claimed.event.id
+                )
+                try:
+                    result = _run_provider(
+                        provider.send_private_message(  # type: ignore[attr-defined]
+                            claimed.request,
+                            dispatch_context=claimed.dispatch_context,
+                        )
+                    )
+                except MessagingProviderError as error:
+                    _record_automation_failure(session_factory, claimed.event.id, error)
+                else:
+                    _record_automation_success(
+                        session_factory, claimed.event.id, result
+                    )
+                _advance_outbox_candidate(session_factory, family, event_id)
+                break
+        elif family == "other":
+            if ordered_ids:
+                automation_runtime.check_new_work_window(reserve_seconds=15)
+                attempted += _dispatch_one_other_outbox_event(
+                    session_factory, provider, event_id=ordered_ids[0]
+                )
+                _advance_outbox_candidate(session_factory, family, ordered_ids[0])
+    return attempted
+
+
+def _automation_event_ids(
+    session_factory: sessionmaker[Session], family: str, family_filter, limit: int
+) -> list[UUID]:
+    """Read one durable rotated page without checkpointing unexamined work."""
+    with session_factory() as session:
+        cursor = session.get(AutomationStageCursor, f"outbox:{family}")
+        last_id = cursor.last_candidate_id if cursor else None
+        base = select(MessageOutbox.id).where(
+            family_filter,
+            MessageOutbox.delivery_status == "pending",
+            MessageOutbox.available_at <= func.clock_timestamp(),
+        )
+        statement = base.order_by(MessageOutbox.id)
+        if last_id:
+            statement = statement.where(MessageOutbox.id > UUID(last_id))
+        ordered_ids = list(session.scalars(statement.limit(limit)).all())
+        if last_id and len(ordered_ids) < limit:
+            wrap = base.where(MessageOutbox.id <= UUID(last_id)).order_by(
+                MessageOutbox.id
+            )
+            ordered_ids.extend(
+                session.scalars(wrap.limit(limit - len(ordered_ids))).all()
+            )
+        session.rollback()
+    return ordered_ids
+
+
+def _advance_outbox_candidate(
+    session_factory: sessionmaker[Session], family: str, event_id: UUID
+) -> None:
+    with session_factory() as session:
+        advance_candidate_cursor(session, f"outbox:{family}", event_id)
+        session.commit()
+
+
+def _record_automation_success(session_factory, event_id, result) -> None:
+    with automation_runtime.recording_known_outcome():
+        _record_success(session_factory, event_id, result)
+
+
+def _record_automation_failure(session_factory, event_id, error) -> None:
+    with automation_runtime.recording_known_outcome():
+        _record_failure(session_factory, event_id, error)
+
+
+def _check_automation_claim_commit_budget(automation: bool) -> None:
+    if automation:
+        automation_runtime.check_new_work_window(reserve_seconds=15)
+
+
+def _ensure_unsubmitted_claim_has_delivery_budget(session_factory, event_id) -> None:
+    """Release a committed claim if bounded delivery cannot still start."""
+    try:
+        # Telegram may verify bot connectivity (one request), submit delivery
+        # (one request), and persist the known outcome (one bounded DB write).
+        automation_runtime.check_new_work_window(reserve_seconds=15)
+    except automation_runtime.AutomationDeadlineReached:
+        with automation_runtime.recording_known_outcome():
+            with session_factory.begin() as session:
+                session.execute(
+                    update(MessageOutbox)
+                    .where(
+                        MessageOutbox.id == event_id,
+                        MessageOutbox.delivery_status == "processing",
+                        MessageOutbox.attempt_count > 0,
+                    )
+                    .values(
+                        delivery_status="pending",
+                        attempt_count=MessageOutbox.attempt_count - 1,
+                        claimed_at=None,
+                    )
+                )
+        raise
+
+
+def _dispatch_one_other_outbox_event(
+    session_factory: sessionmaker[Session],
+    provider: MessagingProvider,
+    *,
+    event_id: UUID,
+) -> int:
+    """Claim and deliver at most one due non-specialized outbox event."""
+    with session_factory() as session:
+        automation_runtime.check_new_work_window(reserve_seconds=15)
+        rows = claim_due_events(
+            session,
+            limit=1,
+            exclude_event_types=(
+                "challenge_published",
+                "challenge_closed",
+                *GROUP_MESSAGE_EVENT_TYPES,
+                *PRIVATE_MESSAGE_EVENT_TYPES,
+            ),
+            candidate_ids=(event_id,),
+        )
+        if not rows:
+            return 0
+        row = rows[0]
+        event = _ClaimedEvent(
+            id=row.id,
+            challenge_id=row.challenge_id,
+            event_type=row.event_type,
+            idempotency_key=row.idempotency_key,
+            payload=dict(row.payload),
+            poll_reference=None,
+        )
+        # Do not durably claim unless the bounded connectivity check, delivery,
+        # and result-recording windows remain available after this transaction.
+        automation_runtime.check_new_work_window(reserve_seconds=15)
+        session.commit()
+    _ensure_unsubmitted_claim_has_delivery_budget(session_factory, event.id)
+    try:
+        operation, request = _prepare_delivery(event)
+        result = _deliver(provider, operation, request)
+    except (ValidationError, ValueError):
+        _record_automation_failure(
+            session_factory,
+            event.id,
+            MessagingProviderError(MessagingErrorCode.INVALID_OUTBOX_PAYLOAD),
+        )
+    except MessagingProviderError as error:
+        _record_automation_failure(session_factory, event.id, error)
+    else:
+        _record_automation_success(session_factory, event.id, result)
+    return 1
+
+
 def _group_message_candidates(
     session_factory: sessionmaker[Session],
+    *,
+    limit: int | None = None,
+    candidate_ids: tuple[UUID, ...] | None = None,
 ) -> list[_GroupMessageCandidate]:
     """Read all due group intents in stable order so blocked rows cannot starve."""
+    if candidate_ids == ():
+        return []
     candidates: list[_GroupMessageCandidate] = []
     after: tuple[datetime, UUID] | None = None
     page_size = 128
+    examined = 0
     with session_factory() as session:
         while True:
             statement = (
@@ -325,6 +696,11 @@ def _group_message_candidates(
                     MessageOutbox.event_type.in_(GROUP_MESSAGE_EVENT_TYPES),
                     MessageOutbox.delivery_status == "pending",
                     MessageOutbox.available_at <= func.clock_timestamp(),
+                    *(
+                        (MessageOutbox.id.in_(candidate_ids),)
+                        if candidate_ids is not None
+                        else ()
+                    ),
                 )
                 .order_by(MessageOutbox.created_at, MessageOutbox.id)
                 .limit(page_size)
@@ -342,10 +718,14 @@ def _group_message_candidates(
             rows = session.execute(statement).all()
             if not rows:
                 break
+            examined += len(rows)
             candidates.extend(
                 _GroupMessageCandidate(event_id, challenge_id, group_id)
                 for event_id, challenge_id, group_id, _created_at in rows
             )
+            if limit is not None and examined >= limit:
+                candidates = candidates[:limit]
+                break
             last_row = rows[-1]
             after = (last_row.created_at, last_row.id)
             if len(rows) < page_size:
@@ -355,8 +735,13 @@ def _group_message_candidates(
 
 def _private_message_candidates(
     session_factory: sessionmaker[Session],
+    *,
+    limit: int | None = None,
+    candidate_ids: tuple[UUID, ...] | None = None,
 ) -> list[_PrivateMessageCandidate]:
     """Scan all due private events so blocked recipients cannot starve others."""
+    if candidate_ids == ():
+        return []
     with session_factory() as session:
         rows = session.execute(
             select(
@@ -367,8 +752,14 @@ def _private_message_candidates(
                 MessageOutbox.delivery_status == "pending",
                 MessageOutbox.available_at <= func.clock_timestamp(),
                 MessageOutbox.student_id.is_not(None),
+                *(
+                    (MessageOutbox.id.in_(candidate_ids),)
+                    if candidate_ids is not None
+                    else ()
+                ),
             )
             .order_by(MessageOutbox.created_at, MessageOutbox.id)
+            .limit(limit)
         ).all()
     return [
         _PrivateMessageCandidate(event_id, challenge_id, student_id)
@@ -378,7 +769,10 @@ def _private_message_candidates(
 
 
 def _claim_telegram_private_message(
-    session_factory: sessionmaker[Session], candidate: _PrivateMessageCandidate
+    session_factory: sessionmaker[Session],
+    candidate: _PrivateMessageCandidate,
+    *,
+    automation: bool = False,
 ) -> _ClaimedTelegramPrivateMessage | None:
     """Pin a currently active original identity and commit claim before provider I/O."""
     with session_factory() as session:
@@ -686,6 +1080,7 @@ def _claim_telegram_private_message(
         event.attempt_count += 1
         event.claimed_at = claim_now
         event.sent_at = None
+        _check_automation_claim_commit_budget(automation)
         session.commit()
         return _ClaimedTelegramPrivateMessage(
             _ClaimedEvent(
@@ -716,7 +1111,10 @@ def _fail_private_payload(session: Session, event_id: UUID) -> None:
 
 
 def _claim_telegram_group_message(
-    session_factory: sessionmaker[Session], candidate: _GroupMessageCandidate
+    session_factory: sessionmaker[Session],
+    candidate: _GroupMessageCandidate,
+    *,
+    automation: bool = False,
 ) -> _ClaimedTelegramGroupMessage | None:
     """Revalidate intent, lifecycle and original destination before claim commit."""
     with session_factory() as session:
@@ -938,6 +1336,7 @@ def _claim_telegram_group_message(
         event.attempt_count += 1
         event.claimed_at = now
         event.sent_at = None
+        _check_automation_claim_commit_budget(automation)
         session.commit()
         return _ClaimedTelegramGroupMessage(
             _ClaimedEvent(
@@ -959,8 +1358,13 @@ def _claim_telegram_group_message(
 
 
 def _publication_candidates(
-    session_factory: sessionmaker[Session], *, limit: int
+    session_factory: sessionmaker[Session],
+    *,
+    limit: int,
+    candidate_ids: tuple[UUID, ...] | None = None,
 ) -> list[_PublicationCandidate]:
+    if candidate_ids == ():
+        return []
     with session_factory() as session:
         rows = session.execute(
             select(
@@ -973,6 +1377,11 @@ def _publication_candidates(
                 MessageOutbox.event_type == "challenge_published",
                 MessageOutbox.delivery_status == "pending",
                 MessageOutbox.available_at <= datetime.now(UTC),
+                *(
+                    (MessageOutbox.id.in_(candidate_ids),)
+                    if candidate_ids is not None
+                    else ()
+                ),
             )
             .order_by(MessageOutbox.created_at, MessageOutbox.id)
             .limit(limit)
@@ -981,7 +1390,10 @@ def _publication_candidates(
 
 
 def _closure_candidates(
-    session_factory: sessionmaker[Session], *, limit: int
+    session_factory: sessionmaker[Session],
+    *,
+    limit: int,
+    candidate_ids: tuple[UUID, ...] | None = None,
 ) -> list[tuple[UUID, UUID]]:
     """Find the first valid, ready closures without letting blocked rows starve.
 
@@ -989,12 +1401,16 @@ def _closure_candidates(
     returning candidates. Only the later claim transaction can move a row to
     processing; this read-only scan may continue past invalid references.
     """
+    if candidate_ids == ():
+        return []
     publication = MessageOutbox.__table__.alias("sent_publication")
     candidates: list[tuple[UUID, UUID]] = []
     after: tuple[datetime, UUID] | None = None
     page_size = min(max(limit * 2, 32), 128)
     with session_factory() as session:
-        while len(candidates) < limit:
+        examined = 0
+        scan_limit = len(candidate_ids) if candidate_ids is not None else None
+        while len(candidates) < limit and (scan_limit is None or examined < scan_limit):
             statement = (
                 select(
                     MessageOutbox.id,
@@ -1016,6 +1432,11 @@ def _closure_candidates(
                     MessageOutbox.delivery_status == "pending",
                     MessageOutbox.available_at <= datetime.now(UTC),
                     publication.c.provider_reference.like("telegram-poll:v1:%"),
+                    *(
+                        (MessageOutbox.id.in_(candidate_ids),)
+                        if candidate_ids is not None
+                        else ()
+                    ),
                 )
                 .order_by(MessageOutbox.created_at, MessageOutbox.id)
                 .limit(page_size)
@@ -1034,12 +1455,15 @@ def _closure_candidates(
             if not rows:
                 break
             for event_id, challenge_id, _created_at, reference in rows:
+                examined += 1
                 try:
                     validate_poll_reference(reference, challenge_id)
                 except MessagingProviderError:
                     continue
                 candidates.append((event_id, challenge_id))
-                if len(candidates) >= limit:
+                if len(candidates) >= limit or (
+                    scan_limit is not None and examined >= scan_limit
+                ):
                     break
             last_row = rows[-1]
             after = (last_row.created_at, last_row.id)
@@ -1049,7 +1473,11 @@ def _closure_candidates(
 
 
 def _claim_telegram_closure(
-    session_factory: sessionmaker[Session], event_id: UUID, challenge_id: UUID
+    session_factory: sessionmaker[Session],
+    event_id: UUID,
+    challenge_id: UUID,
+    *,
+    automation: bool = False,
 ) -> _ClaimedEvent | None:
     """Validate the stored sent-publication reference before claiming closure."""
     with session_factory() as session:
@@ -1086,6 +1514,7 @@ def _claim_telegram_closure(
         event.attempt_count += 1
         event.claimed_at = datetime.now(UTC)
         event.sent_at = None
+        _check_automation_claim_commit_budget(automation)
         session.commit()
         return _ClaimedEvent(
             id=event.id,
@@ -1098,7 +1527,10 @@ def _claim_telegram_closure(
 
 
 def _claim_telegram_publication(
-    session_factory: sessionmaker[Session], candidate: _PublicationCandidate
+    session_factory: sessionmaker[Session],
+    candidate: _PublicationCandidate,
+    *,
+    automation: bool = False,
 ) -> tuple[_ClaimedTelegramPublication | None, bool]:
     """Lock and revalidate one publication in the global destination order."""
     with session_factory() as session:
@@ -1178,6 +1610,7 @@ def _claim_telegram_publication(
 
         event.delivery_status = "processing"
         event.claimed_at = now
+        _check_automation_claim_commit_budget(automation)
         session.commit()
         claimed_event = _ClaimedEvent(
             id=event.id,

@@ -78,10 +78,24 @@ class _Outcome:
 
 
 def settle_challenge(
-    session: Session, current: ActiveUserProfile, challenge_id: UUID
+    session: Session,
+    current: ActiveUserProfile | None,
+    challenge_id: UUID,
+    *,
+    automation_profile_id: UUID | None = None,
 ) -> SettlementResult:
-    """Lock readiness evidence and atomically persist settlement plus ledger."""
+    """Lock readiness evidence and atomically persist settlement plus ledger.
+
+    Automated calls identify the human grantor explicitly and are accepted only
+    when that profile still has active Admin/owned-Teacher authorization through
+    the challenge's current, version-bound, unrevoked publication schedule.
+    """
     try:
+        if (current is None) == (automation_profile_id is None):
+            raise HTTPException(
+                status.HTTP_403_FORBIDDEN,
+                "A trusted settlement authorization is required.",
+            )
         initial = session.scalar(select(Challenge).where(Challenge.id == challenge_id))
         if initial is None:
             raise HTTPException(status.HTTP_404_NOT_FOUND, "Challenge not found.")
@@ -90,7 +104,14 @@ def settle_challenge(
         )
         if initial_group is None:
             raise _not_found()
-        _authorize_group(current, initial_group)
+        settlement_profile_id = (
+            current.profile.id if current is not None else automation_profile_id
+        )
+        automation_grant_version = None
+        automation_approver_id = None
+        automation_authorizations = None
+        if current is not None:
+            _authorize_group(current, initial_group)
         if initial.status != "closed" or initial.closed_at is None:
             raise _not_settleable()
 
@@ -138,6 +159,17 @@ def settle_challenge(
             provider=association.provider,
             provider_account_id=association.provider_account_id,
         )
+        if current is None:
+            (
+                automation_grant_version,
+                automation_approver_id,
+                automation_authorizations,
+            ) = _lock_current_automation_grant(
+                session,
+                challenge_id,
+                initial_group,
+                automation_profile_id,
+            )
         existing = session.scalar(
             select(ChallengeScoreSettlement).where(
                 ChallengeScoreSettlement.challenge_id == initial.id
@@ -158,7 +190,18 @@ def settle_challenge(
             )
             if group is None or challenge is None:
                 raise _not_found()
-            _authorize_group(current, group)
+            if current is not None:
+                _authorize_group(current, group)
+            else:
+                _confirm_locked_automation_grant(
+                    session,
+                    challenge_id,
+                    group,
+                    automation_profile_id,
+                    automation_grant_version,
+                    automation_approver_id,
+                    automation_authorizations,
+                )
             if (
                 challenge.status != "closed"
                 or challenge.learning_group_id != initial.learning_group_id
@@ -187,7 +230,8 @@ def settle_challenge(
         )
         if group is None or challenge is None:
             raise _not_found()
-        _authorize_group(current, group)
+        if current is not None:
+            _authorize_group(current, group)
         if challenge.status != "closed" or challenge.closed_at is None:
             raise _not_settleable()
         if (
@@ -196,6 +240,17 @@ def settle_challenge(
             or challenge.published_at is None
         ):
             raise _not_ready()
+
+        if current is None:
+            _confirm_locked_automation_grant(
+                session,
+                challenge_id,
+                group,
+                automation_profile_id,
+                automation_grant_version,
+                automation_approver_id,
+                automation_authorizations,
+            )
 
         participants = session.scalars(
             select(ChallengeParticipant)
@@ -240,7 +295,7 @@ def settle_challenge(
             participant_count=len(participants),
             answered_count=answered_count,
             correct_count=correct_count,
-            settled_by_user_profile_id=current.profile.id,
+            settled_by_user_profile_id=settlement_profile_id,
         )
         session.add(settlement)
         session.flush()
@@ -275,6 +330,10 @@ def settle_challenge(
         ) from None
     except SQLAlchemyError:
         session.rollback()
+        if current is None:
+            # The automation runner must distinguish uncertain persistence from
+            # a clean domain rejection and must stop without checkpointing it.
+            raise
         raise HTTPException(
             status.HTTP_503_SERVICE_UNAVAILABLE, "Database is unavailable."
         ) from None
@@ -450,6 +509,91 @@ def _readiness_is_clear(
             continue
         return False
     return True
+
+
+def _lock_current_automation_grant(
+    session: Session,
+    challenge_id: UUID,
+    group: LearningGroup,
+    grantor_id: UUID | None,
+) -> tuple[
+    int,
+    UUID,
+    dict[UUID, tuple[str | None, frozenset[ApplicationRole]]],
+]:
+    """Lock fresh grantor identity and roles before group/challenge row locks."""
+    from app.modules.challenges.schedule_models import ChallengePublicationSchedule
+    from app.modules.challenges.services import (
+        _lock_publication_authorizations,
+        _require_automation_group_access,
+    )
+
+    schedule = session.scalar(
+        select(ChallengePublicationSchedule)
+        .where(ChallengePublicationSchedule.challenge_id == challenge_id)
+        .execution_options(populate_existing=True)
+    )
+    if (
+        schedule is None
+        or grantor_id is None
+        or schedule.automation_authorized_by_user_profile_id != grantor_id
+        or schedule.approved_by_user_profile_id is None
+        or schedule.automation_authorized_at is None
+        or schedule.automation_authorized_version != schedule.version
+        or schedule.approved_version != schedule.version
+        or schedule.automation_revoked_at is not None
+        or schedule.status != "published"
+    ):
+        raise _not_settleable()
+    approver_id = schedule.approved_by_user_profile_id
+    authorizations = _lock_publication_authorizations(
+        session, [grantor_id, approver_id]
+    )
+    _require_automation_group_access(grantor_id, authorizations, group)
+    _require_automation_group_access(approver_id, authorizations, group)
+    return schedule.version, approver_id, authorizations
+
+
+def _confirm_locked_automation_grant(
+    session: Session,
+    challenge_id: UUID,
+    group: LearningGroup,
+    grantor_id: UUID | None,
+    expected_version: int | None,
+    expected_approver_id: UUID | None,
+    authorizations: dict[UUID, tuple[str | None, frozenset[ApplicationRole]]] | None,
+) -> None:
+    """Recheck the schedule after canonical group/challenge locks are held."""
+    from app.modules.challenges.schedule_models import ChallengePublicationSchedule
+    from app.modules.challenges.services import _require_automation_group_access
+
+    if (
+        grantor_id is None
+        or expected_version is None
+        or expected_approver_id is None
+        or authorizations is None
+    ):
+        raise _not_settleable()
+    _require_automation_group_access(grantor_id, authorizations, group)
+    _require_automation_group_access(expected_approver_id, authorizations, group)
+    schedule = session.scalar(
+        select(ChallengePublicationSchedule)
+        .where(ChallengePublicationSchedule.challenge_id == challenge_id)
+        .execution_options(populate_existing=True)
+        .with_for_update()
+    )
+    if (
+        schedule is None
+        or schedule.automation_authorized_by_user_profile_id != grantor_id
+        or schedule.version != expected_version
+        or schedule.approved_by_user_profile_id != expected_approver_id
+        or schedule.automation_authorized_at is None
+        or schedule.automation_authorized_version != schedule.version
+        or schedule.approved_version != schedule.version
+        or schedule.automation_revoked_at is not None
+        or schedule.status != "published"
+    ):
+        raise _not_settleable()
 
 
 def _validate_and_score_responses(

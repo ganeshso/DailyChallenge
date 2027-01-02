@@ -7,6 +7,7 @@ from uuid import uuid4
 import pytest
 
 from app.core.config import Settings
+from app.modules.automation import runtime as automation_runtime
 from app.modules.messaging.contracts import (
     GroupMessageRequest,
     MessageResult,
@@ -19,6 +20,8 @@ from app.modules.messaging.dispatcher import (
     _ClaimedEvent,
     _ClaimedTelegramGroupMessage,
     _ClaimedTelegramPublication,
+    _dispatch_automation_bounded,
+    _ensure_unsubmitted_claim_has_delivery_budget,
     _GroupMessageCandidate,
     _PublicationCandidate,
     _record_private_message_failure,
@@ -345,6 +348,353 @@ def test_dispatch_sends_claimed_final_group_explanation_after_commit(
 
     assert dispatch_telegram_outbox_events(lambda: None, Provider(), limit=1) == 1
     assert outcomes == ["recorded"]
+
+
+def test_automation_dispatch_rotates_past_blocked_family_and_attempts_once(
+    monkeypatch,
+) -> None:
+    publication_id = uuid4()
+    blocked_group_id = uuid4()
+    group_event_id = uuid4()
+    challenge_id = uuid4()
+    group_id = uuid4()
+    request = GroupMessageRequest(
+        challenge_id=challenge_id,
+        learning_group_id=group_id,
+        text="Participation encouragement.",
+        idempotency_key=f"participation-threshold:{challenge_id}",
+    )
+    context = TelegramDispatchContext(challenge_id, group_id, -10055, 123456789)
+    claimed = _ClaimedTelegramGroupMessage(
+        _ClaimedEvent(
+            group_event_id,
+            challenge_id,
+            "participation_threshold_reached",
+            request.idempotency_key,
+            {"text": request.text},
+            None,
+        ),
+        request,
+        context,
+    )
+    attempted = []
+    recorded = []
+    page_calls = []
+    checkpoints = []
+
+    class Provider:
+        requires_locked_publication_dispatch = True
+
+        async def send_group_message(self, actual_request, *, dispatch_context):
+            attempted.append((actual_request, dispatch_context))
+            return MessageResult(message_reference="telegram-message:v1:-10055:702")
+
+    monkeypatch.setattr(
+        "app.modules.messaging.dispatcher._automation_event_ids",
+        lambda _sessions, family, _filter, limit: (
+            page_calls.append((family, limit))
+            or (
+                [publication_id]
+                if family == "publication"
+                else [blocked_group_id, group_event_id]
+                if family == "group"
+                else []
+            )
+        ),
+    )
+    monkeypatch.setattr(
+        "app.modules.messaging.dispatcher._advance_outbox_candidate",
+        lambda _sessions, family, event_id: checkpoints.append((family, event_id)),
+    )
+    monkeypatch.setattr(
+        "app.modules.messaging.dispatcher._publication_candidates",
+        lambda *_args, **_kwargs: [
+            _PublicationCandidate(publication_id, challenge_id, group_id)
+        ],
+    )
+    monkeypatch.setattr(
+        "app.modules.messaging.dispatcher._claim_telegram_publication",
+        lambda *_args, **_kwargs: (None, False),
+    )
+    monkeypatch.setattr(
+        "app.modules.messaging.dispatcher._closure_candidates",
+        lambda *_args, **_kwargs: [],
+    )
+    monkeypatch.setattr(
+        "app.modules.messaging.dispatcher._group_message_candidates",
+        lambda *_args, **_kwargs: [
+            _GroupMessageCandidate(group_event_id, challenge_id, group_id)
+        ],
+    )
+    monkeypatch.setattr(
+        "app.modules.messaging.dispatcher._claim_telegram_group_message",
+        lambda *_args, **_kwargs: claimed,
+    )
+    monkeypatch.setattr(
+        "app.modules.messaging.dispatcher._record_success",
+        lambda *_args: recorded.append(True),
+    )
+
+    count = _dispatch_automation_bounded(
+        lambda: None,
+        Provider(),
+        candidate_limit=100,
+        attempt_limit=1,
+        family_order=("publication", "closure", "group", "private", "other"),
+    )
+
+    assert count == 1
+    assert attempted == [(request, context)]
+    assert recorded == [True]
+    assert page_calls == [("publication", 100), ("closure", 100), ("group", 100)]
+    assert checkpoints == [
+        ("publication", publication_id),
+        ("group", blocked_group_id),
+        ("group", group_event_id),
+    ]
+
+
+def test_empty_automation_candidate_page_never_runs_unrestricted_discovery():
+    class NoSession:
+        def __call__(self):
+            raise AssertionError("empty ID page must not query for unrestricted rows")
+
+    sessions = NoSession()
+    from app.modules.messaging.dispatcher import (
+        _closure_candidates,
+        _group_message_candidates,
+        _private_message_candidates,
+        _publication_candidates,
+    )
+
+    assert _publication_candidates(sessions, limit=10, candidate_ids=()) == []
+    assert _closure_candidates(sessions, limit=10, candidate_ids=()) == []
+    assert _group_message_candidates(sessions, limit=10, candidate_ids=()) == []
+    assert _private_message_candidates(sessions, limit=10, candidate_ids=()) == []
+
+
+def test_outbox_page_read_does_not_checkpoint_unexamined_candidates(monkeypatch):
+    from app.modules.messaging.dispatcher import _automation_event_ids
+
+    ids = [uuid4(), uuid4(), uuid4()]
+
+    class Session:
+        def get(self, *_args):
+            return SimpleNamespace(last_candidate_id=None)
+
+        def scalars(self, *_args):
+            return SimpleNamespace(all=lambda: ids)
+
+        def rollback(self):
+            return None
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return None
+
+    def checkpoint_must_not_run(*_args):
+        raise AssertionError("page discovery cannot checkpoint unexamined IDs")
+
+    monkeypatch.setattr(
+        "app.modules.messaging.dispatcher.advance_candidate_cursor",
+        checkpoint_must_not_run,
+    )
+
+    assert _automation_event_ids(lambda: Session(), "group", True, 3) == ids
+
+
+def test_outbox_page_rotates_across_wraparound_in_candidate_order():
+    from app.modules.messaging.dispatcher import _automation_event_ids
+
+    ids = [uuid4(), uuid4(), uuid4()]
+
+    class Session:
+        def __init__(self):
+            self.reads = 0
+
+        def get(self, *_args):
+            return SimpleNamespace(last_candidate_id=str(ids[1]))
+
+        def scalars(self, *_args):
+            self.reads += 1
+            page = [ids[2]] if self.reads == 1 else ids[:2]
+            return SimpleNamespace(all=lambda: page)
+
+        def rollback(self):
+            return None
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return None
+
+    assert (
+        _automation_event_ids(lambda: Session(), "private", True, 3)
+        == ids[2:] + ids[:2]
+    )
+
+
+def test_outbox_deadline_is_checked_before_claim(monkeypatch):
+    event_id = uuid4()
+    claimed = []
+    token = automation_runtime.begin_run_window(0.0)
+    monkeypatch.setattr(automation_runtime, "monotonic", lambda: 35.0)
+    try:
+        monkeypatch.setattr(
+            "app.modules.messaging.dispatcher._automation_event_ids",
+            lambda *_args: [event_id],
+        )
+        monkeypatch.setattr(
+            "app.modules.messaging.dispatcher._advance_outbox_candidate",
+            lambda *_args: claimed.append("checkpoint"),
+        )
+
+        class Provider:
+            requires_locked_publication_dispatch = True
+
+        with pytest.raises(automation_runtime.AutomationDeadlineReached):
+            _dispatch_automation_bounded(
+                lambda: None,
+                Provider(),
+                candidate_limit=100,
+                attempt_limit=1,
+                family_order=("publication",),
+            )
+
+        assert claimed == []
+    finally:
+        automation_runtime.end_run_window(token)
+
+
+def test_deadline_during_claim_rolls_back_before_provider_submission(monkeypatch):
+    event_id = uuid4()
+    challenge_id = uuid4()
+    event = SimpleNamespace(
+        id=event_id,
+        challenge_id=challenge_id,
+        event_type="challenge_closed",
+        idempotency_key="challenge-closed:test",
+        payload={},
+        delivery_status="pending",
+        available_at=datetime.now(UTC),
+        attempt_count=0,
+        claimed_at=None,
+        sent_at=None,
+    )
+    original = {
+        "delivery_status": event.delivery_status,
+        "attempt_count": event.attempt_count,
+        "claimed_at": event.claimed_at,
+        "sent_at": event.sent_at,
+    }
+
+    class Session:
+        def __init__(self):
+            self.reads = 0
+
+        def scalar(self, *_args, **_kwargs):
+            self.reads += 1
+            return event if self.reads == 1 else "original-poll-reference"
+
+        def commit(self):
+            raise AssertionError("deadline must be checked before claim commit")
+
+        def rollback(self):
+            for name, value in original.items():
+                setattr(event, name, value)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, exc_type, *_args):
+            if exc_type is not None:
+                self.rollback()
+            return None
+
+    class Provider:
+        requires_locked_publication_dispatch = True
+
+        async def close_poll(self, *_args, **_kwargs):
+            raise AssertionError("provider must not be called after claim deadline")
+
+    clock_reads = iter([34.0, 34.0, 45.0])
+    token = automation_runtime.begin_run_window(0.0)
+    monkeypatch.setattr(
+        automation_runtime, "monotonic", lambda: next(clock_reads, 45.0)
+    )
+    monkeypatch.setattr(
+        "app.modules.messaging.dispatcher._automation_event_ids",
+        lambda *_args: [event_id],
+    )
+    monkeypatch.setattr(
+        "app.modules.messaging.dispatcher._closure_candidates",
+        lambda *_args, **_kwargs: [(event_id, challenge_id)],
+    )
+    monkeypatch.setattr(
+        "app.modules.messaging.dispatcher.validate_poll_reference", lambda *_args: None
+    )
+    checkpoints = []
+    monkeypatch.setattr(
+        "app.modules.messaging.dispatcher._advance_outbox_candidate",
+        lambda *_args: checkpoints.append(True),
+    )
+    try:
+        with pytest.raises(automation_runtime.AutomationDeadlineReached):
+            _dispatch_automation_bounded(
+                lambda: Session(),
+                Provider(),
+                candidate_limit=100,
+                attempt_limit=1,
+                family_order=("closure",),
+            )
+    finally:
+        automation_runtime.end_run_window(token)
+
+    assert event.delivery_status == "pending"
+    assert event.attempt_count == 0
+    assert event.claimed_at is None
+    assert checkpoints == []
+
+
+def test_deadline_after_claim_commit_releases_unsubmitted_event(monkeypatch):
+    event = SimpleNamespace(
+        id=uuid4(),
+        delivery_status="processing",
+        attempt_count=1,
+        claimed_at=datetime.now(UTC),
+    )
+
+    class Session:
+        def execute(self, *_args, **_kwargs):
+            event.delivery_status = "pending"
+            event.attempt_count = 0
+            event.claimed_at = None
+            return SimpleNamespace(rowcount=1)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return None
+
+    class Factory:
+        def begin(self):
+            return Session()
+
+    token = automation_runtime.begin_run_window(0.0)
+    monkeypatch.setattr(automation_runtime, "monotonic", lambda: 45.0)
+    try:
+        with pytest.raises(automation_runtime.AutomationDeadlineReached):
+            _ensure_unsubmitted_claim_has_delivery_budget(Factory(), event.id)
+    finally:
+        automation_runtime.end_run_window(token)
+
+    assert event.delivery_status == "pending"
+    assert event.attempt_count == 0
+    assert event.claimed_at is None
 
 
 @pytest.mark.parametrize(

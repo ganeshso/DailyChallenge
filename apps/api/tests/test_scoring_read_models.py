@@ -18,6 +18,7 @@ from app.modules.scoring.read_schemas import (
     StudentProgressResponse,
 )
 from app.modules.scoring.routes import router
+from app.modules.scoring.services import settle_challenge
 from app.modules.users.models import ApplicationRole, UserProfile
 from app.modules.users.services import (
     ActiveUserProfile,
@@ -132,6 +133,31 @@ def test_service_database_errors_are_sanitized_as_503() -> None:
         )
     assert getattr(failure.value, "status_code", None) == 503
     assert failure.value.detail == "Database is unavailable."
+
+
+def test_automated_settlement_propagates_database_failure_for_safe_recovery() -> None:
+    session = Mock(spec=Session)
+    failure = OperationalError("query", {}, RuntimeError("connection lost"))
+    session.scalar.side_effect = failure
+
+    with pytest.raises(OperationalError) as raised:
+        settle_challenge(session, None, uuid4(), automation_profile_id=uuid4())
+
+    assert raised.value is failure
+    session.rollback.assert_called_once()
+
+
+def test_manual_settlement_database_error_contract_stays_sanitized() -> None:
+    session = Mock(spec=Session)
+    session.scalar.side_effect = OperationalError(
+        "query", {}, RuntimeError("private database details")
+    )
+
+    with pytest.raises(HTTPException) as raised:
+        settle_challenge(session, _current(ApplicationRole.ADMIN), uuid4())
+
+    assert raised.value.status_code == 503
+    assert raised.value.detail == "Database is unavailable."
 
 
 def test_progress_contract_serializes_only_the_approved_fields() -> None:
