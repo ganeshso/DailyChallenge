@@ -10,15 +10,15 @@ A gamified learning platform that delivers daily learning challenges to students
 
 ## Technology stack
 
-| Area | Technology |
-|---|---|
-| Web application | Next.js, TypeScript, Tailwind CSS |
-| API | Python, FastAPI, Pydantic v2 |
-| Database | Supabase PostgreSQL |
-| ORM / migrations | SQLAlchemy 2.x / Alembic |
-| Authentication | Supabase Auth; API validates Supabase JWTs |
-| Messaging | Provider abstraction; Telegram first |
-| Testing | pytest, Playwright |
+| Area             | Technology                                 |
+| ---------------- | ------------------------------------------ |
+| Web application  | Next.js, TypeScript, Tailwind CSS          |
+| API              | Python, FastAPI, Pydantic v2               |
+| Database         | Supabase PostgreSQL                        |
+| ORM / migrations | SQLAlchemy 2.x / Alembic                   |
+| Authentication   | Supabase Auth; API validates Supabase JWTs |
+| Messaging        | Provider abstraction; Telegram first       |
+| Testing          | pytest, Playwright                         |
 
 ## Repository layout
 
@@ -38,11 +38,12 @@ The frontend lives in `apps/web`. It currently provides the public landing-page 
 
 ```bash
 cd apps/web
-npm install
+cp .env.example .env.local
+npm ci
 npm run dev
 ```
 
-Open `http://localhost:3000`. From `apps/web`, run `npm run lint`, `npm run format:check`, `npm run typecheck`, and `npm run build` to verify changes. See [Frontend Setup](docs/12-Frontend-Setup.md) for formatting, styling, and command details.
+Open `http://localhost:3000`; the public landing page stays available at `/` and staff sign-in is at `/staff/sign-in`. Configure the public Supabase URL/key and server-only FastAPI origin in `.env.local` using the placeholders in `.env.example`. From `apps/web`, run `npm test`, `npm run lint`, `npm run format:check`, `npm run typecheck`, and `npm run build` to verify changes. See [Frontend Setup](docs/12-Frontend-Setup.md) for configuration and security details.
 
 ## Backend setup
 

@@ -7,29 +7,29 @@
 
 The staff experience supports Teachers and Admins in managing learning groups, rosters, question content, daily challenges, publication schedules, and settled performance. The browser is a FastAPI client. It does not query API-owned tables through Supabase, and it never receives service-role credentials. FastAPI remains authoritative for active profile, stored role, resource ownership, lifecycle readiness, and reporting scope.
 
-The current `apps/web` is a Next.js 16 App Router scaffold with React 19, TypeScript, Tailwind CSS 4, and no authentication or API integration. Keep the current `/` public landing route. Staff routes live below the approved `/staff` prefix, with **Learning Management** as the approved navigation label. Protected staff content is not rendered before the user session and active Admin or Teacher role are verified. FastAPI remains the authoritative authorization boundary and checks role and resource ownership on every request.
+The `apps/web` application uses Next.js 16 App Router, React 19, TypeScript, and Tailwind CSS 4. DC-91 now provides staff authentication and a protected shell while keeping the current `/` public landing route. Staff routes live below the approved `/staff` prefix, with **Learning Management** as the approved navigation label. Protected staff content is not rendered before the user session and active Admin or Teacher role are verified. FastAPI remains the authoritative authorization boundary and checks role and resource ownership on every request.
 
 ## Navigation and routes
 
-| Route | Screen | Teacher | Admin |
-| --- | --- | --- | --- |
-| `/staff/sign-in` | Staff sign-in | Yes | Yes |
-| `/staff` | Dashboard | Owned groups | All groups |
-| `/staff/learning/groups` | Group list and details | Owned groups | All groups |
-| `/staff/learning/groups/[groupId]/members` | Memberships | Owned groups | All groups |
-| `/staff/learning/classes` | Class catalog | Read | Manage |
-| `/staff/learning/students` | Shared student roster | Manage | Manage, including profile links |
-| `/staff/learning/subjects` | Subject/topic catalog | Read subjects, manage topics | Manage |
-| `/staff/questions` | Question bank | Create drafts; edit own draft/in-review; submit own draft; use supported transitions; archive own questions | Create drafts; edit any draft/in-review; use supported lifecycle transitions |
-| `/staff/challenges` | Challenge list | Owned groups | All groups |
-| `/staff/challenges/[challengeId]` | Challenge detail and lifecycle | Owned groups | All groups |
-| `/staff/challenges/[challengeId]/schedule` | Publication schedule | Owned groups | All groups |
-| `/staff/reports/groups/[groupId]` | Settled group leaderboard | Owned groups | All groups |
-| `/staff/reports/groups/[groupId]/topics` | Settled topic performance | Owned groups | All groups |
-| `/staff/reports/groups/[groupId]/students/[studentId]` | Settled student progress | Owned groups | All groups |
-| `/staff/admin/telegram-mappings` | Group provider mappings | Read owned mappings | Read and manage all |
-| `/staff/admin/student-identities` | Student Telegram identity links | Hidden | Admin only |
-| `/staff/profile` | Own profile | Yes | Yes |
+| Route                                                  | Screen                          | Teacher                                                                                                     | Admin                                                                        |
+| ------------------------------------------------------ | ------------------------------- | ----------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------- |
+| `/staff/sign-in`                                       | Staff sign-in                   | Yes                                                                                                         | Yes                                                                          |
+| `/staff`                                               | Dashboard                       | Owned groups                                                                                                | All groups                                                                   |
+| `/staff/learning/groups`                               | Group list and details          | Owned groups                                                                                                | All groups                                                                   |
+| `/staff/learning/groups/[groupId]/members`             | Memberships                     | Owned groups                                                                                                | All groups                                                                   |
+| `/staff/learning/classes`                              | Class catalog                   | Read                                                                                                        | Manage                                                                       |
+| `/staff/learning/students`                             | Shared student roster           | Manage                                                                                                      | Manage, including profile links                                              |
+| `/staff/learning/subjects`                             | Subject/topic catalog           | Read subjects, manage topics                                                                                | Manage                                                                       |
+| `/staff/questions`                                     | Question bank                   | Create drafts; edit own draft/in-review; submit own draft; use supported transitions; archive own questions | Create drafts; edit any draft/in-review; use supported lifecycle transitions |
+| `/staff/challenges`                                    | Challenge list                  | Owned groups                                                                                                | All groups                                                                   |
+| `/staff/challenges/[challengeId]`                      | Challenge detail and lifecycle  | Owned groups                                                                                                | All groups                                                                   |
+| `/staff/challenges/[challengeId]/schedule`             | Publication schedule            | Owned groups                                                                                                | All groups                                                                   |
+| `/staff/reports/groups/[groupId]`                      | Settled group leaderboard       | Owned groups                                                                                                | All groups                                                                   |
+| `/staff/reports/groups/[groupId]/topics`               | Settled topic performance       | Owned groups                                                                                                | All groups                                                                   |
+| `/staff/reports/groups/[groupId]/students/[studentId]` | Settled student progress        | Owned groups                                                                                                | All groups                                                                   |
+| `/staff/admin/telegram-mappings`                       | Group provider mappings         | Read owned mappings                                                                                         | Read and manage all                                                          |
+| `/staff/admin/student-identities`                      | Student Telegram identity links | Hidden                                                                                                      | Admin only                                                                   |
+| `/staff/profile`                                       | Own profile                     | Yes                                                                                                         | Yes                                                                          |
 
 After session and active staff-role verification, navigation is role-aware for usability, but a hidden item is never treated as access control. A user with both roles sees the union of permitted navigation. Teacher lists and selectors show only server-authorized owned resources. Admin-only actions are disabled or omitted for Teachers and remain enforced by the API.
 
@@ -157,46 +157,46 @@ Keep pages mostly server-rendered where useful; use client components for intera
 5. The browser calls FastAPI only. It does not access API-owned tables via Supabase client or rely on RLS as a substitute for API authorization. RLS and browser-role restrictions remain defense in depth.
 6. Never put question keys, student selections, inbound payloads, Telegram credentials, or raw provider errors in client logs, URLs, telemetry, or error UI. Staff question editing is an authorized exception for viewing the key in context; reporting APIs return aggregates and settled evidence only.
 
-Configure explicit local CORS origins and only the required methods/headers. Prefer same-origin production deployment/proxying; if production is cross-origin, allow only the explicit deployed web origin. CSRF protections must be reviewed if auth moves to cookies; bearer requests must not be copied into server-rendered caches. On 401 clear the session and return to sign-in; on 403 show access denied; never optimistically grant a role from client state.
+The DC-91 same-origin Next.js rewrite needs no browser CORS policy. If local or production browser requests are configured cross-origin, allow only the exact web origin and required methods/headers. Prefer same-origin production deployment/proxying. CSRF protections must be reviewed if auth moves to cookies; bearer requests must not be copied into server-rendered caches. On 401 clear the session and return to sign-in; on 403 show access denied; never optimistically grant a role from client state.
 
 ## Role and permission matrix
 
-| Capability | Teacher | Admin |
-| --- | --- | --- |
-| Read class/subject catalog | Yes | Yes |
-| Create/update classes and subjects | No | Yes |
-| Manage topics, students, groups, membership | Yes, API scope applies | Yes |
-| Set/clear student profile association | No | Yes |
-| Create question drafts | Yes | Yes |
-| Edit questions | Own draft/in-review only | Any draft/in-review |
-| Question lifecycle | Submit own draft; publish in-review questions; archive own published questions; API validates transitions | Publish in-review questions; archive published questions; API validates transitions |
-| Manage challenge and publication schedule | Owned groups | All groups |
-| Approve/revoke schedule automation | Owned groups | All groups |
-| Settle closed challenge | Owned groups, readiness enforced | All groups, readiness enforced |
-| Read settled group/student reports | Owned groups | All groups |
-| Read Telegram mapping | Owned groups | All groups |
-| Write/deactivate Telegram mapping | No | Yes |
-| Issue/revoke student Telegram identity | No | Yes |
-| Manage staff role assignment | No API contract | No API contract currently |
+| Capability                                  | Teacher                                                                                                   | Admin                                                                               |
+| ------------------------------------------- | --------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------- |
+| Read class/subject catalog                  | Yes                                                                                                       | Yes                                                                                 |
+| Create/update classes and subjects          | No                                                                                                        | Yes                                                                                 |
+| Manage topics, students, groups, membership | Yes, API scope applies                                                                                    | Yes                                                                                 |
+| Set/clear student profile association       | No                                                                                                        | Yes                                                                                 |
+| Create question drafts                      | Yes                                                                                                       | Yes                                                                                 |
+| Edit questions                              | Own draft/in-review only                                                                                  | Any draft/in-review                                                                 |
+| Question lifecycle                          | Submit own draft; publish in-review questions; archive own published questions; API validates transitions | Publish in-review questions; archive published questions; API validates transitions |
+| Manage challenge and publication schedule   | Owned groups                                                                                              | All groups                                                                          |
+| Approve/revoke schedule automation          | Owned groups                                                                                              | All groups                                                                          |
+| Settle closed challenge                     | Owned groups, readiness enforced                                                                          | All groups, readiness enforced                                                      |
+| Read settled group/student reports          | Owned groups                                                                                              | All groups                                                                          |
+| Read Telegram mapping                       | Owned groups                                                                                              | All groups                                                                          |
+| Write/deactivate Telegram mapping           | No                                                                                                        | Yes                                                                                 |
+| Issue/revoke student Telegram identity      | No                                                                                                        | Yes                                                                                 |
+| Manage staff role assignment                | No API contract                                                                                           | No API contract currently                                                           |
 
 ## Screen-to-API mapping and gaps
 
 All paths are prefixed `/api/v1`. Existing endpoints are authenticated with a Supabase Bearer token and active stored profile as described in [API Documentation](06-API-Documentation.md).
 
-| Screen | Existing API contracts | Design note |
-| --- | --- | --- |
-| Profile | `GET/PATCH /users/me` | Profile display name and stored roles |
-| Groups/members | `/groups`, `/groups/{id}`, `/groups/{id}/members` | Teacher owner scoping is server-side |
-| Classes/students | `/classes`, `/students` and resource routes | Classes writable by Admin; roster shared; profile linking Admin-only |
-| Subjects/topics | `/subjects`, `/topics` and resource routes | Subject writes Admin-only; topic writes staff |
-| Questions | `/questions` and resource routes/status | Staff response includes answer key; keep out of non-editor consumers |
-| Challenges | `/challenges` list (limit/offset and filters), detail/create/patch/publish/close | Challenge body omits question text/options/key |
-| Schedules | `/challenges/{id}/publication-schedule` plus reapprove/pause/resume/cancel/revoke-automation | Explicit versioned approval and authorization |
-| Settlement | `POST /challenges/{id}/settle` | Closed/readiness gates remain server-authoritative |
-| Reports | `/groups/{id}/leaderboard`; `/groups/{id}/students/{id}/progress` | All-time settled evidence; no date range or pagination today |
-| Dashboard and topic reports | DC-94 authorized summary and settled topic-performance read models (new API work) | Group-scoped; topic metrics use immutable participant and settlement ledger evidence |
-| Telegram mappings | `/groups/{id}/telegram-mapping` | Read staff-scoped; mutation Admin-only |
-| Identity operations | `/admin/students/{id}/telegram-identity-link` and revoke route | Admin-only; deep link is one-time/no-store; omit from routine UI telemetry |
+| Screen                      | Existing API contracts                                                                       | Design note                                                                          |
+| --------------------------- | -------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------ |
+| Profile                     | `GET/PATCH /users/me`                                                                        | Profile display name and stored roles                                                |
+| Groups/members              | `/groups`, `/groups/{id}`, `/groups/{id}/members`                                            | Teacher owner scoping is server-side                                                 |
+| Classes/students            | `/classes`, `/students` and resource routes                                                  | Classes writable by Admin; roster shared; profile linking Admin-only                 |
+| Subjects/topics             | `/subjects`, `/topics` and resource routes                                                   | Subject writes Admin-only; topic writes staff                                        |
+| Questions                   | `/questions` and resource routes/status                                                      | Staff response includes answer key; keep out of non-editor consumers                 |
+| Challenges                  | `/challenges` list (limit/offset and filters), detail/create/patch/publish/close             | Challenge body omits question text/options/key                                       |
+| Schedules                   | `/challenges/{id}/publication-schedule` plus reapprove/pause/resume/cancel/revoke-automation | Explicit versioned approval and authorization                                        |
+| Settlement                  | `POST /challenges/{id}/settle`                                                               | Closed/readiness gates remain server-authoritative                                   |
+| Reports                     | `/groups/{id}/leaderboard`; `/groups/{id}/students/{id}/progress`                            | All-time settled evidence; no date range or pagination today                         |
+| Dashboard and topic reports | DC-94 authorized summary and settled topic-performance read models (new API work)            | Group-scoped; topic metrics use immutable participant and settlement ledger evidence |
+| Telegram mappings           | `/groups/{id}/telegram-mapping`                                                              | Read staff-scoped; mutation Admin-only                                               |
+| Identity operations         | `/admin/students/{id}/telegram-identity-link` and revoke route                               | Admin-only; deep link is one-time/no-store; omit from routine UI telemetry           |
 
 **DC-94 API work required for useful aggregate dashboard/reporting**
 

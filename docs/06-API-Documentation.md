@@ -4,13 +4,13 @@
 
 [Accepted ADR-014](decisions/ADR-014-scheduling-and-automation.md) is implemented for staff scheduling and due publication. Admins manage any group; Teachers manage only owned groups using the verified active profile and stored role. Scheduling requires an existing draft and an explicitly published compatible question. It never creates or approves questions.
 
-| Method and path | Operation |
-| --- | --- |
-| `POST /api/v1/challenges/{challenge_id}/publication-schedule` | Create and approve a schedule. Defaults to 17:00 Asia/Kolkata and a 15-minute grace. `authorize_automation` is an explicit human grant and defaults false. |
-| `GET /api/v1/challenges/{challenge_id}/publication-schedule` | Read the schedule for an authorized challenge group. |
-| `PATCH /api/v1/challenges/{challenge_id}/publication-schedule` | Change local time, timezone or grace; increments version, revokes the old grant and requires reapproval. |
-| `POST .../reapprove` | Approve the current schedule/resource version; automation authorization must be requested again explicitly. |
-| `POST .../pause`, `.../resume`, `.../cancel`, `.../revoke-automation` | Apply the corresponding authorized lifecycle operation. Cancellation retains the draft. |
+| Method and path                                                       | Operation                                                                                                                                                  |
+| --------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `POST /api/v1/challenges/{challenge_id}/publication-schedule`         | Create and approve a schedule. Defaults to 17:00 Asia/Kolkata and a 15-minute grace. `authorize_automation` is an explicit human grant and defaults false. |
+| `GET /api/v1/challenges/{challenge_id}/publication-schedule`          | Read the schedule for an authorized challenge group.                                                                                                       |
+| `PATCH /api/v1/challenges/{challenge_id}/publication-schedule`        | Change local time, timezone or grace; increments version, revokes the old grant and requires reapproval.                                                   |
+| `POST .../reapprove`                                                  | Approve the current schedule/resource version; automation authorization must be requested again explicitly.                                                |
+| `POST .../pause`, `.../resume`, `.../cancel`, `.../revoke-automation` | Apply the corresponding authorized lifecycle operation. Cancellation retains the draft.                                                                    |
 
 The internal `scheduling.publish_due_schedules` entry point scans at most 100 candidates and publishes at most 10. It has no HTTP route and does not accept an actor identity. It reuses existing publication snapshot/outbox logic and requires mapping preflight. Manual publication remains supported. DC-87 calls this entry point from the disabled-by-default one-shot runner; no HTTP route, FastAPI startup task, recurring loop or scheduler installation is added.
 
@@ -68,8 +68,6 @@ DC-69 adds end-to-end validation without adding an API route or changing respons
 
 DC-78 creates staff-managed `participation-v1` drafts with six bounded settings: poll duration (240 min, 1 to 600), answer revision (5 min, 1 to 60), participation threshold (60%, 1 to 100), participation evaluation delay (60 min, 1 to 600), private explanation delay (60 min, 1 to 600), and early completion threshold (100%, 1 to 100). Draft create and patch operations require the existing Admin or owning Teacher authorization. Publication freezes all six values with participant and ceiling-rounded count snapshots. New-policy deadlines are calculated from actual publication time and may cross local midnight. Legacy challenges retain stored-deadline behavior. Finalization and follow-up messaging/early closure behavior are out of scope.
 
-
-
 The authenticated Admin and Teacher endpoints support challenge listing, draft creation, detail retrieval, draft updates, publication, and closure under `/api/v1/challenges`. Teachers see and manage challenges only for groups they own; Admins can manage all groups. Creation and updates validate active groups, currently published questions, active catalog references, class compatibility, IANA timezone and close-time validity. Legacy challenges require `challenge_date` and `closes_at` on the same calendar day in the declared timezone. New-policy publication is allowed only on the local challenge date; its frozen deadline may cross midnight. A timezone-only draft update keeps the existing absolute deadline instant and is rejected if the deadline would fall on a different local date after the timezone change. The creator is always taken from the authenticated profile. Responses contain challenge metadata and question IDs, but no question text, options, or answer keys.
 
 Draft PATCH operations validate against an initial read, acquire context locks in the documented order, then lock the challenge row last. They compare group, question, date, timezone, deadline, policy version, and all settings with the initial values after locking. If another update changed any of those fields, the request returns `409` and must be retried against the current representation.
@@ -115,10 +113,34 @@ Example response:
   "learning_group_id": "00000000-0000-0000-0000-000000000000",
   "as_of": "2026-12-28T12:00:00Z",
   "entries": [
-    {"rank": 1, "student_id": "00000000-0000-0000-0000-000000000001", "display_name": "Asha", "total_points": 20, "badge_counts": {"daily_star": 2, "maths_explorer": 0}},
-    {"rank": 2, "student_id": "00000000-0000-0000-0000-000000000002", "display_name": "Bina", "total_points": 10, "badge_counts": {"daily_star": 1, "maths_explorer": 0}},
-    {"rank": 2, "student_id": "00000000-0000-0000-0000-000000000003", "display_name": "Charu", "total_points": 10, "badge_counts": {"daily_star": 1, "maths_explorer": 0}},
-    {"rank": 4, "student_id": "00000000-0000-0000-0000-000000000004", "display_name": "Dev", "total_points": 0, "badge_counts": {"daily_star": 0, "maths_explorer": 0}}
+    {
+      "rank": 1,
+      "student_id": "00000000-0000-0000-0000-000000000001",
+      "display_name": "Asha",
+      "total_points": 20,
+      "badge_counts": { "daily_star": 2, "maths_explorer": 0 }
+    },
+    {
+      "rank": 2,
+      "student_id": "00000000-0000-0000-0000-000000000002",
+      "display_name": "Bina",
+      "total_points": 10,
+      "badge_counts": { "daily_star": 1, "maths_explorer": 0 }
+    },
+    {
+      "rank": 2,
+      "student_id": "00000000-0000-0000-0000-000000000003",
+      "display_name": "Charu",
+      "total_points": 10,
+      "badge_counts": { "daily_star": 1, "maths_explorer": 0 }
+    },
+    {
+      "rank": 4,
+      "student_id": "00000000-0000-0000-0000-000000000004",
+      "display_name": "Dev",
+      "total_points": 0,
+      "badge_counts": { "daily_star": 0, "maths_explorer": 0 }
+    }
   ]
 }
 ```
@@ -144,7 +166,7 @@ Example response for two settled participant challenges with one correct answer 
   "answer_rate": 50.0,
   "correctness_rate": 100.0,
   "total_points": 10,
-  "badge_counts": {"daily_star": 1, "maths_explorer": 0}
+  "badge_counts": { "daily_star": 1, "maths_explorer": 0 }
 }
 ```
 
@@ -159,6 +181,10 @@ The live FastAPI OpenAPI document describes implemented endpoints. The endpoint 
 ## Authentication dependency
 
 Protected endpoints use `app.modules.auth.dependencies.get_current_user`. It accepts a Supabase-issued Bearer access token and delegates JWT/JWKS verification to framework-independent primitives in `app.core.security`. The dependency returns an identity based on the validated `sub` claim only.
+
+### DC-91 web authentication flow
+
+The web app signs in and out through Supabase Auth. After any initial session, sign-in, account switch, or token refresh, it calls `GET /api/v1/users/me` with the access token and waits for an active profile with a stored `admin` or `teacher` role before rendering staff content. The browser does not trust role claims or query API-owned tables. Existing API responses remain authoritative: invalid/missing tokens return `401`, missing/inactive profiles and insufficient roles return `403`, and unavailable auth/database configuration returns sanitized `503`. No authentication route or profile contract changed in DC-91. Browser requests use same-origin `/api/v1` and the Next.js rewrite to the configured server-only API origin; all profile requests are `no-store` and are not shared between users.
 
 ### `GET /api/v1/auth/me`
 
@@ -176,9 +202,9 @@ Successful response (`200 OK`):
 
 Error responses:
 
-| Status | Meaning | Example |
-| --- | --- | --- |
-| `401 Unauthorized` | Missing, malformed, invalid, or expired Bearer token. Includes `WWW-Authenticate: Bearer`. | Missing: `{"detail":"Not authenticated."}`; invalid/expired: `{"detail":"Invalid authentication credentials."}` |
+| Status                    | Meaning                                                                                     | Example                                                                                                                                  |
+| ------------------------- | ------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------- |
+| `401 Unauthorized`        | Missing, malformed, invalid, or expired Bearer token. Includes `WWW-Authenticate: Bearer`.  | Missing: `{"detail":"Not authenticated."}`; invalid/expired: `{"detail":"Invalid authentication credentials."}`                          |
 | `503 Service Unavailable` | Supabase JWT configuration is missing/invalid or the signing-key service cannot be reached. | Misconfigured: `{"detail":"Authentication is not configured."}`; JWKS unavailable: `{"detail":"Authentication service is unavailable."}` |
 
 For local configuration and a token-based `curl` example, see [Backend Setup](13-Backend-Setup.md#supabase-auth-jwt-verification).
@@ -215,7 +241,7 @@ Return all grade catalog rows ordered by grade level, or one row. Missing IDs re
 Admin creates a grade from 1 through 12. Description is optional; status defaults to `active` and may be `inactive`. Unexpected fields are rejected. Duplicate grade levels return `409`.
 
 ```json
-{"grade_level":6,"description":"Middle grade","status":"active"}
+{ "grade_level": 6, "description": "Middle grade", "status": "active" }
 ```
 
 ### `PATCH /api/v1/classes/{id}`
@@ -235,7 +261,10 @@ List or retrieve roster rows. The list accepts optional `academic_class_id` and 
 Create a student in an existing active class. Display names are trimmed and must contain 1–120 characters. A profile association is optional and may be supplied only by Admin. Invalid or inactive classes and missing profiles return `422`; duplicate profile links return `409`.
 
 ```json
-{"display_name":"A Student","academic_class_id":"00000000-0000-0000-0000-000000000000"}
+{
+  "display_name": "A Student",
+  "academic_class_id": "00000000-0000-0000-0000-000000000000"
+}
 ```
 
 ### `PATCH /api/v1/students/{id}`
@@ -257,7 +286,10 @@ List groups visible to the caller or retrieve one authorized group. Admins see a
 Create a group. An omitted or null `academic_class_id` creates a mixed-grade group; a class ID creates a class-specific group. Active class-specific groups require an existing active class. Names are trimmed and must contain 1–120 characters. Status defaults to `active`.
 
 ```json
-{"name":"Grade 4 Maths","academic_class_id":"00000000-0000-0000-0000-000000000000"}
+{
+  "name": "Grade 4 Maths",
+  "academic_class_id": "00000000-0000-0000-0000-000000000000"
+}
 ```
 
 ### `PATCH /api/v1/groups/{group_id}`
@@ -283,7 +315,7 @@ All routes use explicit response schemas and sanitized database errors (`503`). 
 Updates only the authenticated caller's display name:
 
 ```json
-{"display_name":"A Teacher"}
+{ "display_name": "A Teacher" }
 ```
 
 Names are trimmed and must contain 1–120 characters after trimming. Additional properties such as `user_id`, `account_status`, or `roles` are rejected with `422 Unprocessable Entity`. The response has the same allowlisted profile shape as `GET /api/v1/users/me`.
@@ -301,7 +333,7 @@ List subjects in case-insensitive name order or retrieve one subject. Responses 
 Admin creates or updates a subject. Names are trimmed, nonblank, and limited to 100 characters. Names are unique case-insensitively. Status is `active` or `inactive`; deactivation returns `409` while active topics exist. Subjects are never hard-deleted.
 
 ```json
-{"name":"Mathematics","description":null,"status":"active"}
+{ "name": "Mathematics", "description": null, "status": "active" }
 ```
 
 ### `GET /api/v1/topics` and `GET /api/v1/topics/{topic_id}`
@@ -336,8 +368,8 @@ Create a draft and its initial options atomically. The server sets `created_by_u
   "difficulty": "easy",
   "explanation": "An even number is divisible by two.",
   "options": [
-    {"option_text": "2", "display_order": 1, "is_correct": true},
-    {"option_text": "3", "display_order": 2, "is_correct": false}
+    { "option_text": "2", "display_order": 1, "is_correct": true },
+    { "option_text": "3", "display_order": 2, "is_correct": false }
   ]
 }
 ```
