@@ -34,7 +34,7 @@ scripts/               # Developer and maintenance scripts
 
 ## Frontend setup
 
-The frontend lives in `apps/web`. Start it locally from the repository root:
+The frontend lives in `apps/web`. It currently provides the public landing-page scaffold; the staff dashboard architecture was approved by the product owner on 2 January 2027 and is documented in [Teacher Dashboard Design](docs/15-Teacher-Dashboard-Design.md) and [ADR-015](docs/decisions/ADR-015-teacher-dashboard-frontend-architecture.md). Start it locally from the repository root:
 
 ```bash
 cd apps/web

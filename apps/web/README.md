@@ -1,6 +1,6 @@
 # Daily Challenge Web Frontend
 
-This Next.js app provides a student-facing landing page for daily maths challenges for Classes 3–5. The initial proof of concept also includes teacher-facing functionality planned for later implementation; this page is a placeholder and does not yet provide application features or backend integration.
+This Next.js app currently provides a student-facing landing page for daily maths challenges for Classes 3–5. It has no staff authentication or backend integration. The accepted staff architecture and wireframes are documented in [Teacher Dashboard Design](../../docs/15-Teacher-Dashboard-Design.md); [ADR-015](../../docs/decisions/ADR-015-teacher-dashboard-frontend-architecture.md) was accepted by the product owner on 2 January 2027.
 
 ## Run locally
 
